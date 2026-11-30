@@ -35,7 +35,7 @@ func NewAppsHandler(dir, devToken string) (http.Handler, error) {
 }
 
 func newAppsHandler(dir, devToken string, registry []appDefinition, now func() time.Time) (http.Handler, error) {
-	if len(devToken) < 32 {
+	if devToken != "" && len(devToken) < 32 {
 		return nil, errors.New("ABU_DEV_TOKEN must contain at least 32 bytes")
 	}
 	if len(registry) > 16 {
@@ -72,7 +72,7 @@ func newAppsHandler(dir, devToken string, registry []appDefinition, now func() t
 		s.apps[d.ID] = registered
 		s.catalog = append(s.catalog, entry)
 	}
-	s.dev = requireDevToken(devToken, http.HandlerFunc(s.developerRoute))
+	s.dev = spaceGuard(devToken, http.HandlerFunc(s.developerRoute))
 	return s, nil
 }
 

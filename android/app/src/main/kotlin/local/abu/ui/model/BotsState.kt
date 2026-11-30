@@ -26,6 +26,7 @@ internal class BotsState(
     private val update: suspend (String, Bot) -> Bot,
     private val newId: () -> String = { UUID.randomUUID().toString() },
     private val delete: suspend (String, String) -> Unit = { _, _ -> throw BotsException("http_error") },
+    private val onUnauthorized: (String) -> Unit = {},
 ) {
     var bots by mutableStateOf(emptyList<Bot>())
         private set
@@ -60,6 +61,16 @@ internal class BotsState(
     fun setToken(value: String) {
         if (activeToken == value) return
         activeToken = value
+        resetSessionState()
+    }
+
+    /** Forces a generation bump and clears visible bots even when switching servers with an empty or identical token. */
+    fun resetSession(nextToken: String = "") {
+        activeToken = nextToken
+        resetSessionState()
+    }
+
+    private fun resetSessionState() {
         generation++
         bots = emptyList()
         loaded = false
@@ -173,13 +184,15 @@ internal class BotsState(
         } catch (e: Exception) {
             currentCoroutineContext().ensureActive()
             if (session == generation) {
-                error = when ((e as? BotsException)?.code) {
+                val apiError = e as? BotsException
+                val unauthorized = apiError?.code == "unauthorized" || apiError?.statusCode == 401
+                error = when (if (unauthorized) "unauthorized" else apiError?.code) {
                     "revision_conflict" -> {
                         conflict = true
                         review = null
                         "角色已被修改，请刷新并核对最新版本。草稿已保留。"
                     }
-                    "unauthorized" -> "开发令牌无效，请到设置核对。"
+                    "unauthorized" -> "登录已失效或凭证无效，请重新登录。"
                     "storage_unavailable" -> "角色库不可写，草稿已保留。"
                     "bot_limit" -> "角色总数已达到 32 个。"
                     "id_conflict" -> "角色编号冲突，请刷新核对后再决定是否放弃。"
@@ -189,6 +202,9 @@ internal class BotsState(
                     "bot_not_found" -> "角色已不存在，请刷新列表。"
                     "invalid_bot", "invalid_bot_id", "body_too_large" -> "角色内容不符合限制。"
                     else -> "角色请求未确认，请检查连接后重试。"
+                }
+                if (unauthorized) {
+                    onUnauthorized(currentToken)
                 }
             }
         } finally {

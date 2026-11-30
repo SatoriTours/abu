@@ -39,6 +39,12 @@ class AppNavigationState {
 
     fun backToList() { chatScreen = ChatScreen.LIST }
 
+    fun resetToHome() {
+        closeSearch()
+        backToList()
+        currentTab = NavTab.CHAT
+    }
+
     fun showsBottomBar(todoViewing: Boolean) = when (currentTab) {
         NavTab.CHAT -> chatScreen == ChatScreen.LIST
         NavTab.MINIAPPS -> !todoViewing

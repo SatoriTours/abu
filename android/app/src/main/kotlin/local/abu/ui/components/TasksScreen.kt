@@ -21,7 +21,6 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LifecycleEventEffect
-import local.abu.BuildConfig
 import local.abu.data.Bot
 import local.abu.data.TaskRecord
 import local.abu.data.TaskStatus
@@ -105,10 +104,7 @@ internal fun TasksScreen(
             }
             if (!state.hasToken) {
                 item {
-                    TaskNotice(
-                        if (BuildConfig.DEBUG) "请先到设置应用开发令牌，再回来查看或创建任务。重开应用后需重新填写。"
-                        else "此版本尚未配置生产连接和设备配对。"
-                    )
+                    TaskNotice("请先登录家庭账号，再查看或创建后台任务。")
                 }
             }
             state.operation?.let { operation ->
@@ -175,7 +171,7 @@ internal fun TasksScreen(
             if (state.visibleTasks.isEmpty()) {
                 item {
                     val message = when {
-                        !state.hasToken -> "应用开发令牌后可读取记录。"
+                        !state.hasToken -> "登录后可读取任务记录。"
                         state.operation == TasksState.Operation.REFRESH -> "正在从后台加载记录。"
                         state.storageAvailable == null -> "尚未读取记录，可点击刷新。"
                         else -> if (selected == null) "还没有任务" else "这个角色还没有任务"

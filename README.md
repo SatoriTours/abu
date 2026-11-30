@@ -25,6 +25,7 @@
 - 后台任务端到端已通过独立验收。安卓小程序目录已接入内置个人待办：联网可新增、编辑、勾选和删除，离线可查看上次确认的快照，也可切换已缓存的页面版本。旧版固定待办（v1/v2）已在 Android 16（API 36）通过独立验收。v3 随原生主题切换深浅，v1/v2 保留原资源与数据；本次布灵界面与 v3 已在 Android 16（API 36）、WebView 133 通过独立设备和视觉验收；结论仅涵盖固定可信待办，不代表任意生成脚本或生产发布能力。
 - 多角色已支持创建、编辑、删除（保护主助手阿布并具备跨存储删除事务保护）、按最近活跃排序及跨历史消息内容搜索；对话、多会话、草稿和任务按角色归属。
 - 聊天已支持单角色多会话（新建/切换/重命名/删除）、游标分页历史（单会话最多 500 条、全局最多 5000 条）、SSE 流式回复与按 `runId` 中止、16000 字符长回复、已完成回复重新生成、编辑最新消息并重发、会话内消息搜索，以及增强 Markdown 渲染（含 1~6 级标题、表格、缩进列表、分割线、删除线、代码块复制与原生确认外部链接）。
+- 已实现家庭账号：用户名密码注册/登录（PBKDF2-HMAC-SHA256、随机会话令牌、登出撤销、登录限速），每个账号独占 `ABU_DATA_DIR/household/<账号>/` 下的角色、会话、消息、任务与小程序数据；默认阿布各自独立，不认领旧根目录数据。开发令牌只访问旧空间，账号令牌只访问自己的空间。启动、HTTPS 部署与模型配置见 [家庭账号与服务端接入](docs/household.md)。
 - 安卓设置页已支持配置服务端地址（Debug 支持 HTTP/HTTPS，Release 强制 HTTPS）与 AndroidKeyStore AES-GCM 加密持久化访问令牌，未发送草稿按角色与会话本地持久化；后端支持 `-listen` / `ABU_LISTEN_ADDR` 配置监听地址（默认仍为 `127.0.0.1:8080`）。
 - 小程序保留正式入口和现有底座，生成、预览、原生确认安装、数据操作和版本回退已通过本地模型桩独立验收；真实 AI 生成两次尝试均失败，尚未形成真实闭环，不能当作完成能力。详见 [生成小程序协议与限制](docs/generated-apps.md)。
 - 长期记忆、账号连接（如 Gmail）和生产级数据库（PostgreSQL）尚未实现。
@@ -34,21 +35,27 @@
 - [开发路线](docs/roadmap.md)
 - [开发记录与协议](docs/development-chat.md)
 - [模型配置与运行](docs/model-adapter.md)
+- [家庭账号与服务端接入](docs/household.md)
 - [安卓构建与验证](android/README.md)
 - [固定待办开发协议与 WebView 实验](miniapps/README.md)
 
 ## Go 开发
 需要 Go 1.26 或更新版本；仅标准库。
-```sh
+```
 cd backend
 go test -race ./...
 go vet ./...
+```
+
+家庭账号模式（默认，不需要 `ABU_DEV_TOKEN`）：
+```
+export ABU_DATA_DIR="$HOME/.local/share/abu"
+export ABU_HOUSEHOLD_INVITE="$(openssl rand -base64 24)"   # 至少 12 字节
 go run ./cmd/abu
 ```
-默认只开放健康检查：GET http://127.0.0.1:8080/healthz。
-启用聊天、后台任务及小程序 API 须设置独立 ABU_DEV_TOKEN；启用真实模型再传入 -model-env "$HOME/.config/abu/model.env"。
-模型文件不会自动加载，不要把 API Key 当作安卓开发令牌。详见模型配置文档。
+每个账号有独立目录和独立默认阿布，两个成员用同一资源 ID 也不会互相覆盖。从空目录到两人注册、登录、聊天的完整步骤、账号接口约定、关闭注册后仍可登录、HTTPS 部署与模型配置见 [家庭账号与服务端接入](docs/household.md)。
 
-当前服务只监听 127.0.0.1:8080，通过 adb reverse 用于本机开发；没有公开部署或生产 HTTPS 配对。
-本地开发记录位于 data/，生产数据库尚未接入。
+旧本机开发模式（设置至少 32 字节的 `ABU_DEV_TOKEN`）：沿用原协议读取数据根目录中的旧快照，开发令牌不能访问任何家庭空间，账号也不会认领旧数据。启用真实模型再加上 `-model-env "$HOME/.config/abu/model.env"`；模型配置由所有账号共用，详见模型配置文档。
+
+默认只监听 `127.0.0.1:8080`；正式部署必须全程 HTTPS，可用 `ABU_TLS_CERT` / `ABU_TLS_KEY` 直接提供 TLS，或由可信反向代理终止 TLS。本仓库尚未在实际公网环境验证证书链与部署，生产数据库尚未接入。
 APK：android/app/build/outputs/apk/debug/app-debug.apk。

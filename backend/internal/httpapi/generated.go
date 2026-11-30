@@ -138,7 +138,7 @@ func NewGenerated(path, token string, bots *Bots) *Generated {
 	mux.HandleFunc("PUT /api/generated-apps/{app}/active", g.activate)
 	mux.HandleFunc("POST /api/generated-apps/{app}/proposals", g.createJob)
 	mux.HandleFunc("POST /api/generated-apps/{app}/session", g.session)
-	g.dev = requireDevToken(token, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	g.dev = spaceGuard(token, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if !genPathOK(r) {
 			genMissing(w)
 			return

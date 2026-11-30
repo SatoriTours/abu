@@ -17,8 +17,21 @@ import (
 	"syscall"
 	"time"
 
+	"abu.local/backend/internal/auth"
 	"abu.local/backend/internal/httpapi"
 	"abu.local/backend/internal/model"
+)
+
+const (
+	// defaultListenAddr keeps the development server on the loopback interface unless the
+	// operator asks for another address.
+	defaultListenAddr = "127.0.0.1:8080"
+	defaultDataDir    = "data"
+	// householdDir keeps account snapshots and account spaces away from the pre-account data of
+	// the same data directory, so no account ever claims the old root snapshots.
+	householdDir = "household"
+	// minInviteBytes keeps a household invite code from being guessed from a handful of tries.
+	minInviteBytes = 12
 )
 
 func main() {
@@ -43,26 +56,32 @@ func main() {
 		}
 		log.Print("model configured")
 	}
-	handler, tasks, err := newDevHandler(os.Getenv("ABU_DEV_TOKEN"), os.Getenv("ABU_DATA_DIR"), provider)
+	tls, err := tlsFiles(os.Getenv("ABU_TLS_CERT"), os.Getenv("ABU_TLS_KEY"))
+	if err != nil {
+		log.Fatal(err)
+	}
+	srv, err := newServer(serverConfig{
+		devToken: os.Getenv("ABU_DEV_TOKEN"),
+		dataDir:  os.Getenv("ABU_DATA_DIR"),
+		invite:   os.Getenv("ABU_HOUSEHOLD_INVITE"),
+		provider: provider,
+		tls:      tls,
+	})
 	if err != nil {
 		log.Fatal(err)
 	}
 	server := &http.Server{
 		Addr:              addr,
-		Handler:           handler,
+		Handler:           srv.handler,
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       10 * time.Second,
 		WriteTimeout:      65 * time.Second,
 		IdleTimeout:       60 * time.Second,
 	}
-	if err := serve(server, tasks); err != nil {
+	if err := serve(server, srv); err != nil {
 		log.Fatal(err)
 	}
 }
-
-// defaultListenAddr keeps the development server on the loopback interface unless the operator
-// asks for another address.
-const defaultListenAddr = "127.0.0.1:8080"
 
 // listenAddress resolves the listen address from the flag, then ABU_LISTEN_ADDR, then the
 // development default. Anything that is not a valid host:port is refused.
@@ -85,6 +104,104 @@ func listenAddress(flagValue string) (string, error) {
 	return addr, nil
 }
 
+// tlsFiles validates the optional certificate pair. Production serves HTTPS directly; without the
+// pair the server keeps the plain development listener behind a trusted TLS terminator.
+func tlsFiles(certFile, keyFile string) (*tlsFilesPair, error) {
+	certFile, keyFile = strings.TrimSpace(certFile), strings.TrimSpace(keyFile)
+	if certFile == "" && keyFile == "" {
+		return nil, nil
+	}
+	if certFile == "" || keyFile == "" {
+		return nil, errors.New("ABU_TLS_CERT and ABU_TLS_KEY must be set together")
+	}
+	for _, path := range []string{certFile, keyFile} {
+		info, err := os.Stat(path)
+		if err != nil || !info.Mode().IsRegular() {
+			return nil, fmt.Errorf("cannot read TLS file %s", path)
+		}
+	}
+	return &tlsFilesPair{certFile: certFile, keyFile: keyFile}, nil
+}
+
+type tlsFilesPair struct {
+	certFile string
+	keyFile  string
+}
+
+type serverConfig struct {
+	devToken string
+	dataDir  string
+	invite   string
+	provider model.Completer
+	now      func() time.Time
+	tls      *tlsFilesPair
+}
+
+// server is the assembled HTTP surface: the legacy development space (only with a token) and the
+// household accounts with one isolated space per member.
+type server struct {
+	handler     http.Handler
+	household   *httpapi.Household
+	legacyTasks *httpapi.TaskAPI
+	tls         *tlsFilesPair
+}
+
+func newServer(cfg serverConfig) (*server, error) {
+	dir := dataDir(cfg.dataDir)
+	now := cfg.now
+	if now == nil {
+		now = time.Now
+	}
+	invite := strings.TrimSpace(cfg.invite)
+	if invite != "" && len(invite) < minInviteBytes {
+		return nil, fmt.Errorf("ABU_HOUSEHOLD_INVITE must contain at least %d bytes", minInviteBytes)
+	}
+	// Open the account snapshot first: a damaged file must stop the start before the legacy
+	// space starts a task worker for a server that is about to exit.
+	accounts, err := auth.Open(filepath.Join(dir, householdDir, "accounts.json"), auth.Options{
+		Invite: invite, Now: now, SpaceRoot: filepath.Join(dir, householdDir),
+	})
+	if err != nil {
+		return nil, err
+	}
+	var legacy http.Handler
+	var legacyTasks *httpapi.TaskAPI
+	if strings.TrimSpace(cfg.devToken) != "" {
+		space, err := httpapi.NewSpace(dir, cfg.devToken, cfg.provider)
+		if err != nil {
+			return nil, err
+		}
+		legacy, legacyTasks = space.Handler, space.Tasks
+	}
+	household, private, err := httpapi.NewHousehold(httpapi.HouseholdConfig{
+		Dir: dir, Accounts: accounts, Provider: cfg.provider, Legacy: legacy, DevToken: cfg.devToken,
+	})
+	if err != nil {
+		return nil, err
+	}
+	if invite == "" {
+		log.Print("household registration closed: ABU_HOUSEHOLD_INVITE is not configured; existing accounts can still sign in")
+	}
+	if legs := strings.TrimSpace(cfg.devToken); legs == "" {
+		log.Print("development space disabled: ABU_DEV_TOKEN is not configured; household accounts stay available")
+	}
+	root := http.NewServeMux()
+	root.Handle("/", httpapi.NewHandler())
+	root.Handle("/api/auth/", httpapi.NewAuthAPI(accounts))
+	root.Handle("/api/", private)
+	return &server{handler: root, household: household, legacyTasks: legacyTasks, tls: cfg.tls}, nil
+}
+
+func dataDir(dir string) string {
+	if trimmed := strings.TrimSpace(dir); trimmed != "" {
+		return trimmed
+	}
+	return defaultDataDir
+}
+
+// newDevHandler keeps the original development entry point used by the tests: healthz stays
+// public and every /api route of the pre-account space requires the development token. A member
+// space is neither built nor reachable here.
 func newDevHandler(token, dir string, provider model.Completer) (http.Handler, *httpapi.TaskAPI, error) {
 	mux := http.NewServeMux()
 	mux.Handle("/", httpapi.NewHandler())
@@ -92,66 +209,31 @@ func newDevHandler(token, dir string, provider model.Completer) (http.Handler, *
 		log.Print("chat, tasks, apps and bots disabled: ABU_DEV_TOKEN is not configured")
 		return mux, nil, nil
 	}
-	if dir == "" {
-		dir = "data"
-	}
-	bots, err := httpapi.NewBots(filepath.Join(dir, "bots.json"), token)
+	space, err := httpapi.NewSpace(dataDir(dir), token, provider)
 	if err != nil {
 		return nil, nil, err
 	}
-	mux.Handle("/api/bots", bots)
-	mux.Handle("/api/bots/", bots)
-	chat, err := httpapi.NewChatHandlerWithBots(filepath.Join(dir, "messages.json"), token, provider, bots)
-	if err != nil {
-		return nil, nil, err
-	}
-	mux.Handle("/api/chat/", chat)
-	apps, err := httpapi.NewAppsHandler(dir, token)
-	if err != nil {
-		return nil, nil, err
-	}
-	generated := httpapi.NewGenerated(filepath.Join(dir, "generated.json"), token, bots)
-	tasks, err := httpapi.NewTaskAPIWithGenerated(filepath.Join(dir, "tasks.json"), token, provider, model.DefaultCompletionTimeout, 90*time.Second, bots, generated)
-	var taskHandler http.Handler = tasks
-	if err != nil {
-		log.Print("tasks disabled: task storage could not be initialized; restore the snapshot and restart")
-		taskHandler = httpapi.NewUnavailableTaskHandler(token)
-		bots.DisableDelete()
-		// The unloadable store has no delete hook, so a role delete would silently skip the
-		// tasks it owns and could overwrite a pending intent. Refuse deletes until a healthy
-		// restart loads every store.
-	}
-	// Roll an interrupted role deletion forward now that every child store has loaded. With the
-	// task store unavailable the intent stays on disk for the next healthy start, so no child
-	// snapshot is left pointing at a removed role.
-	if err == nil {
-		if err := bots.RecoverPendingDelete(); err != nil {
-			return nil, nil, err
-		}
-	}
-	mux.Handle("/api/tasks", taskHandler)
-	mux.Handle("/api/tasks/", taskHandler)
-	// Keep the original path for the app asset allowlist; ServeMux can redirect dot segments.
+	// healthz is answered here; every other path goes straight to the space so a dot segment in
+	// an application asset URL is never normalized by an outer mux.
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		for _, prefix := range []string{"/api/app-drafts", "/api/generated-apps"} {
-			if r.URL.Path == prefix || strings.HasPrefix(r.URL.Path, prefix+"/") {
-				generated.ServeHTTP(w, r)
-				return
-			}
-		}
-		if r.URL.Path == "/api/apps" || strings.HasPrefix(r.URL.Path, "/api/apps/") {
-			apps.ServeHTTP(w, r)
+		if r.URL.Path == "/healthz" {
+			mux.ServeHTTP(w, r)
 			return
 		}
-		mux.ServeHTTP(w, r)
-	}), tasks, nil
+		space.Handler.ServeHTTP(w, r)
+	}), space.Tasks, nil
 }
 
-func serve(server *http.Server, tasks *httpapi.TaskAPI) error {
+func serve(server *http.Server, srv *server) error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	serverDone := make(chan error, 1)
 	go func() {
+		if srv.tls != nil {
+			log.Printf("server listening on https://%s", server.Addr)
+			serverDone <- server.ListenAndServeTLS(srv.tls.certFile, srv.tls.keyFile)
+			return
+		}
 		log.Printf("development server listening on http://%s", server.Addr)
 		serverDone <- server.ListenAndServe()
 	}()
@@ -166,12 +248,22 @@ func serve(server *http.Server, tasks *httpapi.TaskAPI) error {
 		}
 	}
 
-	if tasks != nil {
-		taskCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		runErr = errors.Join(runErr, tasks.Shutdown(taskCtx))
-		cancel()
-	}
+	runErr = errors.Join(runErr, shutdownStores(srv))
 	httpCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	return errors.Join(runErr, server.Shutdown(httpCtx))
+}
+
+// shutdownStores stops the task workers of the legacy space and of every opened account space.
+func shutdownStores(srv *server) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	var errs []error
+	if srv.household != nil {
+		errs = append(errs, srv.household.Shutdown(ctx))
+	}
+	if srv.legacyTasks != nil {
+		errs = append(errs, srv.legacyTasks.Shutdown(ctx))
+	}
+	return errors.Join(errs...)
 }

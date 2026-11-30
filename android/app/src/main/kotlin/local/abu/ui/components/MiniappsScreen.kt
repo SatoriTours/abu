@@ -161,7 +161,7 @@ internal fun MiniappsScreen(state: TodoState, scope: CoroutineScope, onDirectory
                         ) { Text("刷新目录") }
                     }
                     Text("打开内置的个人待办。离线可查看上次确认的快照，新增或修改需要连接后台。")
-                    if (!state.hasToken) Text("请先到设置应用开发令牌。重开应用后需重新填写。")
+                    if (!state.hasToken) Text("请先登录家庭账号。")
                     if (state.busy) Text("正在读取小程序…")
                     state.notice?.let { Text(it, color = MaterialTheme.colorScheme.error) }
                     Surface(

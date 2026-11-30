@@ -24,6 +24,7 @@ internal class TasksState(
     private val createTask: suspend (String, String, String, String) -> TaskDetail,
     private val cancelTask: suspend (String, String, String) -> TaskDetail,
     private val newId: () -> String = { UUID.randomUUID().toString() },
+    private val onUnauthorized: (String) -> Unit = {},
 ) {
     data class Submission(val id: String, val content: String, val botId: String, val fromDraft: Boolean)
     enum class Operation { REFRESH, SUBMIT, CANCEL }
@@ -71,6 +72,15 @@ internal class TasksState(
     fun setToken(value: String) {
         if (activeToken == value) return
         activeToken = value
+        resetSessionState()
+    }
+
+    fun resetSession(nextToken: String = "") {
+        activeToken = nextToken
+        resetSessionState()
+    }
+
+    private fun resetSessionState() {
         // A→B→A also starts a new session; a late reply belongs only to its original session.
         generation++
         refreshRequested = false
@@ -165,20 +175,22 @@ internal class TasksState(
 
     private suspend fun <T> perform(kind: Operation, request: suspend (String) -> T, apply: (T) -> Unit) {
         val session = generation
+        val currentToken = activeToken
         operation = kind
         error = null
         try {
-            val response = request(activeToken)
+            val response = request(currentToken)
             currentCoroutineContext().ensureActive()
             if (session == generation) apply(response)
         } catch (failure: TaskException) {
             currentCoroutineContext().ensureActive()
             if (session == generation) {
-                when (failure.code) {
-                    "model_not_configured" -> modelConfigured = false
-                    "storage_unavailable" -> storageAvailable = false
-                    "task_limit" -> capacityReported = true
-                    "unauthorized" -> {
+                val unauthorized = failure.code == "unauthorized" || failure.statusCode == 401
+                when {
+                    failure.code == "model_not_configured" -> modelConfigured = false
+                    failure.code == "storage_unavailable" -> storageAvailable = false
+                    failure.code == "task_limit" -> capacityReported = true
+                    unauthorized -> {
                         tasks = emptyList()
                         modelConfigured = null
                         storageAvailable = null
@@ -186,6 +198,7 @@ internal class TasksState(
                     }
                 }
                 error = failure.userMessage()
+                if (unauthorized) onUnauthorized(currentToken)
             }
         } finally {
             if (session == generation) operation = null
@@ -195,7 +208,7 @@ internal class TasksState(
 }
 
 private fun TaskException.userMessage(): String = when (code) {
-    "unauthorized" -> "开发令牌无效，请到设置核对后刷新。"
+    "unauthorized" -> "登录已失效或凭证无效，请重新登录。"
     "invalid_task", "body_too_large" -> "服务没有接受这段文字，请核对任务正文。"
     "task_not_found" -> "找不到这条任务，请刷新记录。"
     "id_conflict" -> "任务编号与服务器记录冲突，请先刷新核对。"

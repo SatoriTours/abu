@@ -103,7 +103,7 @@ internal fun GeneratedCenter(
                         OutlinedButton(onClick = { scope.launch { state.refreshCenter() } },
                             enabled = state.hasToken && !state.busy) { Text("刷新应用中心") }
                     }
-                    if (!state.hasToken) Text("请先到设置应用开发令牌。")
+                    if (!state.hasToken) Text("请先登录家庭账号。")
                     if (state.modelConfigured == false) Text("后台未配置生成模型。已安装应用仍可使用。")
                     GeneratedNotices(state,scope)
                 }

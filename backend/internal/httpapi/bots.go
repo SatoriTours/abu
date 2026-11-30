@@ -115,7 +115,7 @@ func defaultBot() Bot {
 }
 
 func NewBots(path, token string) (*Bots, error) {
-	if len(token) < 32 {
+	if token != "" && len(token) < 32 {
 		return nil, errors.New("ABU_DEV_TOKEN must contain at least 32 bytes")
 	}
 	records, err := loadBots(path)
@@ -135,7 +135,7 @@ func NewBots(path, token string) (*Bots, error) {
 	mux.HandleFunc("POST /api/bots", s.write)
 	mux.HandleFunc("PUT /api/bots/{id}", s.write)
 	mux.HandleFunc("DELETE /api/bots/{id}", s.delete)
-	s.handler = requireDevToken(token, mux)
+	s.handler = spaceGuard(token, mux)
 	return s, nil
 }
 

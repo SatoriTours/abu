@@ -1,14 +1,16 @@
 package local.abu.ui.model
 
-import android.util.AtomicFile
 import java.io.File
+import java.io.FileOutputStream
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption.ATOMIC_MOVE
+import java.nio.file.StandardCopyOption.REPLACE_EXISTING
 import kotlinx.serialization.json.*
 import local.abu.data.GeneratedApp
 import local.abu.data.validGeneratedAppId
 
 // Only native labels and version metadata; bundles and documents stay in GeneratedCache.
 internal class GeneratedOfflineEntries(private val path: File) {
-    private val file = AtomicFile(path)
     private val json = Json
     private val identityKey = Regex("[a-f0-9]{64}")
 
@@ -30,20 +32,42 @@ internal class GeneratedOfflineEntries(private val path: File) {
                 }
             }
         }
-        path.parentFile?.mkdirs()
-        val out = file.startWrite()
-        try {
-            out.write(encoded.toString().encodeToByteArray())
-            file.finishWrite(out)
-        } catch (e: Exception) {
-            file.failWrite(out)
-            throw e
-        }
+        writeAtomically(encoded.toString().encodeToByteArray())
         return next
     }
 
+    @Synchronized fun clearIdentity(identity: String) {
+        if (!identityKey.matches(identity)) return
+        val remaining = read().filterKeys { it != identity }
+        if (remaining.isEmpty()) {
+            path.delete()
+            return
+        }
+        val encoded = buildJsonObject {
+            remaining.forEach { (id, data) -> put(id, data) }
+        }
+        writeAtomically(encoded.toString().encodeToByteArray())
+    }
+
+    private fun writeAtomically(bytes: ByteArray) {
+        val parent = checkNotNull(path.parentFile)
+        parent.mkdirs()
+        val tmp = File.createTempFile("offline-entries-", ".tmp", parent)
+        try {
+            FileOutputStream(tmp).use { out ->
+                out.write(bytes)
+                out.flush()
+                out.fd.sync()
+            }
+            Files.move(tmp.toPath(), path.toPath(), ATOMIC_MOVE, REPLACE_EXISTING)
+        } finally {
+            tmp.delete()
+        }
+    }
+
     private fun read(): Map<String,JsonElement> = try {
-        file.openRead().use { stream ->
+        if (!path.isFile || path.length() !in 1L..131_072L) return emptyMap()
+        path.inputStream().use { stream ->
             val bytes = ByteArray(131_073)
             var length = 0
             while (length < bytes.size) {

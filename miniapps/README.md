@@ -18,7 +18,7 @@ Go 内置 `backend/internal/httpapi/builtinapps/personal-todo/{v1,v2,v3}/index.h
 
 数据启动为空列表及 revision 0，最多 100 项。条目 ID 和 mutationId 只允许 1–128 个 ASCII 字母、数字、下划线或连字符，条目 ID 唯一，正文非空白且 ≤200 Unicode 码点。PUT 最多 256 KiB，只接受协议中精确的字段、不接受重复键或无效 Unicode。一次成功 PUT 即使清单内容相同也增加 revision；最新一次相同 mutationId、相同完整请求字节的重试返回原结果。当前 mutationId 的正文变化或基准修订不匹配返回 409，不自动覆盖或合并；不保留无限去重历史。会话由进程临时 HMAC 密钥签发，过期或进程重启后需显式申请，不是生产设备配对或账户系统。
 
-每应用独立文件；默认待办在 `backend/data/app-personal-todo.json`（或 `ABU_DATA_DIR`）。损坏或保存失败会禁用该应用数据，不覆盖损坏文件、不影响目录／资源及其他服务；修复文件后重启。此单进程开发快照不支持多进程共享或断电级耐久。错误响应为 `{"error":"代码"}`：400 `invalid_data`，401 `unauthorized` / `invalid_app_token`，403 `app_scope_mismatch`，404 `app_not_found`，409 `revision_conflict` / `mutation_conflict` / `revision_limit`，413 `body_too_large`，503 `storage_unavailable`。
+每应用独立文件；默认待办在旧开发空间为 `ABU_DATA_DIR/app-personal-todo.json`，家庭账号模式为 `ABU_DATA_DIR/household/<账号>/app-personal-todo.json`，应用会话令牌只能访问签发它的那个空间。损坏或保存失败会禁用该应用数据，不覆盖损坏文件、不影响目录／资源及其他服务；修复文件后重启。此单进程开发快照不支持多进程共享或断电级耐久。错误响应为 `{"error":"代码"}`：400 `invalid_data`，401 `unauthorized` / `invalid_app_token`，403 `app_scope_mismatch`，404 `app_not_found`，409 `revision_conflict` / `mutation_conflict` / `revision_limit`，413 `body_too_large`，503 `storage_unavailable`。
 
 ### 原生接入约束
 - 共享层提供 `AppsClient(http)`：`catalog`、`manifest`、`asset`、`openSession`、`getData`、`putData`。使用既有禁止重定向的 HTTP 客户端，下载通过 Content-Type、长度和 SHA-256 核验；读缓存可用 `verifyAppAsset` 重验原始 bytes。会话对象绑定 appId，不给页面序列化。客户端不自动续期或重试。

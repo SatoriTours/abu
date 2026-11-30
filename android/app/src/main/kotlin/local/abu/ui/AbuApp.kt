@@ -2,36 +2,39 @@ package local.abu.ui
 
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.layout.*
-import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.Surface
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
-import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
+import local.abu.BuildConfig
 import local.abu.data.AppsClient
+import local.abu.data.AuthClient
 import local.abu.data.Bot
-import local.abu.data.GeneratedAppsClient
-import local.abu.data.ChatClient
 import local.abu.data.BotsClient
+import local.abu.data.ChatClient
+import local.abu.data.GeneratedAppsClient
 import local.abu.data.HealthClient
-import local.abu.data.HealthResult
 import local.abu.data.TaskClient
 import local.abu.miniapps.ClientTodoService
+import local.abu.miniapps.GeneratedCache
 import local.abu.miniapps.TodoCache
 import local.abu.miniapps.TodoState
+import local.abu.miniapps.todoIdentity
 import local.abu.platform.createHealthHttpClient
 import local.abu.ui.components.*
+import local.abu.ui.model.AuthController
 import local.abu.ui.model.BotsState
-import local.abu.ui.model.ConnectionApplyResult
+import local.abu.ui.model.ClientAuthService
 import local.abu.ui.model.ConnectionPreference
 import local.abu.ui.model.DraftStorage
 import local.abu.ui.model.GeneratedOfflineEntries
@@ -39,13 +42,13 @@ import local.abu.ui.model.GeneratedRoute
 import local.abu.ui.model.GeneratedUiState
 import local.abu.ui.model.InMemoryConnectionStorage
 import local.abu.ui.model.InMemoryDraftStorage
+import local.abu.ui.model.SessionPhase
 import local.abu.ui.model.TasksState
 import local.abu.ui.model.serverScopedCacheDir
 import local.abu.ui.navigation.AppNavigationState
 import local.abu.ui.navigation.ChatScreen
 import local.abu.ui.navigation.NavTab
 import local.abu.ui.theme.ThemePreference
-import local.abu.BuildConfig
 
 @Composable
 internal fun AbuApp(
@@ -58,22 +61,27 @@ internal fun AbuApp(
     val navState = remember { AppNavigationState() }
     val scope = rememberCoroutineScope()
     val http = remember { createHealthHttpClient() }
+    val context = LocalContext.current.applicationContext
 
-    var serverUrl by remember { mutableStateOf(connection.serverUrl) }
-    var serverUrlInput by remember { mutableStateOf(connection.serverUrl) }
-    var devToken by remember { mutableStateOf(connection.token) }
-    var tokenInput by remember { mutableStateOf(connection.token) }
-    var connectionError by remember { mutableStateOf<String?>(null) }
+    var activeServerUrl by remember { mutableStateOf(connection.serverUrl) }
+    var activeToken by remember { mutableStateOf(connection.token) }
+    var sessionEpoch by remember { mutableLongStateOf(0L) }
 
-    val baseUrl: () -> String = remember { { serverUrl } }
+    val baseUrl: () -> String = remember { { activeServerUrl } }
     val health = remember(http) { HealthClient(http, baseUrl) }
+    val authClient = remember(http) { AuthClient(http, baseUrl) }
     val chat = remember(http) { ChatClient(http, baseUrl) }
+
+    var onUnauthorizedRef by remember { mutableStateOf<(String) -> Unit>({}) }
+    val handleUnauthorized: (String) -> Unit = remember { { failedToken -> onUnauthorizedRef(failedToken) } }
+
     val tasks = remember(http) {
         val client = TaskClient(http, baseUrl)
         TasksState(
-            client::listAll,
-            { token, id, text, botId -> client.create(token, id, text, botId) },
-            { token, id, botId -> client.cancel(token, id, botId) },
+            loadTasks = client::listAll,
+            createTask = { token, id, text, botId -> client.create(token, id, text, botId) },
+            cancelTask = { token, id, botId -> client.cancel(token, id, botId) },
+            onUnauthorized = handleUnauthorized,
         )
     }
     val bots = remember(http) {
@@ -85,79 +93,167 @@ internal fun AbuApp(
             },
             update = client::update,
             delete = client::delete,
+            onUnauthorized = handleUnauthorized,
         )
     }
 
-    val context = LocalContext.current.applicationContext
-    val todoCacheRoot = remember(context, serverUrl) {
-        serverScopedCacheDir(context.noBackupFilesDir, "miniapps", serverUrl)
+    val todoCacheRoot = remember(context, activeServerUrl) {
+        serverScopedCacheDir(context.noBackupFilesDir, "miniapps", activeServerUrl)
     }
     val todo = remember(http, todoCacheRoot) {
-        TodoState(TodoCache(todoCacheRoot), ClientTodoService(AppsClient(http, baseUrl)))
+        TodoState(
+            cache = TodoCache(todoCacheRoot),
+            service = ClientTodoService(AppsClient(http, baseUrl)),
+            onUnauthorized = handleUnauthorized,
+        )
     }
     DisposableEffect(todo) { onDispose { todo.close() } }
 
     val generatedClient = remember(http) { GeneratedAppsClient(http, baseUrl) }
-    val generatedRoot = remember(context, serverUrl) {
-        serverScopedCacheDir(context.noBackupFilesDir, "generated-miniapps", serverUrl)
+    val generatedRoot = remember(context, activeServerUrl) {
+        serverScopedCacheDir(context.noBackupFilesDir, "generated-miniapps", activeServerUrl)
     }
-    val offlineEntries = remember(generatedRoot) { GeneratedOfflineEntries(generatedRoot.resolve("native-directory")) }
-    val generated = remember(serverUrl, devToken, generatedClient, generatedRoot) {
-        GeneratedUiState(generatedClient, devToken, generatedRoot, offlineEntries)
+    val offlineEntries = remember(generatedRoot) {
+        GeneratedOfflineEntries(generatedRoot.resolve("native-directory"))
+    }
+    val generated = remember(sessionEpoch, activeServerUrl, activeToken, generatedClient, generatedRoot) {
+        GeneratedUiState(
+            client = generatedClient,
+            token = activeToken,
+            root = generatedRoot,
+            offlineEntries = offlineEntries,
+            onUnauthorized = handleUnauthorized,
+        )
     }
     DisposableEffect(generated) { onDispose { generated.retire() } }
-    var authorShortcut by remember(serverUrl, devToken) { mutableStateOf<Bot?>(null) }
-    var todoDirectory by remember(serverUrl, devToken) { mutableStateOf(false) }
-    var conversations by remember { mutableStateOf(ChatSession(connection.token, drafts)) }
-    val chatRequests = remember(conversations, scope) {
+
+    var authorShortcut by remember(sessionEpoch) { mutableStateOf<Bot?>(null) }
+    var todoDirectory by remember(sessionEpoch) { mutableStateOf(false) }
+    var conversations by remember { mutableStateOf(ChatSession(activeToken, drafts)) }
+    val sessionScope = remember(sessionEpoch, scope) {
         CoroutineScope(scope.coroutineContext + SupervisorJob(scope.coroutineContext[Job]))
     }
-    DisposableEffect(chatRequests) { onDispose { chatRequests.cancel() } }
+    DisposableEffect(sessionScope) { onDispose { sessionScope.cancel() } }
     var selectedChat by remember { mutableStateOf<String?>(null) }
     var discardBotEditor by remember { mutableStateOf(false) }
-    var checking by remember { mutableStateOf(false) }
-    var healthMessage by remember { mutableStateOf("尚未检查") }
 
-    // Keep TodoState bound to the active credential across startup restoration and server switches.
-    LaunchedEffect(todo, devToken) {
-        todo.setToken(devToken)
-    }
-
-    // Synchronize any restored encrypted credentials on first composition.
-    LaunchedEffect(Unit) {
-        if (devToken.isNotBlank()) {
-            bots.setToken(devToken)
-            tasks.setToken(devToken)
+    fun purgeDiskMiniAppCaches(previousUrl: String, previousToken: String) {
+        if (previousToken.isBlank()) return
+        val identity = todoIdentity(previousToken)
+        runCatching {
+            TodoCache(serverScopedCacheDir(context.noBackupFilesDir, "miniapps", previousUrl))
+                .clearIdentity(identity)
+        }
+        runCatching {
+            val genDir = serverScopedCacheDir(context.noBackupFilesDir, "generated-miniapps", previousUrl)
+            GeneratedCache(genDir).clearIdentity(identity)
+            GeneratedOfflineEntries(genDir.resolve("native-directory")).clearIdentity(identity)
         }
     }
 
-    fun switchConnection(nextUrl: String, nextToken: String, clearSavedDrafts: Boolean) {
-        val urlChanged = serverUrl != nextUrl
-        val tokenChanged = devToken != nextToken
-        if (!urlChanged && !tokenChanged) return
-        if (clearSavedDrafts || urlChanged || nextToken.isBlank()) {
+    fun clearActiveSessionState(previousUrl: String, previousToken: String) {
+        sessionScope.cancel()
+        conversations.cancelAll()
+        drafts.clearAll()
+        purgeDiskMiniAppCaches(previousUrl, previousToken)
+        generated.retire()
+        bots.resetSession("")
+        tasks.resetSession("")
+        todo.setToken("")
+        conversations = ChatSession("", drafts)
+        selectedChat = null
+        authorShortcut = null
+        todoDirectory = false
+        discardBotEditor = false
+        navState.resetToHome()
+        activeToken = ""
+        sessionEpoch++
+    }
+
+    fun activateSessionState(nextUrl: String, nextToken: String, clearSavedDrafts: Boolean) {
+        sessionScope.cancel()
+        conversations.cancelAll()
+        if (clearSavedDrafts) {
             drafts.clearAll()
         }
         generated.retire()
-        serverUrl = nextUrl
-        if (urlChanged) {
-            bots.setToken("")
-            tasks.setToken("")
-            todo.setToken("")
-        }
-        bots.setToken(nextToken)
-        tasks.setToken(nextToken)
-        if (!urlChanged) todo.setToken(nextToken)
-        chatRequests.cancel()
+        activeServerUrl = nextUrl
+        activeToken = nextToken
+        bots.resetSession(nextToken)
+        tasks.resetSession(nextToken)
+        todo.setToken(nextToken)
         conversations = ChatSession(nextToken, drafts)
         selectedChat = null
-        navState.backToList()
-        devToken = nextToken
-        healthMessage = "尚未检查"
+        authorShortcut = null
+        todoDirectory = false
+        discardBotEditor = false
+        navState.resetToHome()
+        sessionEpoch++
+    }
+
+    val latestActivateSession by rememberUpdatedState(::activateSessionState)
+    val latestClearSession by rememberUpdatedState(::clearActiveSessionState)
+
+    val auth = remember(connection, authClient, health) {
+        AuthController(
+            connection = connection,
+            service = ClientAuthService(authClient),
+            checkHealth = { targetUrl -> health.check(overrideBaseUrl = targetUrl) },
+            onActivateSession = { url, tok, clearDrafts -> latestActivateSession(url, tok, clearDrafts) },
+            onClearSession = { prevUrl, prevTok -> latestClearSession(prevUrl, prevTok) },
+        )
+    }
+
+    SideEffect {
+        onUnauthorizedRef = { failedToken -> auth.handleApiUnauthorized(failedToken) }
+    }
+
+    // Verify restored account session via GET /api/auth/me on startup.
+    LaunchedEffect(auth) {
+        when (auth.phase) {
+            SessionPhase.RESTORING -> auth.restoreSession()
+            SessionPhase.AUTHENTICATED -> {
+                if (auth.token.isNotBlank()) {
+                    activeServerUrl = auth.serverUrl
+                    activeToken = auth.token
+                    bots.setToken(auth.token)
+                    tasks.setToken(auth.token)
+                    todo.setToken(auth.token)
+                }
+            }
+            SessionPhase.UNAUTHENTICATED, SessionPhase.OFFLINE_RECOVERY -> {
+                activeToken = ""
+                bots.resetSession("")
+                tasks.resetSession("")
+                todo.setToken("")
+            }
+        }
+    }
+
+    // Keep TodoState bound to the active credential across server switches and recreations.
+    LaunchedEffect(todo, activeToken, auth.phase) {
+        todo.setToken(if (auth.phase == SessionPhase.AUTHENTICATED) activeToken else "")
     }
 
     DisposableEffect(http) {
         onDispose { http.close() }
+    }
+
+    if (auth.phase != SessionPhase.AUTHENTICATED) {
+        Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
+            Box(Modifier.fillMaxSize().safeDrawingPadding()) {
+                AuthGateScreen(
+                    auth = auth,
+                    theme = theme,
+                    onSubmitAuth = { scope.launch { auth.submitAuth() } },
+                    onCheckHealth = { scope.launch { auth.checkServerHealth(auth.serverUrlInput) } },
+                    onApplyDevToken = { auth.applyDevToken() },
+                    onRetryRestore = { scope.launch { auth.restoreSession() } },
+                    onSwitchFromRecovery = { auth.switchAccountFromRecovery() },
+                )
+            }
+        }
+        return
     }
 
     val todoBack = navState.currentTab == NavTab.MINIAPPS && todoDirectory
@@ -174,14 +270,18 @@ internal fun AbuApp(
         } else navState.handleBackPressed()
     }
 
-    LaunchedEffect(serverUrl, devToken, navState.currentTab) {
-        if (!bots.loaded && devToken.isNotBlank() && serverUrl.isNotBlank() &&
+    LaunchedEffect(sessionEpoch, activeServerUrl, activeToken, navState.currentTab) {
+        if (!bots.loaded && activeToken.isNotBlank() && activeServerUrl.isNotBlank() &&
             (navState.currentTab == NavTab.CHAT || navState.currentTab == NavTab.TASKS ||
-                navState.currentTab == NavTab.MINIAPPS)) bots.refresh()
+                navState.currentTab == NavTab.MINIAPPS)
+        ) {
+            bots.refresh()
+        }
     }
-    LaunchedEffect(conversations, bots.bots.map { it.id }, navState.currentTab, navState.chatScreen, bots.editing) {
+    LaunchedEffect(sessionEpoch, conversations, bots.bots.map { it.id }, navState.currentTab, navState.chatScreen, bots.editing) {
         if (navState.currentTab != NavTab.CHAT || navState.chatScreen != ChatScreen.LIST ||
-            conversations.token.isBlank() || bots.editing) return@LaunchedEffect
+            conversations.token.isBlank() || bots.editing
+        ) return@LaunchedEffect
         val session = conversations
         bots.bots.chunked(4).forEach { group ->
             coroutineScope {
@@ -189,7 +289,7 @@ internal fun AbuApp(
                     launch {
                         val current = session.forBot(bot.id)
                         if (!current.historyLoaded && !current.busy) {
-                            current.refreshHistory {
+                            current.refreshHistory(onUnauthorized = { handleUnauthorized(session.token) }) {
                                 chat.loadHistory(session.token, bot.id, sessionId = current.sessionId, limit = 50)
                             }
                         }
@@ -203,13 +303,21 @@ internal fun AbuApp(
         AlertDialog(
             onDismissRequest = { discardBotEditor = false },
             title = { Text("放弃角色编辑？") },
-            text = { Text(if (bots.pendingCreate != null) "创建可能已在后台完成；放弃后请刷新列表核对，不要重复创建。"
-                else "尚未保存的角色草稿将丢失。") },
+            text = {
+                Text(
+                    if (bots.pendingCreate != null) "创建可能已在后台完成；放弃后请刷新列表核对，不要重复创建。"
+                    else "尚未保存的角色草稿将丢失。",
+                )
+            },
             dismissButton = { TextButton(onClick = { discardBotEditor = false }) { Text("继续编辑") } },
-            confirmButton = { TextButton(onClick = {
-                discardBotEditor = false
-                bots.discardEditor()
-            }) { Text("确认放弃") } },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        discardBotEditor = false
+                        bots.discardEditor()
+                    },
+                ) { Text("确认放弃") }
+            },
         )
     }
 
@@ -217,22 +325,28 @@ internal fun AbuApp(
         Column(Modifier.fillMaxSize().safeDrawingPadding()) {
             Box(Modifier.weight(1f)) {
                 if (generatedVisible) {
-                    GeneratedCenter(generated,bots.bots,scope,authorShortcut,
+                    GeneratedCenter(
+                        state = generated,
+                        bots = bots.bots,
+                        scope = sessionScope,
+                        author = authorShortcut,
                         onTodo = if (authorShortcut == null) ({ todoDirectory = true }) else null,
                         onBack = {
                             if (generated.route == GeneratedRoute.Center && authorShortcut != null) authorShortcut = null
                             else generated.back()
-                        })
+                        },
+                    )
                 } else when (navState.currentTab) {
                     NavTab.CHAT -> {
                         val bot = bots.bots.firstOrNull { it.id == selectedChat }
                         when {
                             bots.editing -> BotEditorScreen(
-                                bots, onBack = ::closeEditor,
-                                onSave = { scope.launch { bots.save() } },
-                                onRefreshConflict = { scope.launch { bots.refreshConflict() } },
+                                bots,
+                                onBack = ::closeEditor,
+                                onSave = { sessionScope.launch { bots.save() } },
+                                onRefreshConflict = { sessionScope.launch { bots.refreshConflict() } },
                                 onDelete = {
-                                    scope.launch {
+                                    sessionScope.launch {
                                         val deletedId = bots.deleteEditing()
                                         if (deletedId != null) {
                                             conversations.removeBot(deletedId)
@@ -246,7 +360,7 @@ internal fun AbuApp(
                             )
                             navState.chatScreen == ChatScreen.DETAIL && bot != null -> {
                                 val activeSessionId = conversations.activeSessionId(bot.id)
-                                key(conversations, bot.id, activeSessionId) {
+                                key(sessionEpoch, conversations, bot.id, activeSessionId) {
                                     ChatDetailScreen(
                                         client = chat,
                                         token = conversations.token,
@@ -254,8 +368,9 @@ internal fun AbuApp(
                                         state = conversations.forSession(bot.id, activeSessionId),
                                         navState = navState,
                                         bot = bot,
-                                        scope = chatRequests,
+                                        scope = sessionScope,
                                         onEditBot = { bots.startEdit(bot.id) },
+                                        onUnauthorized = { handleUnauthorized(conversations.token) },
                                     ) {
                                         generated.center()
                                         authorShortcut = bot
@@ -263,8 +378,10 @@ internal fun AbuApp(
                                 }
                             }
                             else -> ConversationListScreen(
-                                navState, bots, conversations,
-                                onRefresh = { scope.launch { bots.refresh() } },
+                                navState,
+                                bots,
+                                conversations,
+                                onRefresh = { sessionScope.launch { bots.refresh() } },
                                 onChat = { id -> selectedChat = id; navState.openChatDetail() },
                             )
                         }
@@ -273,68 +390,32 @@ internal fun AbuApp(
                         TasksScreen(
                             state = tasks,
                             bots = bots.bots,
-                            onRefresh = { scope.launch { tasks.refresh() } },
-                            onSubmit = { botId -> scope.launch { tasks.submit(botId) } },
-                            onRerun = { id -> scope.launch { tasks.rerun(id) } },
-                            onCancel = { id -> scope.launch { tasks.cancel(id) } }
+                            onRefresh = { sessionScope.launch { tasks.refresh() } },
+                            onSubmit = { botId -> sessionScope.launch { tasks.submit(botId) } },
+                            onRerun = { id -> sessionScope.launch { tasks.rerun(id) } },
+                            onCancel = { id -> sessionScope.launch { tasks.cancel(id) } },
                         )
                     }
                     NavTab.MINIAPPS -> {
-                        MiniappsScreen(state = todo, scope = scope, onDirectoryBack = { todoDirectory = false })
+                        MiniappsScreen(state = todo, scope = sessionScope, onDirectoryBack = { todoDirectory = false })
                     }
                     NavTab.SETTINGS -> {
                         SettingsScreen(
-                            serverUrl = serverUrl,
-                            serverUrlInput = serverUrlInput,
-                            onServerUrlInputChange = {
-                                serverUrlInput = it
-                                connectionError = null
-                            },
-                            devToken = devToken,
-                            tokenPersisted = connection.persisted,
-                            tokenInput = tokenInput,
-                            onTokenInputChange = {
-                                tokenInput = it
-                                connectionError = null
-                            },
-                            connectionError = connectionError,
-                            onApplyConnection = {
-                                when (val result = connection.apply(serverUrlInput, tokenInput)) {
-                                    is ConnectionApplyResult.Invalid -> {
-                                        connectionError = result.message
-                                    }
-                                    is ConnectionApplyResult.Applied -> {
-                                        connectionError = null
-                                        serverUrlInput = result.serverUrl
-                                        tokenInput = result.token
-                                        switchConnection(result.serverUrl, result.token, clearSavedDrafts = false)
-                                    }
-                                }
-                            },
-                            onClearConnection = {
-                                connection.clearToken()
-                                connectionError = null
-                                tokenInput = ""
-                                switchConnection(serverUrl, "", clearSavedDrafts = true)
-                            },
-                            checking = checking,
-                            onCheckHealth = {
-                                checking = true
-                                healthMessage = "检查中…"
-                                scope.launch {
-                                    try {
-                                        healthMessage = when (val result = health.check()) {
-                                            HealthResult.Connected -> "已连接 Go 服务（$serverUrl）"
-                                            is HealthResult.Failed -> result.message
-                                        }
-                                    } catch (_: TimeoutCancellationException) {
-                                        healthMessage = "连接超时，请重试"
-                                    } finally {
-                                        checking = false
-                                    }
-                                }
-                            },
-                            healthMessage = healthMessage,
+                            serverUrl = auth.serverUrl,
+                            username = auth.username,
+                            authMode = auth.authMode,
+                            tokenPersisted = auth.tokenPersisted,
+                            busy = auth.busy,
+                            healthState = auth.healthState,
+                            onCheckHealth = { scope.launch { auth.checkServerHealth(auth.serverUrl) } },
+                            onLogout = { scope.launch { auth.logout() } },
+                            serverUrlInput = auth.serverUrlInput,
+                            onServerUrlInputChange = auth::updateServerUrlInput,
+                            devTokenInput = auth.devTokenInput,
+                            onDevTokenInputChange = auth::updateDevTokenInput,
+                            connectionError = auth.authError,
+                            onApplyDevToken = { auth.applyDevToken() },
+                            allowCleartext = auth.allowCleartext,
                             theme = theme,
                         )
                     }
@@ -342,8 +423,9 @@ internal fun AbuApp(
             }
             if (!bots.editing && authorShortcut == null &&
                 (navState.currentTab != NavTab.MINIAPPS || !todoDirectory && generated.route == GeneratedRoute.Center) &&
-                navState.showsBottomBar(todo.viewing)) {
-                AbuBottomBar(navState.currentTab,navState::selectTab)
+                navState.showsBottomBar(todo.viewing)
+            ) {
+                AbuBottomBar(navState.currentTab, navState::selectTab)
             }
         }
     }

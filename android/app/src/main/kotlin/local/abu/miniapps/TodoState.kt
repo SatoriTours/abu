@@ -42,7 +42,11 @@ internal class ClientTodoService(private val client: AppsClient) : TodoService {
 internal class TodoConnection(val snapshot: TodoSnapshot, val save: suspend (TodoUpdate) -> TodoSnapshot)
 
 // Compose owns calls on the UI dispatcher. Network suspensions may outlive the current identity.
-internal class TodoState(private val cache: TodoCache, private val service: TodoService) {
+internal class TodoState(
+    private val cache: TodoCache,
+    private val service: TodoService,
+    private val onUnauthorized: (String) -> Unit = {},
+) {
     var generation by mutableStateOf(0L)
         private set
     var viewing by mutableStateOf(false)
@@ -352,9 +356,10 @@ internal class TodoState(private val cache: TodoCache, private val service: Todo
                     savedMutation = null
                     authorizedReadAfterConflict = false
                     authRejected = true
+                    onUnauthorized(current.token)
                 }
                 notice = when (if (denied) "unauthorized" else failure.code) {
-                    "unauthorized" -> "开发令牌未获授权。请到设置核对后刷新目录。"
+                    "unauthorized" -> "登录已失效或凭证无效，请重新登录。"
                     "invalid_app_token", "app_scope_mismatch" -> "小程序会话已失效。请刷新数据重新连接。"
                     "revision_conflict", "mutation_conflict", "revision_limit" -> "服务器数据已变化或达到修订上限。请先刷新，草稿已保留。"
                     "storage_unavailable" -> "后台待办存储不可用；有快照时只能查看。"

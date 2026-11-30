@@ -100,7 +100,7 @@ func NewChatHandlerWithModel(path, token string, provider model.Completer) (http
 }
 
 func NewChatHandlerWithBots(path, token string, provider model.Completer, bots *Bots) (http.Handler, error) {
-	if len(token) < 32 {
+	if token != "" && len(token) < 32 {
 		return nil, errors.New("ABU_DEV_TOKEN must contain at least 32 bytes")
 	}
 	sessions, messages, err := loadChatStore(path, bots)
@@ -139,7 +139,7 @@ func NewChatHandlerWithBots(path, token string, provider model.Completer, bots *
 	mux.HandleFunc("PUT /api/chat/messages/{id}", store.editMessage)
 	mux.HandleFunc("DELETE /api/chat/messages", store.clearMessages)
 	mux.HandleFunc("DELETE /api/chat/messages/{id}", store.deleteMessage)
-	return requireDevToken(token, mux), nil
+	return spaceGuard(token, mux), nil
 }
 
 // loadChatStore reads the snapshot, if any. A damaged file is an error that keeps its bytes
@@ -787,6 +787,16 @@ func (s *chatStore) clearMessages(w http.ResponseWriter, r *http.Request) {
 	}); code != "" {
 		apiError(w, status, code)
 	}
+}
+
+// spaceGuard gates a store's routes with the development token. An empty token marks a space
+// whose caller authenticated the request already (a household account), so those routes are served
+// as they are; every entry point outside a space still goes through requireDevToken.
+func spaceGuard(token string, next http.Handler) http.Handler {
+	if token == "" {
+		return next
+	}
+	return requireDevToken(token, next)
 }
 
 func requireDevToken(token string, next http.Handler) http.Handler {

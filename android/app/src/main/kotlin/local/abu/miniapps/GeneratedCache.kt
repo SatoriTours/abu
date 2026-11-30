@@ -88,6 +88,11 @@ internal class GeneratedCache(private val root: File) {
         }
     }
 
+    @Synchronized fun clearIdentity(identity: String) {
+        if (!identity.matches(Regex("[a-f0-9]{64}"))) return
+        File(root, identity).deleteRecursively()
+    }
+
     private fun file(identity: String, app: String, name: String): File {
         require(identity.matches(Regex("[a-f0-9]{64}")) && validGeneratedAppId(app))
         return File(File(File(root, identity), app), name)

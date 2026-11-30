@@ -69,6 +69,7 @@ internal fun ChatDetailScreen(
     bot: Bot,
     scope: CoroutineScope,
     onEditBot: () -> Unit = {},
+    onUnauthorized: () -> Unit = {},
     onApps: () -> Unit,
 ) {
     val listState = rememberLazyListState()
@@ -130,9 +131,15 @@ internal fun ChatDetailScreen(
         }
     }
 
+    fun reportIfUnauthorized(e: Exception): Boolean {
+        val unauth = (e as? ChatException)?.let { it.statusCode == 401 || it.code == "unauthorized" } == true
+        if (unauth) onUnauthorized()
+        return unauth
+    }
+
     LaunchedEffect(state, token, refresh) {
         if (token.isBlank() || state.busy) return@LaunchedEffect
-        state.refreshHistory {
+        state.refreshHistory(onUnauthorized = onUnauthorized) {
             client.loadHistory(token, state.botId, sessionId = state.sessionId, limit = CHAT_PAGE_LIMIT)
         }
     }
@@ -145,7 +152,8 @@ internal fun ChatDetailScreen(
             session.setSessions(bot.id, loaded)
         } catch (e: CancellationException) {
             throw e
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            reportIfUnauthorized(e)
         }
     }
 
@@ -226,7 +234,7 @@ internal fun ChatDetailScreen(
     fun loadOlder() {
         if (token.isBlank() || !state.hasMore || state.loadingOlder || state.busy) return
         scope.launch {
-            val added = state.loadOlderHistory { beforeId ->
+            val added = state.loadOlderHistory(onUnauthorized = onUnauthorized) { beforeId ->
                 client.loadHistory(
                     token = token,
                     botId = state.botId,
@@ -269,6 +277,7 @@ internal fun ChatDetailScreen(
                 }
                 throw e
             } catch (e: Exception) {
+                if (reportIfUnauthorized(e)) return@launch
                 state.error = (e as? ChatException)?.message
                     ?: if (saved) "消息已保存，回复未确认；请刷新历史" else "保存失败，内容已保留，可重试"
                 if (saved) refreshAfterError()
@@ -291,6 +300,7 @@ internal fun ChatDetailScreen(
                 }
                 throw e
             } catch (e: Exception) {
+                if (reportIfUnauthorized(e)) return@launch
                 state.error = (e as? ChatException)?.message ?: "回复未确认，请刷新历史后再操作"
                 refreshAfterError()
             } finally {
@@ -318,6 +328,7 @@ internal fun ChatDetailScreen(
                 }
                 throw e
             } catch (e: Exception) {
+                if (reportIfUnauthorized(e)) return@launch
                 state.error = (e as? ChatException)?.message
                     ?: if (edited) "消息已修改，回复未确认；请刷新历史" else "修改消息失败，请重试"
                 if (edited) refreshAfterError()
@@ -339,6 +350,7 @@ internal fun ChatDetailScreen(
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
+                if (reportIfUnauthorized(e)) return@launch
                 state.error = (e as? ChatException)?.message ?: "删除失败，请重试"
             } finally {
                 state.busy = false
@@ -358,6 +370,7 @@ internal fun ChatDetailScreen(
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
+                if (reportIfUnauthorized(e)) return@launch
                 state.error = (e as? ChatException)?.message ?: "清空对话失败，请重试"
             } finally {
                 state.busy = false
@@ -386,6 +399,7 @@ internal fun ChatDetailScreen(
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
+                if (reportIfUnauthorized(e)) return@launch
                 sessionError = (e as? ChatException)?.message ?: "新建会话失败，请重试"
             } finally {
                 sessionBusy = false
@@ -409,6 +423,7 @@ internal fun ChatDetailScreen(
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
+                if (reportIfUnauthorized(e)) return@launch
                 sessionError = (e as? ChatException)?.message ?: "重命名失败，请重试"
             } finally {
                 sessionBusy = false
@@ -429,6 +444,7 @@ internal fun ChatDetailScreen(
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
+                if (reportIfUnauthorized(e)) return@launch
                 sessionError = (e as? ChatException)?.message ?: "删除会话失败，请重试"
             } finally {
                 sessionBusy = false
@@ -1158,7 +1174,7 @@ internal fun ChatDetailScreen(
                 item {
                     Text(
                         when {
-                            token.isBlank() -> "请先在设置中应用开发令牌，再开始对话。"
+                            token.isBlank() -> "请先登录家庭账号，再开始对话。"
                             state.busy -> "正在读取对话…"
                             state.historyLoaded -> "还没有对话，和${bot.name}说点什么吧。"
                             else -> "连接后台后才能读取对话。"

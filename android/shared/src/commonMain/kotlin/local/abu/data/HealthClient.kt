@@ -20,9 +20,11 @@ class HealthClient(
     // Resolved per request so a changed setting reaches the client that already exists.
     private val baseUrl: () -> String = { DEFAULT_SERVER_BASE_URL },
 ) {
-    suspend fun check(): HealthResult = try {
+    suspend fun check(overrideBaseUrl: String? = null): HealthResult = try {
+        val origin = (overrideBaseUrl ?: baseUrl()).trimEnd('/')
+        if (origin.isEmpty()) return HealthResult.Failed("请先填写有效的服务地址")
         withTimeout(8_000) {
-            client.prepareGet(baseUrl().trimEnd('/') + "/healthz").execute { response ->
+            client.prepareGet(origin + "/healthz").execute { response ->
                 if (response.status != HttpStatusCode.OK) {
                     return@execute HealthResult.Failed("服务返回 HTTP ${response.status.value}")
                 }
@@ -44,6 +46,6 @@ class HealthClient(
     } catch (cancelled: CancellationException) {
         throw cancelled
     } catch (_: Exception) {
-        HealthResult.Failed("无法连接服务，请检查后端和设备端口转发")
+        HealthResult.Failed("无法连接服务器，请检查服务地址和网络")
     }
 }

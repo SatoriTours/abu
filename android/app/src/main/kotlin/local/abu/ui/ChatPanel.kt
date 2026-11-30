@@ -85,6 +85,13 @@ internal class ChatSession(
         botSessions.remove(botId)
         drafts.removeBot(botId)
     }
+
+    fun cancelAll() {
+        conversations.values.forEach { it.activeReplyJob?.cancel() }
+        conversations.clear()
+        activeSessions.clear()
+        botSessions.clear()
+    }
 }
 
 class ChatState(
@@ -184,22 +191,36 @@ class ChatState(
         else messages.map { if (it.id == message.id) message else it }
     }
 
-    internal suspend fun refreshHistory(load: suspend () -> ChatHistory) {
+    internal suspend fun refreshHistory(
+        onUnauthorized: () -> Unit = {},
+        load: suspend () -> ChatHistory,
+    ) {
         busy = true
         error = null
         try {
             applyHistory(load())
         } catch (e: CancellationException) {
             throw e
-        } catch (_: Exception) {
+        } catch (e: Exception) {
             currentCoroutineContext().ensureActive()
-            error = "读取对话失败，请检查连接后刷新。"
+            val unauthorized = (e as? local.abu.data.ChatException)?.let {
+                it.statusCode == 401 || it.code == "unauthorized"
+            } == true
+            if (unauthorized) {
+                error = "登录已失效，请重新登录。"
+                onUnauthorized()
+            } else {
+                error = "读取对话失败，请检查连接后刷新。"
+            }
         } finally {
             busy = false
         }
     }
 
-    internal suspend fun loadOlderHistory(load: suspend (String) -> ChatHistory): Int {
+    internal suspend fun loadOlderHistory(
+        onUnauthorized: () -> Unit = {},
+        load: suspend (String) -> ChatHistory,
+    ): Int {
         val cursor = nextBefore ?: return 0
         if (!hasMore || loadingOlder || busy) return 0
         loadingOlder = true
@@ -210,9 +231,17 @@ class ChatState(
             prependOlderHistory(older)
         } catch (e: CancellationException) {
             throw e
-        } catch (_: Exception) {
+        } catch (e: Exception) {
             currentCoroutineContext().ensureActive()
-            error = "加载更早消息失败，请重试。"
+            val unauthorized = (e as? local.abu.data.ChatException)?.let {
+                it.statusCode == 401 || it.code == "unauthorized"
+            } == true
+            if (unauthorized) {
+                error = "登录已失效，请重新登录。"
+                onUnauthorized()
+            } else {
+                error = "加载更早消息失败，请重试。"
+            }
             0
         } finally {
             loadingOlder = false

@@ -113,7 +113,7 @@ internal class GeneratedRetryGate {
 }
 
 internal fun generatedError(error: Exception) = when ((error as? GeneratedAppsException)?.code) {
-    "unauthorized", "invalid_app_token" -> "开发令牌或应用会话未获授权，请核对令牌并刷新。"
+    "unauthorized", "invalid_app_token" -> "登录已失效或应用会话未获授权，请重新登录或刷新。"
     "revision_conflict", "mutation_conflict", "version_conflict", "publication_conflict" ->
         "后台修订已变化。请先刷新核对；不会自动覆盖。"
     "draft_hash_conflict", "draft_not_ready" -> "草稿尚不可发布或内容已变化，请刷新并重新预览。"

@@ -180,7 +180,7 @@ internal fun ConversationListScreen(
                 }
             }
             val notice = when {
-                !state.hasToken -> "请先在设置中应用开发令牌。"
+                !state.hasToken -> "请先登录家庭账号。"
                 state.error != null -> state.error
                 state.busy -> "正在读取角色…"
                 rows.isEmpty() && nav.searchQuery.isNotBlank() -> "没有匹配的对话"
@@ -188,12 +188,26 @@ internal fun ConversationListScreen(
                 else -> null
             }
             notice?.let {
-                Text(
-                    it,
-                    Modifier.padding(start = 4.dp, bottom = 6.dp),
-                    style = MaterialTheme.typography.bodySmall,
-                    color = colors.onSurfaceVariant,
-                )
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(start = 4.dp, bottom = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Text(
+                        it,
+                        modifier = Modifier.weight(1f),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = if (state.error != null) colors.error else colors.onSurfaceVariant,
+                    )
+                    if (state.error != null && state.hasToken && !state.busy) {
+                        TextButton(
+                            onClick = onRefresh,
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                        ) {
+                            Text("重试")
+                        }
+                    }
+                }
             }
         }
         itemsIndexed(rows, key = { _, item -> item.first.id }) { index, (bot, chat, row) ->

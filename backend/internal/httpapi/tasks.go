@@ -87,7 +87,7 @@ func NewTaskAPIWithGenerated(path, token string, provider model.Completer, timeo
 }
 
 func newTaskAPI(path, token string, provider model.Completer, timeout, draftTimeout time.Duration, bots *Bots, generated *Generated) (*TaskAPI, error) {
-	if len(token) < 32 {
+	if token != "" && len(token) < 32 {
 		return nil, errors.New("ABU_DEV_TOKEN must contain at least 32 bytes")
 	}
 	if timeout <= 0 || draftTimeout <= 0 {
@@ -119,7 +119,7 @@ func newTaskAPI(path, token string, provider model.Completer, timeout, draftTime
 	mux.HandleFunc("POST /api/tasks", api.create)
 	mux.HandleFunc("GET /api/tasks/{id}", api.record)
 	mux.HandleFunc("POST /api/tasks/{id}/cancel", api.record)
-	api.handler = requireDevToken(token, mux)
+	api.handler = spaceGuard(token, mux)
 
 	if generated != nil {
 		generated.worker = api
@@ -138,7 +138,7 @@ func newTaskAPI(path, token string, provider model.Completer, timeout, draftTime
 
 // NewUnavailableTaskHandler reports a startup storage fault without exposing it or starting a worker.
 func NewUnavailableTaskHandler(token string) http.Handler {
-	return requireDevToken(token, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	return spaceGuard(token, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		taskError(w, http.StatusServiceUnavailable, "storage_unavailable")
 	}))
 }

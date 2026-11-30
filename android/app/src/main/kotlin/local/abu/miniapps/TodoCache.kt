@@ -127,6 +127,11 @@ internal class TodoCache(private val root: File) {
         }
     }
 
+    fun clearIdentity(identity: String) {
+        if (!identity.matches(Partition)) return
+        File(root, "$identity-$TodoAppId").deleteRecursively()
+    }
+
     private fun DataInputStream.readVersion() = readUTF().also { require(it in TodoVersions) }
 
     private fun DataInputStream.readItems(): List<TodoItem> {

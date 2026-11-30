@@ -28,6 +28,7 @@ internal class GeneratedUiState(
     val token: String,
     root: File,
     private val offlineEntries: GeneratedOfflineEntries,
+    private val onUnauthorized: (String) -> Unit = {},
 ) {
     private var alive = true
     private val cache = GeneratedCache(root)
@@ -466,6 +467,7 @@ internal class GeneratedUiState(
                 cached = emptyList()
                 jobs = emptyList()
                 job = null
+                onUnauthorized(token)
             }
             notice = if (api?.code == "pending_blocks_version") "此应用有未确认的数据变更。请先打开应用处理，再修改或切换版本。"
                 else if (api?.code == "retry_unavailable") "请先在应用内刷新，再处理未确认的数据变更。"

@@ -12,8 +12,9 @@
 ```sh
 go run ./cmd/abu -model-env "$HOME/.config/abu/model.env"
 ```
-同时必须配置独立的 ABU_DEV_TOKEN（至少 32 字节随机值）供安卓访问本机 API；这不是模型 API Key。
-记录目录由 ABU_DATA_DIR 指定，默认当前工作目录 data。不要公开此开发服务。
+安卓访问本机 API 需要家庭账号的会话令牌（注册/登录见 household.md）；旧开发空间则使用独立的 ABU_DEV_TOKEN（至少 32 字节随机值）。两者都不是模型 API Key。
+记录目录由 ABU_DATA_DIR 指定，默认当前工作目录 data，家庭账号的空间位于其 household/<账号>/ 子目录。正式部署必须 HTTPS，不要公开明文开发服务。
+一份模型配置由服务端所有账号共用；未配置模型时角色、会话、消息与数据仍可用，只有回复和任务返回 503 model_not_configured。
 -model-env 默认不读取任何文件；没有模型密钥时仍可使用记录模式。
 文件权限须仅当前用户可读写（600），解析器只接收已知 KEY=value，不执行 shell，不展开变量。
 模型文件可包含 API_KEY 对应变量及上述 Base URL/Name 变量；不接受未知或重复条目。
