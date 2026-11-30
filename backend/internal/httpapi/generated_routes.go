@@ -195,6 +195,7 @@ func (g *Generated) cancelJob(w http.ResponseWriter, r *http.Request) {
 		if g.activeID == j.ID && g.cancel != nil {
 			g.cancel()
 		}
+		g.notifyLocked()
 	}
 	writeJSON(w, 200, j.view())
 }

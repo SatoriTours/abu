@@ -5,16 +5,29 @@ import java.io.File
 import java.util.UUID
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import local.abu.data.*
 import local.abu.miniapps.*
 
 internal enum class GenerationAction { NEW, UPDATE, SUGGEST }
-internal data class GenerationForm(val action: GenerationAction, val botId: String?, val target: GeneratedApp? = null,
-    val name: String = "", val request: String = "")
+internal data class GenerationForm(
+    val action: GenerationAction,
+    val botId: String?,
+    val target: GeneratedApp? = null,
+    val name: String = "",
+    val request: String = "",
+    val chatContext: ChatDistillationContext? = null,
+    val selectedTurnIds: Set<String> = emptySet(),
+    val requestEdited: Boolean = false,
+    val trimmedFromCodePoints: Int? = null,
+)
 internal sealed interface GeneratedRoute {
     data object Center : GeneratedRoute
     data class Form(val form: GenerationForm) : GeneratedRoute
@@ -59,9 +72,21 @@ internal class GeneratedUiState(
         private set
     var previewSeen by mutableStateOf(false)
         private set
+    var pendingFormReplace by mutableStateOf<PendingFormReplace?>(null)
+        private set
+    var draftProgress by mutableStateOf<DraftProgressState?>(null)
+        private set
+    private var progressWatchJob: Job? = null
+    private var progressWatchId: String? = null
     val retryGate = GeneratedRetryGate()
     private val themeRemount = GeneratedThemeRemount()
     val canGoBack get() = (!busy || themeRemount.running) && !generation.busy && !publication.busy
+    val needsDiscardFormConfirmation: Boolean
+        get() {
+            val form = (route as? GeneratedRoute.Form)?.form ?: return false
+            return generation.pending == null &&
+                (form.request.isNotEmpty() || form.action == GenerationAction.NEW && form.name.isNotEmpty())
+        }
     val hasToken get() = token.isNotBlank()
     val runtime = GeneratedRuntimeState(GeneratedRuntimeNetwork(client, token), root, token,
         identityStillActive = { alive }, changed = { page = it })
@@ -80,6 +105,8 @@ internal class GeneratedUiState(
 
     fun retire() {
         alive = false
+        stopDraftProgress()
+        pendingFormReplace = null
         themeRemount.cancel()
         generation.retire()
         publication.retire()
@@ -89,6 +116,8 @@ internal class GeneratedUiState(
 
     fun center() {
         if (busy || generation.busy || publication.busy) return
+        stopDraftProgress()
+        pendingFormReplace = null
         leavePage()
         route = GeneratedRoute.Center
         notice = null
@@ -98,16 +127,51 @@ internal class GeneratedUiState(
         if (!canGoBack) return
         val from = route
         val original = (from as? GeneratedRoute.View)?.previewJob
+        stopDraftProgress()
+        pendingFormReplace = null
         leavePage()
         route = if (original != null) GeneratedRoute.Job(original) else GeneratedRoute.Center
         notice = null
     }
 
-    fun start(action: GenerationAction, botId: String?, target: GeneratedApp? = null) {
+    fun start(
+        action: GenerationAction,
+        botId: String?,
+        target: GeneratedApp? = null,
+        chatContext: ChatDistillationContext? = null,
+        focusedMessageId: String? = null,
+    ) {
         if (!hasToken || busy || generation.pending != null) return
+        stopDraftProgress()
+        pendingFormReplace = null
         leavePage()
         notice = null
-        route = GeneratedRoute.Form(GenerationForm(action, botId, target, name = target?.name.orEmpty()))
+        val scopedContext = chatContext?.takeIf {
+            action != GenerationAction.SUGGEST && it.matches(identity, botId) && it.turns.isNotEmpty()
+        }
+        val selectedIds = if (scopedContext != null) {
+            selectInitialDistillationTurnIds(scopedContext, action, target?.name, focusedMessageId)
+        } else {
+            emptySet()
+        }
+        val initialRequest = if (scopedContext != null) {
+            composeDistilledRequest(scopedContext, selectedIds, action, target?.name)
+        } else {
+            ""
+        }
+        route = GeneratedRoute.Form(
+            GenerationForm(
+                action = action,
+                botId = botId,
+                target = target,
+                name = target?.name.orEmpty(),
+                request = initialRequest,
+                chatContext = scopedContext,
+                selectedTurnIds = selectedIds,
+                requestEdited = false,
+                trimmedFromCodePoints = null,
+            ),
+        )
     }
 
     fun redo(previous: GeneratedJob) {
@@ -122,20 +186,171 @@ internal class GeneratedUiState(
             notice = "目标应用暂不可用。请先返回刷新应用中心。"
             return
         }
-        start(action,summary.botId,app)
+        start(action, summary.botId, app, chatContext = null)
         val form = (route as? GeneratedRoute.Form)?.form ?: return
-        setForm(form.copy(name = summary.name ?: form.name, request = previous.request))
+        setForm(form.copy(name = summary.name ?: form.name, request = previous.request, requestEdited = true))
     }
 
     fun setForm(value: GenerationForm) {
         if (route is GeneratedRoute.Form && generation.pending == null && !busy && !generation.busy) {
-            route = GeneratedRoute.Form(value)
+            pendingFormReplace = null
+            val sanitized = if (value.chatContext != null &&
+                (!value.chatContext.matches(identity, value.botId) || value.action == GenerationAction.SUGGEST)
+            ) {
+                value.copy(chatContext = null, selectedTurnIds = emptySet())
+            } else {
+                value
+            }
+            route = GeneratedRoute.Form(sanitized)
         }
     }
 
+    fun toggleDistillationTurn(messageId: String) =
+        requestFormReplace(PendingFormReplace.ToggleTurn(messageId))
+
+    fun selectAllDistillationTurns() =
+        requestFormReplace(PendingFormReplace.SelectAll)
+
+    fun clearDistillationSelection() =
+        requestFormReplace(PendingFormReplace.ClearSelection)
+
+    fun restoreDistilledRequest() =
+        requestFormReplace(PendingFormReplace.RestoreSelected)
+
+    fun switchFormMode(action: GenerationAction, target: GeneratedApp? = null) {
+        if (action == GenerationAction.SUGGEST) return
+        val resolvedTarget = if (action == GenerationAction.UPDATE) target else null
+        requestFormReplace(PendingFormReplace.SwitchMode(action, resolvedTarget))
+    }
+
+    fun trimFormRequest() =
+        requestFormReplace(PendingFormReplace.TrimToLimit)
+
+    fun cancelFormReplace() {
+        pendingFormReplace = null
+    }
+
+    fun confirmFormReplace() {
+        val action = pendingFormReplace ?: return
+        pendingFormReplace = null
+        applyFormReplace(action)
+    }
+
+    private fun hasManualRequestToProtect(form: GenerationForm): Boolean = form.requestEdited
+
+    private fun isActionApplicable(form: GenerationForm, action: PendingFormReplace): Boolean {
+        val scoped = form.chatContext?.takeIf { it.matches(identity, form.botId) }
+        return when (action) {
+            is PendingFormReplace.ToggleTurn ->
+                scoped != null && scoped.turns.any { it.messageId == action.messageId }
+            PendingFormReplace.SelectAll ->
+                scoped != null && scoped.turns.isNotEmpty() &&
+                    (form.selectedTurnIds.size < scoped.turns.size || hasManualRequestToProtect(form))
+            PendingFormReplace.ClearSelection ->
+                scoped != null && (form.selectedTurnIds.isNotEmpty() || form.request.isNotEmpty())
+            PendingFormReplace.RestoreSelected ->
+                scoped != null && form.selectedTurnIds.isNotEmpty() &&
+                    (form.requestEdited || form.trimmedFromCodePoints != null)
+            PendingFormReplace.TrimToLimit ->
+                codePointLength(form.request) > GENERATED_REQUEST_MAX_CODE_POINTS
+            is PendingFormReplace.SwitchMode ->
+                action.action != GenerationAction.SUGGEST &&
+                    (action.action != GenerationAction.UPDATE || action.target != null) &&
+                    (action.action != form.action || action.target != form.target)
+        }
+    }
+
+    private fun requestFormReplace(action: PendingFormReplace) {
+        if (generation.pending != null || busy || generation.busy) return
+        val form = (route as? GeneratedRoute.Form)?.form ?: return
+        if (!isActionApplicable(form, action)) return
+        if (hasManualRequestToProtect(form)) {
+            pendingFormReplace = action
+        } else {
+            applyFormReplace(action)
+        }
+    }
+
+    private fun applyFormReplace(action: PendingFormReplace) {
+        val form = (route as? GeneratedRoute.Form)?.form ?: return
+        if (!isActionApplicable(form, action)) return
+        val context = form.chatContext?.takeIf { it.matches(identity, form.botId) }
+        val updated = when (action) {
+            is PendingFormReplace.ToggleTurn -> {
+                val ctx = context ?: return
+                val nextSelected = if (action.messageId in form.selectedTurnIds) {
+                    form.selectedTurnIds - action.messageId
+                } else {
+                    form.selectedTurnIds + action.messageId
+                }
+                form.copy(
+                    selectedTurnIds = nextSelected,
+                    request = composeDistilledRequest(ctx, nextSelected, form.action, form.target?.name),
+                    requestEdited = false,
+                    trimmedFromCodePoints = null,
+                )
+            }
+            PendingFormReplace.SelectAll -> {
+                val ctx = context ?: return
+                val allIds = ctx.turns.mapTo(LinkedHashSet()) { it.messageId }
+                form.copy(
+                    selectedTurnIds = allIds,
+                    request = composeDistilledRequest(ctx, allIds, form.action, form.target?.name),
+                    requestEdited = false,
+                    trimmedFromCodePoints = null,
+                )
+            }
+            PendingFormReplace.ClearSelection -> {
+                if (context == null) return
+                form.copy(
+                    selectedTurnIds = emptySet(),
+                    request = "",
+                    requestEdited = false,
+                    trimmedFromCodePoints = null,
+                )
+            }
+            PendingFormReplace.RestoreSelected -> {
+                val ctx = context ?: return
+                form.copy(
+                    request = composeDistilledRequest(ctx, form.selectedTurnIds, form.action, form.target?.name),
+                    requestEdited = false,
+                    trimmedFromCodePoints = null,
+                )
+            }
+            PendingFormReplace.TrimToLimit -> {
+                val trimmed = trimRequestToLimit(form.request, GENERATED_REQUEST_MAX_CODE_POINTS)
+                if (!trimmed.wasTrimmed) return
+                form.copy(
+                    request = trimmed.text,
+                    requestEdited = true,
+                    trimmedFromCodePoints = trimmed.originalCodePoints,
+                )
+            }
+            is PendingFormReplace.SwitchMode -> {
+                val resolvedTarget = if (action.action == GenerationAction.UPDATE) action.target else null
+                val rebuildFromQuotes = context != null && form.selectedTurnIds.isNotEmpty()
+                val nextRequest = if (rebuildFromQuotes) {
+                    composeDistilledRequest(context, form.selectedTurnIds, action.action, resolvedTarget?.name)
+                } else {
+                    form.request
+                }
+                // Preserve form.name across NEW <-> UPDATE switches so the user's NEW app name is never lost.
+                form.copy(
+                    action = action.action,
+                    target = resolvedTarget,
+                    request = nextRequest,
+                    requestEdited = if (rebuildFromQuotes) false else form.requestEdited,
+                    trimmedFromCodePoints = if (rebuildFromQuotes) null else form.trimmedFromCodePoints,
+                )
+            }
+        }
+        setForm(updated)
+    }
+
     fun canGenerate(form: GenerationForm) = modelConfigured != false && !busy && !generation.busy &&
-        generation.pending == null && form.botId != null && validText(form.request,4000) &&
-        (form.action == GenerationAction.NEW && validText(form.name,80) || form.target != null)
+        generation.pending == null && pendingFormReplace == null && form.botId != null &&
+        validText(form.request, GENERATED_REQUEST_MAX_CODE_POINTS) &&
+        (form.action == GenerationAction.NEW && validText(form.name, GENERATED_NAME_MAX_CODE_POINTS) || form.target != null)
 
     suspend fun refreshCenter() = operation {
         try {
@@ -160,7 +375,7 @@ internal class GeneratedUiState(
     }
 
     suspend fun submit(form: GenerationForm) = operation {
-        if (generation.pending != null || !inputsValid(form)) return@operation
+        if (generation.pending != null || pendingFormReplace != null || !inputsValid(form)) return@operation
         val bot = requireNotNull(form.botId)
         val app = form.target
         val id = uuid()
@@ -188,19 +403,154 @@ internal class GeneratedUiState(
         validText(form.request,4000) && (form.action != GenerationAction.NEW || validText(form.name,80))
 
     suspend fun seeJob(id: String) = operation {
+        stopDraftProgress(keepJobId = id)
         leavePage()
         route = GeneratedRoute.Job(id)
         if (job?.summary?.id != id) job = null
         loadJob(id)
+        if (job?.summary?.id == id && job?.summary?.status in TERMINAL_JOB_STATUSES) {
+            stopDraftProgress(onlyJobId = id)
+        }
     }
 
     suspend fun cancel(id: String) = operation {
         val result = client.cancel(token, id)
         current()
         updateJob(result)
+        if (result.summary.status in TERMINAL_JOB_STATUSES) {
+            stopDraftProgress(onlyJobId = id)
+        }
+    }
+
+    fun stopDraftProgress(onlyJobId: String? = null, keepJobId: String? = null) {
+        val activeId = progressWatchId
+        if (keepJobId != null && activeId == keepJobId) {
+            if (draftProgress?.jobId != keepJobId) draftProgress = null
+            return
+        }
+        if (onlyJobId != null && activeId != null && activeId != onlyJobId) {
+            if (draftProgress?.jobId == onlyJobId) draftProgress = null
+            return
+        }
+        val activeJob = progressWatchJob
+        progressWatchJob = null
+        progressWatchId = null
+        activeJob?.cancel()
+        if (onlyJobId == null || draftProgress?.jobId == onlyJobId) {
+            draftProgress = null
+        }
+    }
+
+    /**
+     * Subscribes once to the read-only SSE progress stream for a foreground-visible non-terminal
+     * draft job. Never sets [busy], never blocks cancel/refresh, and verifies final hash/manifest
+     * via one GET detail read on terminal events before preview can be enabled.
+     */
+    suspend fun observeDraftProgress(id: String) {
+        if (!alive || !hasToken) return
+        if ((route as? GeneratedRoute.Job)?.id != id) return
+        val summary = job?.takeIf { it.summary.id == id }?.summary ?: jobs.firstOrNull { it.id == id }
+        if (summary?.kind != "draft") return
+        if (summary.status in TERMINAL_JOB_STATUSES) return
+        if (progressWatchId == id && progressWatchJob?.isActive == true) return
+
+        stopDraftProgress(keepJobId = id)
+        draftProgress = DraftProgressState(jobId = id, phase = null, streamStatus = DraftProgressStreamStatus.CONNECTING)
+
+        coroutineScope {
+            val watch = launch(start = CoroutineStart.LAZY) {
+                try {
+                    val outcome = client.watchDraftProgress(token, id) { phase ->
+                        current()
+                        if ((route as? GeneratedRoute.Job)?.id != id) {
+                            throw CancellationException("Left draft job detail")
+                        }
+                        draftProgress = DraftProgressState(
+                            jobId = id,
+                            phase = phase,
+                            streamStatus = if (phase.terminal) DraftProgressStreamStatus.ENDED_TERMINAL else DraftProgressStreamStatus.LIVE,
+                            verifyingTerminal = phase.terminal,
+                        )
+                    }
+                    current()
+                    if ((route as? GeneratedRoute.Job)?.id != id) return@launch
+                    when (outcome) {
+                        DraftProgressStreamOutcome.TERMINAL -> {
+                            draftProgress = draftProgress?.copy(
+                                streamStatus = DraftProgressStreamStatus.ENDED_TERMINAL,
+                                verifyingTerminal = true,
+                            )
+                            try {
+                                val verified = client.job(token, id)
+                                current()
+                                if ((route as? GeneratedRoute.Job)?.id != id) return@launch
+                                updateJob(verified)
+                                draftProgress = draftProgress?.copy(verifyingTerminal = false)
+                            } catch (e: CancellationException) {
+                                throw e
+                            } catch (e: Exception) {
+                                current()
+                                val api = e as? GeneratedAppsException
+                                if (api?.code == "unauthorized" || (api?.statusCode == 401 && api.code != "invalid_app_token")) {
+                                    applyUnauthorized(api)
+                                } else {
+                                    draftProgress = draftProgress?.copy(
+                                        verifyingTerminal = false,
+                                        streamStatus = DraftProgressStreamStatus.DISCONNECTED,
+                                    )
+                                    notice = "任务已到达终态，但核实详情失败；请点击「刷新原任务」核实清单后再预览。"
+                                }
+                            }
+                        }
+                        DraftProgressStreamOutcome.UNSUPPORTED -> {
+                            draftProgress = DraftProgressState(
+                                jobId = id,
+                                phase = draftProgress?.phase,
+                                streamStatus = DraftProgressStreamStatus.UNSUPPORTED,
+                            )
+                        }
+                        DraftProgressStreamOutcome.DISCONNECTED -> {
+                            draftProgress = DraftProgressState(
+                                jobId = id,
+                                phase = draftProgress?.phase,
+                                streamStatus = DraftProgressStreamStatus.DISCONNECTED,
+                            )
+                        }
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: GeneratedAppsException) {
+                    current()
+                    if (e.code == "unauthorized" || (e.statusCode == 401 && e.code != "invalid_app_token")) {
+                        applyUnauthorized(e)
+                    } else {
+                        draftProgress = DraftProgressState(
+                            jobId = id,
+                            phase = draftProgress?.phase,
+                            streamStatus = DraftProgressStreamStatus.DISCONNECTED,
+                        )
+                    }
+                }
+            }
+            progressWatchJob = watch
+            progressWatchId = id
+            try {
+                watch.start()
+                watch.join()
+            } finally {
+                if (progressWatchJob === watch) {
+                    progressWatchJob = null
+                    progressWatchId = null
+                }
+                if (!alive || (route as? GeneratedRoute.Job)?.id != id) {
+                    if (draftProgress?.jobId == id) draftProgress = null
+                }
+            }
+        }
     }
 
     private suspend fun jumpToJob(summary: GeneratedJobSummary) {
+        stopDraftProgress()
         job = null
         replaceSummary(summary)
         route = GeneratedRoute.Job(summary.id)
@@ -225,12 +575,17 @@ internal class GeneratedUiState(
 
     fun manage(app: GeneratedApp) {
         if (busy) return
+        stopDraftProgress()
         leavePage()
         route = GeneratedRoute.Versions(app)
         notice = null
     }
 
     suspend fun preview(job: GeneratedJob) = operation {
+        if (job.summary.status != "ready" || job.summary.kind != "draft" || job.manifest == null) {
+            throw GeneratedAppsException("draft_not_ready")
+        }
+        stopDraftProgress()
         previewSeen = false
         renderingFailed = false
         runtime.openPreview(job.summary.id)
@@ -460,14 +815,7 @@ internal class GeneratedUiState(
             current()
             val api = e as? GeneratedAppsException
             if (api?.code == "unauthorized" || api?.statusCode == 401 && api.code != "invalid_app_token") {
-                leavePage()
-                route = GeneratedRoute.Center
-                denial = true
-                apps = emptyList()
-                cached = emptyList()
-                jobs = emptyList()
-                job = null
-                onUnauthorized(token)
+                applyUnauthorized(api)
             }
             notice = if (api?.code == "pending_blocks_version") "此应用有未确认的数据变更。请先打开应用处理，再修改或切换版本。"
                 else if (api?.code == "retry_unavailable") "请先在应用内刷新，再处理未确认的数据变更。"
@@ -478,9 +826,24 @@ internal class GeneratedUiState(
         }
     }
 
+    private fun applyUnauthorized(error: GeneratedAppsException) {
+        stopDraftProgress()
+        pendingFormReplace = null
+        leavePage()
+        route = GeneratedRoute.Center
+        denial = true
+        apps = emptyList()
+        cached = emptyList()
+        jobs = emptyList()
+        job = null
+        notice = generatedError(error)
+        onUnauthorized(token)
+    }
+
     private fun uuid() = UUID.randomUUID().toString()
 }
 
+private val TERMINAL_JOB_STATUSES = setOf("ready", "failed", "cancelled", "interrupted")
+
 private fun validText(value: String, limit: Int) =
-    value.isNotBlank() && value.codePointCount(0,value.length) in 1..limit &&
-        value.codePoints().noneMatch { it in 0xd800..0xdfff }
+    value.isNotBlank() && codePointLength(value) in 1..limit && !hasLoneSurrogate(value)

@@ -114,14 +114,16 @@ func (h *Household) privateHandler() http.Handler {
 	})
 }
 
-// appDataPath reports the one private route a mini application page calls with its own token
-// instead of the account session.
+// appDataPath reports the private routes an application page calls with its own short-lived
+// token instead of the account session: the built-in applications and the generated ones.
 func appDataPath(path string) bool {
-	if !strings.HasPrefix(path, "/api/apps/") {
-		return false
+	for _, prefix := range []string{"/api/apps/", "/api/generated-apps/"} {
+		if tail, ok := strings.CutPrefix(path, prefix); ok {
+			parts := strings.Split(tail, "/")
+			return len(parts) == 2 && parts[0] != "" && parts[1] == "data"
+		}
 	}
-	parts := strings.Split(strings.TrimPrefix(path, "/api/apps/"), "/")
-	return len(parts) == 2 && parts[0] != "" && parts[1] == "data"
+	return false
 }
 
 // serveAppData finds the space that signed the presented application token. Every space signs with

@@ -34,16 +34,19 @@ import local.abu.platform.createHealthHttpClient
 import local.abu.ui.components.*
 import local.abu.ui.model.AuthController
 import local.abu.ui.model.BotsState
+import local.abu.ui.model.ChatDistillationContext
 import local.abu.ui.model.ClientAuthService
 import local.abu.ui.model.ConnectionPreference
 import local.abu.ui.model.DraftStorage
 import local.abu.ui.model.GeneratedOfflineEntries
 import local.abu.ui.model.GeneratedRoute
 import local.abu.ui.model.GeneratedUiState
+import local.abu.ui.model.GenerationAction
 import local.abu.ui.model.InMemoryConnectionStorage
 import local.abu.ui.model.InMemoryDraftStorage
 import local.abu.ui.model.SessionPhase
 import local.abu.ui.model.TasksState
+import local.abu.ui.model.extractChatDistillationContext
 import local.abu.ui.model.serverScopedCacheDir
 import local.abu.ui.navigation.AppNavigationState
 import local.abu.ui.navigation.ChatScreen
@@ -128,6 +131,7 @@ internal fun AbuApp(
     DisposableEffect(generated) { onDispose { generated.retire() } }
 
     var authorShortcut by remember(sessionEpoch) { mutableStateOf<Bot?>(null) }
+    var chatDistillation by remember(sessionEpoch) { mutableStateOf<ChatDistillationContext?>(null) }
     var todoDirectory by remember(sessionEpoch) { mutableStateOf(false) }
     var conversations by remember { mutableStateOf(ChatSession(activeToken, drafts)) }
     val sessionScope = remember(sessionEpoch, scope) {
@@ -163,6 +167,7 @@ internal fun AbuApp(
         conversations = ChatSession("", drafts)
         selectedChat = null
         authorShortcut = null
+        chatDistillation = null
         todoDirectory = false
         discardBotEditor = false
         navState.resetToHome()
@@ -185,6 +190,7 @@ internal fun AbuApp(
         conversations = ChatSession(nextToken, drafts)
         selectedChat = null
         authorShortcut = null
+        chatDistillation = null
         todoDirectory = false
         discardBotEditor = false
         navState.resetToHome()
@@ -330,10 +336,15 @@ internal fun AbuApp(
                         bots = bots.bots,
                         scope = sessionScope,
                         author = authorShortcut,
+                        chatContext = if (authorShortcut != null) chatDistillation else null,
                         onTodo = if (authorShortcut == null) ({ todoDirectory = true }) else null,
                         onBack = {
-                            if (generated.route == GeneratedRoute.Center && authorShortcut != null) authorShortcut = null
-                            else generated.back()
+                            if (generated.route == GeneratedRoute.Center && authorShortcut != null) {
+                                authorShortcut = null
+                                chatDistillation = null
+                            } else {
+                                generated.back()
+                            }
                         },
                     )
                 } else when (navState.currentTab) {
@@ -360,18 +371,44 @@ internal fun AbuApp(
                             )
                             navState.chatScreen == ChatScreen.DETAIL && bot != null -> {
                                 val activeSessionId = conversations.activeSessionId(bot.id)
+                                val activeSessionTitle = conversations.sessionsForBot(bot.id)
+                                    .firstOrNull { it.id == activeSessionId }?.title
+                                    ?: if (activeSessionId == local.abu.data.DEFAULT_SESSION_ID) "默认对话" else "对话"
+                                val activeChatState = conversations.forSession(bot.id, activeSessionId)
+                                fun currentSessionDistillation(): ChatDistillationContext =
+                                    extractChatDistillationContext(
+                                        token = conversations.token,
+                                        botId = bot.id,
+                                        botName = bot.name,
+                                        sessionId = activeSessionId,
+                                        sessionTitle = activeSessionTitle,
+                                        messages = activeChatState.messages,
+                                        activeStreamingMessageId = activeChatState.replyActivity,
+                                    )
                                 key(sessionEpoch, conversations, bot.id, activeSessionId) {
                                     ChatDetailScreen(
                                         client = chat,
                                         token = conversations.token,
                                         session = conversations,
-                                        state = conversations.forSession(bot.id, activeSessionId),
+                                        state = activeChatState,
                                         navState = navState,
                                         bot = bot,
                                         scope = sessionScope,
                                         onEditBot = { bots.startEdit(bot.id) },
                                         onUnauthorized = { handleUnauthorized(conversations.token) },
+                                        onDistillMiniApp = { focusedMessageId ->
+                                            val ctx = currentSessionDistillation()
+                                            chatDistillation = ctx
+                                            authorShortcut = bot
+                                            generated.start(
+                                                GenerationAction.NEW,
+                                                bot.id,
+                                                chatContext = ctx,
+                                                focusedMessageId = focusedMessageId,
+                                            )
+                                        },
                                     ) {
+                                        chatDistillation = currentSessionDistillation()
                                         generated.center()
                                         authorShortcut = bot
                                     }

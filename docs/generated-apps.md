@@ -8,7 +8,7 @@
 
 ## HTTP 入口
 
-仍是 `http://127.0.0.1:8080`。除两个 `/data` 端点外都要求现有开发 Bearer token；`/data` 只接受该生成应用的短期 `appToken`。不与旧 `/api/apps` 的会话密钥或目录混用。botId 必填，绑定生成角色而非授权。appId 由原生创建，格式 `gen-[a-z0-9][a-z0-9-]{0,47}`；任务 id、mutationId、激活请求 id 为 1–128 个 ASCII 字母、数字、下划线或连字符。新 appId 与 job id 分开；用随机稳定 ID，不从名称生成。
+所有路由复用聊天所在的 Go 服务和端口；安卓使用当前设置的服务地址，`http://127.0.0.1:8080` 是本地开发示例，无需为每个小程序开端口。除两个 `/data` 端点外使用当前账号会话或兼容的开发 Bearer token；`/data` 只接受该生成应用的短期 `appToken`。不与旧 `/api/apps` 的会话密钥或目录混用。botId 必填，绑定生成角色而非授权。appId 由原生创建，格式 `gen-[a-z0-9][a-z0-9-]{0,47}`；任务 id、mutationId、激活请求 id 为 1–128 个 ASCII 字母、数字、下划线或连字符。新 appId 与 job id 分开；用随机稳定 ID，不从名称生成。
 
 | 方法与路径 | 请求 → 响应 |
 | --- | --- |
@@ -16,6 +16,7 @@
 | `POST /api/generated-apps/{appId}/proposals` | `{id,botId,request,baseRevision}` → Job，同一任务 id 命名空间、同一幂等规则。绑定当前数据修订；只生成建议，不写数据 |
 | `GET /api/app-drafts` | 200 `{jobs:[{id,botId,appId,kind,status,name?}],modelConfigured}`，创建顺序。列表不带正文或建议 |
 | `GET /api/app-drafts/{id}` | 200 Job |
+| `GET /api/app-drafts/{id}/progress` | 200 `text/event-stream`，事件只有 `data: {"phase":"queued\|waiting\|receiving\|validating\|ready\|failed\|cancelled\|interrupted"}` 加空行；仅 draft，先发当前阶段、变化才发、终态后关闭 |
 | `POST /api/app-drafts/{id}/cancel` | 空 body → 200 Job；排队／运行可取消，终态原样返回，迟到模型输出不能覆盖取消 |
 | `GET /api/app-drafts/{id}/assets/{path}` | 200 原始资源，只能下载 ready 草稿；不签发草稿数据会话 |
 | `POST /api/app-drafts/{id}/publish` | `{hash,expectedVersion,expectedRevision}` → 200 `{appId,version,revision}`；首次发布传 0/0，更新须与该草稿的基版本及当前激活修订一致 |
@@ -29,6 +30,8 @@
 
 Job 在 summary 字段之外返回 `request,baseVersion,error?,hash?,manifest?,proposal?,publishedVersion?`。kind 为 `draft/proposal`，状态为 `queued/running/ready/failed/cancelled/interrupted`。ready 草稿含 hash+manifest；ready 建议含 `proposal:{baseRevision,document}`。任务详细回执不返回角色系统说明、原始模型响应或令牌；旧文本任务列表不掺入生成任务。UI 聊天可保存 `botId + jobId` 链接，按 job 查询，不解析普通模型回复触发操作。
 
+草稿进度流与任务查询共用同一端口和同一账号/开发令牌鉴权，`Cache-Control: no-store`，事件不返回正文、百分比、任务/应用 ID 或令牌，也不代表生成效果。它是只读观察者：`GET` 永不启动、重发或取消生成，断连或离页不影响 worker；普通聊天和建议协议不变。首次连接发该任务的实际当前阶段，之后只在阶段变化时发一次，终态（`ready/failed/cancelled/interrupted`）发出后关闭；客户端可忽略极短中间阶段。`waiting` 是已运行但还没收到非空正文，`receiving` 只在真正收到首段非空正文后出现（非流式提供方或极快阶段可能被跳过），`validating` 是模型已交回完整回复、正在做严格校验，`ready` 只在结果正规落盘后出现。每个进程最多同时保持 32 条进度流，单条流最多约 3 分钟；超出或单流到期时直接关闭连接，客户端保留原有手动刷新，不循环重连。`proposal` 任务拒绝该端点（409 `progress_unavailable`），流池已满返回 503 `progress_unavailable`；两者都在开流前按普通 HTTP 错误返回，没有任务时 404 `generated_not_found`，存储损坏 503 `storage_unavailable`。生成只把阶段状态放在内存中，不持久化正文、不按 token 写盘，也不靠后台轮询或定时器扫库。
+
 Manifest 为 `{schemaVersion:1,appId,version,hash,entry:"index.html",assets:[{path,mime,size,sha256}]}`。草稿 version=0，发布为 1–16 的数字，资源固定顺序 `index.html,app.css,app.js`；bundle hash 是三个小写十六进制 SHA-256 顺次拼接后再做 SHA-256。清单必须与实际原始资源字节匹配，校验不证明内容可信。只允许固定路径精确读取，拒绝编码别名、查询和点路径。HTTP 资源头使直接加载不会授权脚本运行；宿主仍须核验来源、页面会话和应用数据权限，不能仅凭资源哈希放行越权请求。
 
 发布绑定 draft hash、当前版本及单调资源激活修订；同一已发布草稿的原请求持久幂等返回历史回执，不再激活或调用模型，修改字段冲突；激活接口保留最近一次激活请求回执，过时修订冲突。数据与资源修订独立，版本发布或回退不改变数据。PUT 的最新一次 mutationId 与**完全相同的请求字节**重试不改变修订，异正文或过期修订为 409，不自动合并。服务端不会得到可信的 Android 点击证明；只向持有 appToken 的原生端开放，网页不能获取 token。不要把 receipt 当成本地缓存切换通知：下载并校验全包后，才允许切换本地已验证版本。
@@ -37,9 +40,9 @@ Manifest 为 `{schemaVersion:1,appId,version,hash,entry:"index.html",assets:[{pa
 
 最多 15 个生成应用、16 版本/应用；无自动淘汰。三份资源各 ≤64 KiB、总 ≤192 KiB；HTML 非空，CSS/JS 可为空。自由生成页面，不是模板拼装。名称非空白且 ≤80 码点、需求非空白且 ≤4000 码点。数据为严格 JSON 对象、≤64 KiB（输入与规范化存储表示均校验）、最多 8 层容器；重复键、错误 Unicode、非有限或超出互通范围的数字拒绝。请求体上限 128 KiB。
 
-单进程开发快照 `ABU_DATA_DIR/generated.json`，同一任务的结果与 ready 状态原子保存，发布回执与激活一起保存，不依赖两个文件之间的事务。最多保留 300 个生成／建议任务和 48 MiB 生成快照（包括保留结果和任务记录）。旧 text worker 轮流处理两类队列；仅三文件草稿生成（新建或修改，kind=draft）允许最多 90 秒，聊天、普通后台文本与数据建议仍最多 45 秒。模型 HTTP 请求遵守调用截止时间；未指定时默认 45 秒。更早取消或截止优先，超时不自动重发；角色说明和建议的输入数据在提交时冻结。运行中断重启转 interrupted，不重发模型；从未发出的 queued 工作可正常开跑。生成模型输出必须完整 JSON，超限或无效只记录通用错误，不截断代码后置 ready。单快照开发模式不承诺断电级耐久或生产配对，不跨进程共享。
+单进程开发快照 `ABU_DATA_DIR/generated.json`，同一任务的结果与 ready 状态原子保存，发布回执与激活一起保存，不依赖两个文件之间的事务。最多保留 300 个生成／建议任务和 48 MiB 生成快照（包括保留结果和任务记录）。旧 text worker 轮流处理两类队列；仅三文件草稿生成（新建或修改，kind=draft）允许最多 90 秒，聊天、普通后台文本与数据建议仍最多 45 秒。模型 HTTP 请求遵守调用截止时间；未指定时默认 45 秒。三文件草稿使用流式 Chat Completions 单次请求（请求形状在发送前确定，失败不转发第二次），使首包更早返回；对 docs/model-adapter.md 记录的 `https://magpie.home.jimxl.com/v1` + `group/deepseek-flash-4.1` 组合，仅三文件草稿流的请求体额外带顶层 `thinking:{"type":"disabled"}`（已实测首次 ready 的唯一差异）；聊天、普通文本、建议以及其他服务或模型请求字节不变。累计回复以 768 KiB 为界，仍走同一严格解析与三文件校验，未正常结束、上游截断或超限都不会 ready。草稿流失败时另写一行服务端日志，只含失败类别、是否已见 HTTP 响应头与首段正文及对应毫秒数（`headers=none|seen@ms`、`first_text=none|seen@ms`、`frames=true|false`、`aux=true|false`、`total_ms`）。`frames` 表示是否读到至少一个完整 SSE 数据帧（注释或 keep-alive 行不算帧），`aux` 表示有完整帧但不含任何回复正文（例如只有 role、usage 或空 delta）；两者只用来区分“已出流但没有正文”与“连帧都没读到”，仍不能据此断定上游内因，不含提示、任务/应用 ID、地址、模型名、令牌、响应头值或正文；只含空白字符的 delta 不记为首段正文（与最终空回复判定一致），空白本身仍照常进入内容与回调；该日志只描述 Go 适配器看到的 HTTP 阶段，不能推断上游内因。草稿输出可以是裸 JSON 对象，也可以整段只由一个 Markdown json 围栏包裹（开头行为 ````json```、结尾为独占一行的 ````````，围栏内外只允许 JSON 空白，即空格、TAB、CR、LF，其他 Unicode 空白（如 U+00A0）一律拒绝，JSON 字符串内部的合法字符不受此限）；只剥除这一层，不改动任何文件内容，不从散文或多块中提取，也不修复截断或破损 JSON。草稿校验不通过时另写一行 `generated draft output rejected reason=size|outer|fields|file_type|file`，同样只含固定类别，不含正文、键名或提示；语法或外层问题（缺括号、坏 JSON、尾随文字、非对象）归 `outer`，只有合法 JSON 对象的键集合/重复/缺键/额外才归 `fields`，类型不符归 `file_type`，文件约束归 `file`。流中第一个非空终止原因即为结论：带终止原因的帧可以携带最后的正文，其后任何新增正文或第二个终止原因都是非法响应（`model_invalid_response`），只允许 usage-only 块、注释/空帧与 `[DONE]`；聊天流共用同一解析规则。聊天、普通后台文本与数据建议仍为非流式。更早取消或截止优先，超时不自动重发；角色说明和建议的输入数据在提交时冻结。运行中断重启转 interrupted，不重发模型；从未发出的 queued 工作可正常开跑。生成模型输出必须完整 JSON，超限或无效只记录通用错误，不截断代码后置 ready。失败原因写在 job 的 `error`：`model_timeout`（本地期限到）、`model_http_<状态码>`（上游返回非 2xx）、`model_connection_failed`（连接或读取中断）、`model_output_truncated`（上游 finish_reason=length）、`model_incomplete_output`（其他不完整回执，如工具调用或空内容）、`model_invalid_response`（JSON、编码或大小不可用）、`model_failed`（未分类）；只含类别与 HTTP 状态码，不含提示、回复、地址或供应商正文，仍不自动重试。单快照开发模式不承诺断电级耐久或生产配对，不跨进程共享。
 
-通用错误 `{"error":"..."}`：400 `invalid_generated_request`；401 `unauthorized/invalid_app_token`；403 `app_scope_mismatch`；404 `generated_not_found/bot_not_found`；409 `id_conflict/revision_conflict/mutation_conflict/version_conflict/draft_not_ready/draft_hash_conflict/publication_conflict/generated_job_limit/generated_app_limit/version_limit/generated_storage_limit`；413 `body_too_large`；503 `generation_unavailable/storage_unavailable`。损坏生成文件不会被覆盖，不阻断旧聊天、任务及内置应用。
+通用错误 `{"error":"..."}`：400 `invalid_generated_request`；401 `unauthorized/invalid_app_token`；403 `app_scope_mismatch`；404 `generated_not_found/bot_not_found`；409 `id_conflict/revision_conflict/mutation_conflict/version_conflict/draft_not_ready/draft_hash_conflict/publication_conflict/generated_job_limit/generated_app_limit/version_limit/generated_storage_limit/progress_unavailable`；413 `body_too_large`；503 `generation_unavailable/storage_unavailable/progress_unavailable`。损坏生成文件不会被覆盖，不阻断旧聊天、任务及内置应用。
 
 ## Android 共享与原生接入
 
@@ -61,10 +64,49 @@ Manifest 为 `{schemaVersion:1,appId,version,hash,entry:"index.html",assets:[{pa
 
 原生确认状态绑定当前页面，不信网页自报身份。原生决定页面来源、绑定应用和会话代次；固定消息格式 `["read"]` 或 `["propose",revision,document]`，有限大小/速率，不能选择 app、命令、路径或自带确认布尔值。`reviewModelProposal(page,jobId)` 在当前身份下重取 job 并验证归属和修订。原生应展示 app、旧文档与新文档，调用 `confirm(page,ticket)` / `dismiss(page,ticket)`；票据一次性、最多一个且 60 秒过期，换页、换身份或修订变更即失效。下一条页面消息或原生提议会清掉过期票据，合法新提议可直接换票，无需定时器。确认后先保存原 mutationId/baseRevision/document；每次发送前锁定重试，只有收到响应并持久化确认态才解除。取消、网络异常或确认态落盘失败均不报成功；必须显式 `refresh(page)` 成功后才能 `retry(page)`，不会后台排队；冲突保留正文，原生可审阅后 `discardPending(page)` 并新建变更。不允许重放旧票据。
 
+### 作者格式 abu-page v1（当前生成使用）
+
+模型在 `app.js` 第一行写 `// abu-page v1`，正文只定义三个函数：`init()`（绑定普通 UI 动作，DOM 可用后由宿主执行一次）、`render(state)`（只展示 `state.document/mode/theme/error`）、`buildDocument(state)`（纯函数，从当前输入返回替换 document 或 false）。宿主在打包时把该行替换为固定的 SDK 前缀和 DOM-ready 包装：页面就绪后只启动一次，把最新状态接给 render，并把唯一普通按钮 `<button type="button" id="abu-save">` 的点击经既有 bindSave 交给 buildDocument 与 propose。页面不写握手、监听、端口或对话框，不自行确认或声称写成功；无效输入用页面内提示，不用表单提交。打包后的最终字节计入 64 KiB、参与哈希和预览/激活；V2 上下文只剥除这段固定包装并还原标记，业务正文不变。
+
+旧的 `// abu-sdk v1/v2` 资源、raw 草稿和已发布版本字节不变，继续按原协议工作；新生成任务使用 abu-page v1。模型看到的系统提示不再包含 WebMessagePort、旧标记或原始 read/propose 协议说明。
+
+### 可选页面 helper（abu-sdk v1/v2）
+
+模型可以在 `app.js` 第一行写固定标识 `// abu-sdk v2`（当前默认）或旧标识 `// abu-sdk v1`，用助手代替每次重写握手和保存样板；选择按最长精确标记匹配，v2 在 v1 助手之外只追加一个保存绑定函数，v1 打包字节、旧哈希和旧资源保持不变。该标识必须独占第一行（允许行尾 `\r`）；草稿通过严格三文件解析后、判定大小与生成清单前，这一行被替换为固定的可审计 helper，其后每个字节原样保留。没有标识的草稿字节不变，旧资源包、旧哈希和验证合同都不变；打包不解析、不重写业务代码，也不会在请求模型时注入。
+
+- 大小上限、清单摘要、预览下载和发布激活都按打包后的最终字节计算；helper 计入 `app.js` 的 65536 字节上限。模型再次修改同一应用时，上下文里的 `app.js` 是标识行加它自己的业务代码，不重复包含 helper。
+- helper 只实现本页 ABI，不增加原生能力、不包含业务或界面模板：加载即监听 `message`，只接受首个 `abu-generated-v1` 端口，`port.start()` 后发送一次 `["read"]`；收到 JSON 状态后规范化并回调页面。
+- 保存路径用一次 `Abu.bindSave(button, buildDocument)` 绑定普通 `<button type="button">`：builder 是纯函数，只从页面自己的字段构造并校验数据，有效时返回替换 document 对象，无效时返回假值；helper 只在宿主允许保存时调用既有 `Abu.save`，同一按钮重复绑定不会增加第二个监听，因此一次点击最多一次 propose。页面不得自行添加保存监听、调用 confirm/alert/prompt 或任何网页对话框，也不得伪造同意或写成功；唯一确认由宿主原生完成，错误用页面内提示展示。
+- 宿主 CSP 的 sandbox 不含 `allow-forms`，且 `form-action` 为 `none`：`<form>` 的 submit/onsubmit/requestSubmit 以及任何依赖浏览器默认提交的保存都会被阻断，`preventDefault` 也不解除，所以不要用表单保存。已安装且用表单或网页 confirm 的旧版本不会被静默改写或重发；用户需生成新版本并在原生确认中安装修正。
+- 页面 API：`Abu.onChange(fn)` 注册渲染回调并立即以当前状态调用一次；`Abu.state` 是最近状态；`Abu.canSave()` 仅在 online 且无 `error` 时为真；`Abu.refresh()` 重新发送 `["read"]`；`Abu.save(document)` 仅在 `canSave()` 为真且 `document` 是普通对象时发送 `["propose",revision,document]`。返回值只表示是否已发出，不代表写入成功：仍需原生确认，`pending/preview/offline/unavailable` 或带错误的状态下不发送，页面应渲染错误而不是重试。
+- helper 与自由代码仍是不可信内容，来源、会话、确认、限速和资源校验全部不变；它不能选择 appId、身份、URL 或原生方法。
+
+
 ## 正式 Android 入口
+
+### 把聊天变成可重复使用的工具
+
+1. 在角色聊天里讨论工具要记录什么、怎么算、怎么展示。从对话菜单点「沉淀讨论为小程序」，也可从一条已完成回复进入。只引用当前会话已完成的问答；在表单中勾选、删减或补充，核对最终会发送的需求。没有聊天记录时仍可从小程序中心直接创建。
+2. 选新建并填名称，或选已有小程序生成新版本。点「开始生成」才请求 AI；刷新任务只查询进度，不会再请求 AI。成功后先预览，再在原生确认框核对并安装。生成失败不替换已安装版本。
+3. 此后从「小程序」直接打开独立界面，无需回到原聊天。界面的计算和交互由生成页面执行，读取和经确认的保存走原有 Go 服务，不逐次调用 AI。更新仍需核对并确认；回退只切换页面资源，不回退数据。这不是无人值守的服务端定时任务。
+
+如果生成页能打开但按钮没有效果，任务的「已就绪」只说明资源包校验通过，不代表每个业务动作都正确。回到角色聊天，选**更新已有小程序**而不是新建，说明点了哪个按钮、实际发生了什么、预期是什么。预览新草稿，先试录入与计算，再确认安装；在已安装页面试一次取消保存和一次确认保存，关闭重开核对记录。没有确认更新前，旧版仍可用。
+
+长期使用时，手机连接[家庭账号的同一个 Go 服务](household.md)，保留原 `ABU_DATA_DIR`：资源版本与数据都在该账号的 `household/<账号>/generated.json`。停用模型不影响已安装应用通过 Go 查询或保存；Go 本身离线时只能查看设备已确认的快照，不能写入。无需为单个小程序另装 APK、另起服务或开放端口。
 
 - 在设置应用开发令牌，从“小程序 → 创建小程序”填写名称和需求、选择作者角色；也可在角色对话标题栏打开“此角色的小程序操作”，由当前角色发起生成、修改或数据建议。普通模型回复不会自动触发小程序操作。
 - “生成与建议任务”可返回原任务手动刷新、取消或查看结果。超时后在同一令牌会话内用“重试原生成请求”复用原编号与正文。旋转或进程重建遵循现有登录策略，需重新应用令牌；已进入后台的任务可从任务列表找回，未提交的表单与仅在内存中保留的生成／版本请求不跨重建。
 - 草稿预览不读取生产数据。“核对并安装”展示与资源指纹和激活修订绑定的原生确认；取消不会发布。运行期间“版本管理”可明确下载、更新或回退，数据修订保持独立。未确认数据写入时不可切版。
 - 网页拟议和 AI 数据建议都要在原生对比后确认。数据写入未确认时，原请求保存在当前身份的应用私有存储。先用原生“刷新数据”，再人工重试；刷新网页本身不能解锁。应用有已验证缓存时可离线查看确认快照和时间，但不能离线写入或排队。
-- 开发者已在正式 MainActivity 用本地桩验证创建、预览、原生确认安装、打开已安装页面。真实模型效果与完整设备独立验收仍待执行。当前防护不等于 OS 出站沙箱。
+- 资源通过校验或已就绪不等于每项业务功能通过。常规 WebView 防护不等于 OS 级绝对断网。
+
+## 本轮真实验收
+
+**当前可用：Reading Log Final V3。** 登录原账号，在「小程序」打开该工具。填写书名、日期和页数，每条点 **Add row**；明细、当日合计与书名汇总随暂存行更新。点 **save** 核对原生前后对比，再确认写入。取消不改后台数据，仍可在本页继续编辑；未确认的暂存不等于已持久化。
+
+- **创建与下发：** 从实际聊天问答创建同一应用，模型生成 HTML/CSS/JS，手机显示任务进度。预览、取消安装、确认激活、后续聊天修改与版本回退均走原 Go 服务。V3 安装前取消保持 V2 和数据修订 2；确认激活保留已有记录和旧资源。
+- **业务结果：** 原记录 30 页；次日同书增加 7、9 页后，明细为三行，书名汇总为 46 页，当日合计为 16 页。V3 的书名汇总位于明细上方。原生对比从 `[30]` 到 `[30,7,9]`；取消后后台保持修订 2，暂存仍在。复审并确认后只写入一次（修订 3）。停用模型后刷新、关闭重开，手机与 Go 数据一致、没有重复记录。
+- **建议与历史版本：** 在同一应用的早期版本上，真实 AI 建议把 23 页改为 30 页，取消不写、确认后页面与 Go 同步。V2 曾因遗漏暂存行、未显示书名汇总而回退，旧数据未丢失。V3 由同一聊天的一次真实修复更新生成，保留旧版本但日常使用选 V3。
+- **验证范围：** 指定设备 Android 16、正式 MainActivity、当前单 APK、隔离家庭账号。另用受控资源核过双账号隔离、离线只读、并发冲突与主题。V3 的资源包 SHA-256 为 `12d399b370df023827c9b8b4e874eda7433a0a4a30b567e8770fa679a20c544b`。本次修复用 1 次真实请求，全程累计 11 次。通过的是实测应用与路径，不保证任意生成程序都正确。
+
+临时测试服务与 ADB 转发已停止；V3 资源和修订 3 的数据保留。续用同一实例时，恢复**原持久数据目录**及同一 Go 服务地址，使用原账号打开应用即可；不要指向空目录。创建或修改需要后端加载已授权的模型配置，已安装工具的查询、计算和确认保存不需要模型。未部署生产服务。

@@ -6,7 +6,41 @@ import kotlin.time.Instant
 
 const val GENERATED_FILE_LIMIT = 64 * 1024
 const val GENERATED_MAX_REVISION = 9_007_199_254_740_991L
+const val GENERATED_PROGRESS_PAYLOAD_LIMIT = 256
 val GENERATED_FILES: List<String> = listOf("index.html", "app.css", "app.js")
+
+enum class GeneratedDraftPhase(val wire: String) {
+    QUEUED("queued"),
+    WAITING("waiting"),
+    RECEIVING("receiving"),
+    VALIDATING("validating"),
+    READY("ready"),
+    FAILED("failed"),
+    CANCELLED("cancelled"),
+    INTERRUPTED("interrupted");
+
+    val terminal: Boolean
+        get() = this == READY || this == FAILED || this == CANCELLED || this == INTERRUPTED
+
+    companion object {
+        fun fromWire(value: String): GeneratedDraftPhase? = entries.firstOrNull { it.wire == value }
+    }
+}
+
+enum class DraftProgressStreamOutcome {
+    TERMINAL,
+    UNSUPPORTED,
+    DISCONNECTED,
+}
+
+/** Strictly parses one draft progress SSE payload: exactly `{"phase":"<enum>"}`, bounded size. */
+fun parseDraftProgressEvent(payload: String): GeneratedDraftPhase {
+    val bytes = payload.encodeToByteArray()
+    require(payload.length <= GENERATED_PROGRESS_PAYLOAD_LIMIT && bytes.size <= GENERATED_PROGRESS_PAYLOAD_LIMIT)
+    val root = generatedJson(bytes)
+    root.exact("phase")
+    return requireNotNull(GeneratedDraftPhase.fromWire(root.string("phase")))
+}
 private val generatedMime = listOf("text/html; charset=utf-8", "text/css; charset=utf-8", "text/javascript; charset=utf-8")
 private val generatedDigest = Regex("[a-f0-9]{64}")
 private val generatedId = Regex("gen-[a-z0-9][a-z0-9-]{0,47}")

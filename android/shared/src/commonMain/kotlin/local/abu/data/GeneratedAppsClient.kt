@@ -2,12 +2,16 @@ package local.abu.data
 
 import io.ktor.client.HttpClient
 import io.ktor.client.plugins.HttpRedirect
+import io.ktor.client.plugins.HttpTimeout
 import io.ktor.client.plugins.expectSuccess
 import io.ktor.client.plugins.pluginOrNull
+import io.ktor.client.plugins.timeout
 import io.ktor.client.request.*
 import io.ktor.client.statement.bodyAsChannel
 import io.ktor.http.*
+import io.ktor.utils.io.ByteReadChannel
 import io.ktor.utils.io.readBuffer
+import io.ktor.utils.io.readUTF8Line
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.io.readByteArray
 import kotlinx.serialization.json.*
@@ -57,6 +61,117 @@ class GeneratedAppsClient(
 
     suspend fun job(dev: String, id: String): GeneratedJob =
         json(dev, HttpMethod.Get, draftPath(id)) { parseJob(it, id) }
+
+    /**
+     * Subscribes once to the read-only SSE progress stream for one draft job.
+     * Never reconnects automatically, never mutates generation state, and propagates 401 and
+     * coroutine cancellation immediately.
+     */
+    suspend fun watchDraftProgress(
+        dev: String,
+        id: String,
+        onPhase: suspend (GeneratedDraftPhase) -> Unit,
+    ): DraftProgressStreamOutcome = try {
+        http.prepareRequest(endpoint() + "${draftPath(id)}/progress") {
+            method = HttpMethod.Get
+            expectSuccess = false
+            bearerAuth(dev)
+            accept(ContentType.Text.EventStream)
+            if (http.pluginOrNull(HttpTimeout) != null) {
+                timeout {
+                    socketTimeoutMillis = PROGRESS_SOCKET_TIMEOUT_MS
+                    requestTimeoutMillis = PROGRESS_REQUEST_TIMEOUT_MS
+                }
+            }
+        }.execute { response ->
+            val status = response.status.value
+            if (status != 200) {
+                val payload = try {
+                    response.bodyAsChannel().readBuffer(4096).readByteArray()
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    ByteArray(0)
+                }
+                val code = runCatching { generatedJson(payload).string("error") }.getOrNull()
+                if (status == 401 || code == "unauthorized") {
+                    throw GeneratedAppsException("unauthorized", 401)
+                }
+                if (status == 404 || status == 405 || status == 501) {
+                    return@execute DraftProgressStreamOutcome.UNSUPPORTED
+                }
+                return@execute DraftProgressStreamOutcome.DISCONNECTED
+            }
+            val mediaType = response.headers[HttpHeaders.ContentType]
+                ?.substringBefore(';')
+                ?.trim()
+                ?.lowercase()
+            if (mediaType != ContentType.Text.EventStream.toString()) {
+                return@execute DraftProgressStreamOutcome.UNSUPPORTED
+            }
+            readDraftProgressStream(response.bodyAsChannel(), onPhase)
+        }
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: GeneratedAppsException) {
+        throw e
+    } catch (_: Exception) {
+        DraftProgressStreamOutcome.DISCONNECTED
+    }
+
+    private suspend fun readDraftProgressStream(
+        channel: ByteReadChannel,
+        onPhase: suspend (GeneratedDraftPhase) -> Unit,
+    ): DraftProgressStreamOutcome {
+        val data = StringBuilder()
+        var bytes = 0L
+        var events = 0
+        while (true) {
+            val line = try {
+                channel.readUTF8Line(MAX_PROGRESS_LINE_CHARS)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                return DraftProgressStreamOutcome.DISCONNECTED
+            } ?: return DraftProgressStreamOutcome.DISCONNECTED
+
+            bytes += line.encodeToByteArray().size.toLong() + 1L
+            if (bytes > MAX_PROGRESS_STREAM_BYTES) {
+                return DraftProgressStreamOutcome.DISCONNECTED
+            }
+            if (line.isEmpty()) {
+                if (data.isEmpty()) continue
+                events++
+                if (events > MAX_PROGRESS_EVENTS) {
+                    return DraftProgressStreamOutcome.DISCONNECTED
+                }
+                val payload = data.toString()
+                data.clear()
+                val phase = try {
+                    parseDraftProgressEvent(payload)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    return DraftProgressStreamOutcome.DISCONNECTED
+                }
+                onPhase(phase)
+                if (phase.terminal) {
+                    return DraftProgressStreamOutcome.TERMINAL
+                }
+                continue
+            }
+            if (line.startsWith(":")) continue
+            if (!line.startsWith("data:")) {
+                return DraftProgressStreamOutcome.DISCONNECTED
+            }
+            val value = line.substring(5).removePrefix(" ")
+            if (data.isNotEmpty()) data.append('\n')
+            if (data.length + value.length > GENERATED_PROGRESS_PAYLOAD_LIMIT) {
+                return DraftProgressStreamOutcome.DISCONNECTED
+            }
+            data.append(value)
+        }
+    }
 
     suspend fun cancel(dev: String, id: String): GeneratedJob =
         json(dev, HttpMethod.Post, "${draftPath(id)}/cancel") { parseJob(it, id) }
@@ -218,6 +333,11 @@ class GeneratedAppsClient(
     private companion object {
         const val drafts = "/api/app-drafts"
         const val apps = "/api/generated-apps"
+        const val MAX_PROGRESS_LINE_CHARS = 1024
+        const val MAX_PROGRESS_STREAM_BYTES = 32L * 1024L
+        const val MAX_PROGRESS_EVENTS = 64
+        const val PROGRESS_SOCKET_TIMEOUT_MS = 120_000L
+        const val PROGRESS_REQUEST_TIMEOUT_MS = 180_000L
         val digest = Regex("[a-f0-9]{64}")
         val summaryKeys = setOf("id", "botId", "appId", "kind", "status", "name")
         val detailKeys = setOf("request", "baseVersion", "manifest", "hash", "proposal", "publishedVersion", "error")

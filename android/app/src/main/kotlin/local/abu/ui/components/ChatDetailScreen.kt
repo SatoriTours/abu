@@ -70,6 +70,7 @@ internal fun ChatDetailScreen(
     scope: CoroutineScope,
     onEditBot: () -> Unit = {},
     onUnauthorized: () -> Unit = {},
+    onDistillMiniApp: (String?) -> Unit = {},
     onApps: () -> Unit,
 ) {
     val listState = rememberLazyListState()
@@ -833,6 +834,15 @@ internal fun ChatDetailScreen(
                         },
                     )
                     DropdownMenuItem(
+                        text = { Text("沉淀讨论为小程序") },
+                        enabled = token.isNotBlank() && !state.busy,
+                        onClick = {
+                            menuOpen = false
+                            keyboard?.hide()
+                            onDistillMiniApp(null)
+                        },
+                    )
+                    DropdownMenuItem(
                         text = { Text("小程序") },
                         enabled = token.isNotBlank(),
                         onClick = {
@@ -1094,6 +1104,20 @@ internal fun ChatDetailScreen(
                                             tint = colors.onSurfaceVariant.copy(alpha = 0.68f),
                                         )
                                     }
+                                }
+                                TextButton(
+                                    enabled = token.isNotBlank() && !state.busy,
+                                    onClick = {
+                                        keyboard?.hide()
+                                        onDistillMiniApp(msg.id)
+                                    },
+                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                                    modifier = Modifier.height(30.dp),
+                                ) {
+                                    Text(
+                                        "沉淀为小程序",
+                                        style = MaterialTheme.typography.labelSmall,
+                                    )
                                 }
                             }
                         }

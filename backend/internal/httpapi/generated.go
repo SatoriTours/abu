@@ -6,11 +6,13 @@ import (
 	"crypto/rand"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log"
 	"net/http"
 	"os"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -72,6 +74,25 @@ func (j genJob) view() generatedJobView {
 	return v
 }
 
+// Progress phases are the only content of the draft progress stream. The endpoint observes one
+// job; it never runs, retries or cancels generation, and every event carries a phase only.
+const (
+	genProgressStreams  = 32
+	genProgressLifetime = 3 * time.Minute
+	genProgressWrite    = 10 * time.Second
+)
+
+// progressGate bounds the progress streams of every space in this process. Each account opens
+// its own generated store, so a per-store counter would multiply the documented process bound.
+var progressGate = make(chan struct{}, genProgressStreams)
+
+// genPhase is the in-memory progress of one running draft. It is never persisted: a restart
+// turns running jobs into interrupted, so no stale phase can survive.
+type genPhase struct {
+	receiving  bool
+	validating bool
+}
+
 type genApp struct {
 	ID         string         `json:"id"`
 	Active     int            `json:"active"`
@@ -114,10 +135,20 @@ type Generated struct {
 	cancel   context.CancelFunc
 	tokens   appsAPI // independent signing key from the legacy Todo sessions
 	dev      http.Handler
+	// watch is closed and replaced whenever a job phase may have changed. A progress stream
+	// waits on the channel it read together with the phase, so no polling or timer is needed.
+	watch chan struct{}
+	// phases holds live draft progress only; terminal phases come from the stored job.
+	phases map[string]genPhase
+	// progressLifetime and progressWrite are this stream's own bounds; tests shorten them.
+	progressLifetime time.Duration
+	progressWrite    time.Duration
 }
 
 func NewGenerated(path, token string, bots *Bots) *Generated {
-	g := &Generated{path: path, bots: bots, tokens: appsAPI{now: time.Now}, state: genState{[]genApp{}, []genJob{}}}
+	g := &Generated{path: path, bots: bots, tokens: appsAPI{now: time.Now}, state: genState{[]genApp{}, []genJob{}},
+		watch: make(chan struct{}), phases: map[string]genPhase{},
+		progressLifetime: genProgressLifetime, progressWrite: genProgressWrite}
 	_, err := rand.Read(g.tokens.key[:])
 	if err != nil || !g.load() {
 		g.fail()
@@ -129,6 +160,7 @@ func NewGenerated(path, token string, bots *Bots) *Generated {
 	mux.HandleFunc("GET /api/app-drafts", g.jobs)
 	mux.HandleFunc("POST /api/app-drafts", g.createJob)
 	mux.HandleFunc("GET /api/app-drafts/{id}", g.job)
+	mux.HandleFunc("GET /api/app-drafts/{id}/progress", g.progress)
 	mux.HandleFunc("POST /api/app-drafts/{id}/cancel", g.cancelJob)
 	mux.HandleFunc("GET /api/app-drafts/{id}/assets/{asset}", g.draftAsset)
 	mux.HandleFunc("POST /api/app-drafts/{id}/publish", g.publish)
@@ -289,10 +321,14 @@ func (g *Generated) save(s genState) string {
 }
 
 func (g *Generated) fail() {
+	if g.broken {
+		return
+	}
 	g.broken = true
 	if g.cancel != nil {
 		g.cancel()
 	}
+	g.notifyLocked()
 	log.Print("generated application storage unavailable; existing chat, tasks and built-in apps are unaffected")
 }
 
@@ -324,6 +360,8 @@ func (g *Generated) runNext(parent context.Context, provider model.Completer, ti
 		g.mu.Unlock()
 		return false
 	}
+	g.phases[j.ID] = genPhase{}
+	g.notifyLocked()
 	var base *generatedBundle
 	if j.BaseVersion > 0 {
 		base = g.state.version(g.state.Apps[g.state.app(j.AppID)], j.BaseVersion).Bundle
@@ -337,9 +375,46 @@ func (g *Generated) runNext(parent context.Context, provider model.Completer, ti
 	defer cancel()
 
 	var output string
+	streamed := false
 	err := ctx.Err()
 	if err == nil {
-		output, err = provider.Complete(ctx, genPrompt(j, base))
+		prompt := genPrompt(j, base)
+		// A draft is the only call whose complete result can exceed one chat turn, and a
+		// non-streaming reply may outlast an endpoint's patience for its first byte. Choose
+		// the shape once, before any request: a failed stream is never replayed.
+		if streamer, canStream := provider.(model.BoundedStreamCompleter); j.Kind == "draft" && canStream {
+			// Only a real non-blank delta moves the phase to receiving; the callback takes the
+			// lock once, on the first such delta, and never writes progress to disk.
+			receiving := func(delta string) error {
+				if strings.TrimSpace(delta) == "" {
+					return nil
+				}
+				g.mu.Lock()
+				defer g.mu.Unlock()
+				if phase, ok := g.phases[j.ID]; ok && !phase.receiving && !phase.validating {
+					phase.receiving = true
+					g.phases[j.ID] = phase
+					g.notifyLocked()
+				}
+				return nil
+			}
+			output, err = streamer.CompleteStreamBounded(ctx, prompt, genModelOutputLimit, receiving)
+			streamed = true
+		} else {
+			output, err = provider.Complete(ctx, prompt)
+		}
+	}
+	if j.Kind == "draft" && err == nil {
+		// The complete reply is in hand; the same bytes still have to pass the strict parser.
+		g.mu.Lock()
+		if g.state.Jobs[i].Status == "running" {
+			if phase, ok := g.phases[j.ID]; ok {
+				phase.validating = true
+				g.phases[j.ID] = phase
+				g.notifyLocked()
+			}
+		}
+		g.mu.Unlock()
 	}
 	timeoutHit := errors.Is(ctx.Err(), context.DeadlineExceeded) || errors.Is(err, context.DeadlineExceeded)
 	j.Status = "failed"
@@ -347,12 +422,13 @@ func (g *Generated) runNext(parent context.Context, provider model.Completer, ti
 	case timeoutHit:
 		j.Error = "model_timeout"
 	case err != nil:
-		j.Error = "model_failed"
+		j.Error = modelFailureReason(err)
 	case j.Kind == "draft":
-		if result, ok := parseGeneratedOutput(output); ok {
+		if result, reason := parseDraftOutput(output); reason == "" {
 			j.Status, j.Bundle = "ready", &result
 		} else {
 			j.Error = "invalid_generated_output"
+			logDraftOutputRejected(reason)
 		}
 	default:
 		fields := map[string]json.RawMessage(nil)
@@ -366,10 +442,16 @@ func (g *Generated) runNext(parent context.Context, provider model.Completer, ti
 		}
 	}
 
+	if streamed && err != nil {
+		logDraftModelStreamPhase(j.Error, err)
+	}
+
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	g.activeID, g.cancel = "", nil
 	if g.broken || g.state.Jobs[i].Status != "running" {
+		delete(g.phases, j.ID)
+		g.notifyLocked()
 		return true
 	}
 	if parent.Err() != nil {
@@ -381,7 +463,199 @@ func (g *Generated) runNext(parent context.Context, provider model.Completer, ti
 			g.fail()
 		}
 	}
+	delete(g.phases, j.ID)
+	g.notifyLocked()
 	return true
+}
+
+// notifyLocked wakes every progress stream. It must be called with g.mu held (or before serving).
+func (g *Generated) notifyLocked() {
+	if g.watch != nil {
+		close(g.watch)
+	}
+	g.watch = make(chan struct{})
+}
+
+// phaseOf reports the phase a draft progress stream shows for one stored job.
+func (g *Generated) phaseOf(j genJob) string {
+	switch j.Status {
+	case "queued":
+		return "queued"
+	case "running":
+		phase := g.phases[j.ID]
+		if phase.validating {
+			return "validating"
+		}
+		if phase.receiving {
+			return "receiving"
+		}
+		return "waiting"
+	default:
+		return j.Status
+	}
+}
+
+func genProgressTerminal(phase string) bool {
+	switch phase {
+	case "ready", "failed", "cancelled", "interrupted":
+		return true
+	}
+	return false
+}
+
+// writeProgressPhase sends one frozen-shape event with a deadline for this write only. The
+// deadline is cleared afterwards, so a long wait for the next phase is not a write that can be
+// aborted; a write that does exceed its deadline is reported as a closed stream.
+func writeProgressPhase(w http.ResponseWriter, rc *http.ResponseController, phase string, timeout time.Duration) bool {
+	payload, err := json.Marshal(struct {
+		Phase string `json:"phase"`
+	}{phase})
+	if err != nil {
+		return false
+	}
+	_ = rc.SetWriteDeadline(time.Now().Add(timeout))
+	defer func() { _ = rc.SetWriteDeadline(time.Time{}) }()
+	if _, err := fmt.Fprintf(w, "data: %s\n\n", payload); err != nil {
+		return false
+	}
+	return rc.Flush() == nil
+}
+
+// progress streams the phase of one draft job. It reports the current phase first, then only
+// changes, and closes after a terminal phase. Every refusal happens before the stream opens.
+func (g *Generated) progress(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	g.mu.Lock()
+	if g.broken {
+		g.mu.Unlock()
+		genUnavailable(w)
+		return
+	}
+	index := g.state.job(id)
+	if index < 0 {
+		g.mu.Unlock()
+		genMissing(w)
+		return
+	}
+	if g.state.Jobs[index].Kind != "draft" {
+		g.mu.Unlock()
+		apiError(w, 409, "progress_unavailable")
+		return
+	}
+	held := false
+	select {
+	case progressGate <- struct{}{}:
+		held = true
+	default:
+	}
+	g.mu.Unlock()
+	if !held {
+		apiError(w, 503, "progress_unavailable")
+		return
+	}
+	defer func() { <-progressGate }()
+
+	ctx, cancel := context.WithTimeout(r.Context(), g.progressLifetime)
+	defer cancel()
+	rc := http.NewResponseController(w)
+	header := w.Header()
+	header.Set("Content-Type", "text/event-stream; charset=utf-8")
+	header.Set("Cache-Control", "no-store")
+	header.Set("X-Accel-Buffering", "no")
+	// Each real write carries a short deadline. The idle wait between phases must not keep one
+	// armed: HTTP/2 can reset a stream whose write deadline expired while nothing was written.
+	// The stream itself is bounded by its own lifetime and the request context.
+	_ = rc.SetWriteDeadline(time.Now().Add(g.progressWrite))
+	w.WriteHeader(http.StatusOK)
+	flushErr := rc.Flush()
+	_ = rc.SetWriteDeadline(time.Time{})
+	if flushErr != nil {
+		return
+	}
+
+	sent := ""
+	for {
+		g.mu.Lock()
+		if g.broken {
+			g.mu.Unlock()
+			return
+		}
+		index := g.state.job(id)
+		if index < 0 {
+			g.mu.Unlock()
+			return
+		}
+		phase := g.phaseOf(g.state.Jobs[index])
+		changed := g.watch
+		g.mu.Unlock()
+		if phase != sent {
+			if !writeProgressPhase(w, rc, phase, g.progressWrite) {
+				return
+			}
+			sent = phase
+		}
+		if genProgressTerminal(phase) {
+			return
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-changed:
+		}
+	}
+}
+
+// logDraftModelStreamPhase writes one sanitized line for a failed streamed draft. It reports
+// only the stored failure class, whether the Go adapter saw response headers and the first
+// validated reply text, and milliseconds. Prompts, ids, addresses, model names, header values,
+// reply text, tokens and provider error text are never included.
+func logDraftModelStreamPhase(reason string, err error) {
+	phases, ok := model.StreamPhasesOf(err)
+	if !ok {
+		return
+	}
+	log.Printf("generated draft model stream failed reason=%s headers=%s first_text=%s frames=%t aux=%t total_ms=%d",
+		reason, phaseState(phases.HeadersSeen, phases.HeadersMS), phaseState(phases.TextSeen, phases.TextMS),
+		phases.FramesSeen, phases.AuxSeen, phases.TotalMS)
+}
+
+// logDraftOutputRejected writes one sanitized line for a finished draft reply that was
+// refused. It carries a fixed category only: no reply text, file path, key name or prompt.
+func logDraftOutputRejected(reason string) {
+	log.Printf("generated draft output rejected reason=%s", reason)
+}
+
+// phaseState renders a stage as absent or as the adapter-visible elapsed time.
+func phaseState(seen bool, ms int64) string {
+	if !seen {
+		return "none"
+	}
+	return "seen@" + strconv.FormatInt(ms, 10)
+}
+
+// modelFailureReason maps a sanitized adapter failure class to the stored job reason.
+// model_timeout and model_failed keep their meaning; the added reasons only separate an
+// upstream HTTP status from a dropped connection, a truncated reply and an unusable body.
+// No prompt, reply, endpoint or provider text is included.
+func modelFailureReason(err error) string {
+	class, status := model.FailureOf(err)
+	switch class {
+	case model.FailureTimeout:
+		return "model_timeout"
+	case model.FailureConnection:
+		return "model_connection_failed"
+	case model.FailureStatus:
+		if status >= 100 && status <= 599 {
+			return "model_http_" + strconv.Itoa(status)
+		}
+	case model.FailureTruncated:
+		return "model_output_truncated"
+	case model.FailureIncomplete:
+		return "model_incomplete_output"
+	case model.FailureInvalidResponse:
+		return "model_invalid_response"
+	}
+	return "model_failed"
 }
 
 // CheckBotDeletable refuses a role that still owns a draft or proposal, so no generated

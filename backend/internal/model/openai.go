@@ -43,6 +43,85 @@ type StreamCompleter interface {
 	CompleteStream(ctx context.Context, messages []Message, onDelta func(delta string) error) (string, error)
 }
 
+// BoundedStreamCompleter is an optional extension for a caller whose single reply may be
+// larger than one chat turn. limit bounds the accumulated reply in bytes and the same
+// streaming protections apply; CompleteStream keeps its own MaxReplyRunes bound. A provider
+// that only implements Completer stays valid and is simply not asked to stream.
+type BoundedStreamCompleter interface {
+	CompleteStreamBounded(ctx context.Context, messages []Message, limit int, onDelta func(delta string) error) (string, error)
+}
+
+// StreamPhases records what the Go adapter itself observed during one streamed attempt,
+// measured from the moment the HTTP request was sent. It never holds reply text, addresses or
+// provider detail, and it says nothing about why an upstream stayed silent.
+type StreamPhases struct {
+	HeadersSeen bool
+	HeadersMS   int64 // set only when HeadersSeen
+	FramesSeen  bool  // at least one complete SSE data frame was read
+	AuxSeen     bool  // a valid frame carried no reply text (role, usage or finish only)
+	TextSeen    bool
+	TextMS      int64 // set only when TextSeen; the first validated non-empty delta
+	TotalMS     int64
+}
+
+type phaseError struct {
+	err    error
+	phases StreamPhases
+}
+
+func (e *phaseError) Error() string { return e.err.Error() }
+
+func (e *phaseError) Unwrap() error { return e.err }
+
+// StreamPhasesOf reports the adapter phases attached to a failed streamed completion. A nil,
+// foreign or non-streamed error has none.
+func StreamPhasesOf(err error) (StreamPhases, bool) {
+	var pe *phaseError
+	if errors.As(err, &pe) {
+		return pe.phases, true
+	}
+	return StreamPhases{}, false
+}
+
+// Failure classifies why one completion call failed. It never carries a prompt, reply,
+// endpoint, key or provider text, so a caller may persist or display the class itself.
+type Failure int
+
+const (
+	FailureUnknown Failure = iota
+	FailureTimeout
+	FailureCanceled
+	FailureConnection
+	FailureStatus
+	FailureTruncated
+	FailureIncomplete
+	FailureInvalidResponse
+)
+
+type callError struct {
+	failure Failure
+	status  int
+	msg     string
+}
+
+func (e *callError) Error() string { return e.msg }
+
+// FailureOf reports the sanitized class of a completion error and, for FailureStatus, the
+// provider HTTP status. Nil and foreign errors are FailureUnknown with status 0.
+func FailureOf(err error) (Failure, int) {
+	var ce *callError
+	if errors.As(err, &ce) {
+		return ce.failure, ce.status
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return FailureTimeout, 0
+	}
+	if errors.Is(err, context.Canceled) {
+		return FailureCanceled, 0
+	}
+	return FailureUnknown, 0
+}
+
 type Config struct {
 	BaseURL string
 	Model   string
@@ -51,9 +130,25 @@ type Config struct {
 
 type OpenAI struct {
 	endpoint string
-	model    string
-	key      string
-	client   *http.Client
+	// baseURL is the normalized configured service, kept so the one measured draft combination
+	// can be recognized without touching any other path.
+	baseURL string
+	model   string
+	key     string
+	client  *http.Client
+}
+
+// draftThinkingTarget reports the one service and model where a top-level disabled thinking
+// block was measured to make a draft stream return a complete V1 inside the 90s bound. It is a
+// variable so tests can compare both wire shapes without reaching that service.
+var draftThinkingTarget = func(baseURL, model string) bool {
+	return baseURL == "https://magpie.home.jimxl.com/v1" && model == "group/deepseek-flash-4.1"
+}
+
+// draftThinking selects the extra field for a streamed draft only. Chat, plain text, proposals
+// and every other service or model keep their original request bytes.
+func (c *OpenAI) draftThinking() bool {
+	return draftThinkingTarget(c.baseURL, c.model)
 }
 
 var (
@@ -77,10 +172,12 @@ func NewOpenAI(cfg Config) (*OpenAI, error) {
 	if strings.TrimSpace(cfg.Model) == "" || strings.TrimSpace(cfg.APIKey) == "" || strings.ContainsAny(cfg.APIKey, "\r\n") {
 		return nil, errors.New("model and API key are required")
 	}
-	base.Path = strings.TrimRight(base.Path, "/") + "/chat/completions"
+	path := strings.TrimRight(base.Path, "/")
+	baseURL := base.Scheme + "://" + base.Host + path
+	base.Path = path + "/chat/completions"
 	base.RawPath = ""
 	return &OpenAI{
-		endpoint: base.String(), model: cfg.Model, key: cfg.APIKey,
+		endpoint: base.String(), baseURL: baseURL, model: cfg.Model, key: cfg.APIKey,
 		client: &http.Client{Timeout: DefaultCompletionTimeout, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }},
 	}, nil
 }
@@ -136,25 +233,25 @@ func (c *OpenAI) Complete(ctx context.Context, messages []Message) (string, erro
 		if deadlineErr := completionDeadlineError(ctx, err); deadlineErr != nil {
 			return "", deadlineErr
 		}
-		return "", errors.New("model connection failed or timed out")
+		return "", &callError{FailureConnection, 0, "model connection failed or timed out"}
 	}
 	defer response.Body.Close()
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
-		return "", fmt.Errorf("model returned HTTP %d", response.StatusCode)
+		return "", &callError{FailureStatus, response.StatusCode, fmt.Sprintf("model returned HTTP %d", response.StatusCode)}
 	}
 	body, err := io.ReadAll(io.LimitReader(response.Body, 1024*1024+1))
 	if err != nil {
 		if deadlineErr := completionDeadlineError(ctx, err); deadlineErr != nil {
 			return "", deadlineErr
 		}
-		return "", errors.New("could not read model response")
+		return "", &callError{FailureConnection, 0, "could not read model response"}
 	}
 	if len(body) > 1024*1024 {
-		return "", errors.New("model response exceeds size limit")
+		return "", &callError{FailureInvalidResponse, 0, "model response exceeds size limit"}
 	}
 	// Validate the raw bytes first: encoding/json would silently replace bad bytes with U+FFFD.
 	if !utf8.Valid(body) {
-		return "", errors.New("invalid model response encoding")
+		return "", &callError{FailureInvalidResponse, 0, "invalid model response encoding"}
 	}
 	var result struct {
 		Choices []struct {
@@ -167,14 +264,20 @@ func (c *OpenAI) Complete(ctx context.Context, messages []Message) (string, erro
 		} `json:"choices"`
 	}
 	if json.Unmarshal(body, &result) != nil || len(result.Choices) != 1 {
-		return "", errors.New("invalid model response")
+		return "", &callError{FailureInvalidResponse, 0, "invalid model response"}
 	}
 	choice := result.Choices[0]
 	if choice.FinishReason != "stop" || len(choice.Message.ToolCalls) > 0 || choice.Message.Role != "assistant" {
-		return "", errors.New("model did not return a complete text reply")
+		// "length" is the provider's own statement that the reply hit its output limit;
+		// it is reported apart from other incomplete replies so a truncated draft is not
+		// mistaken for a transport failure.
+		if choice.FinishReason == "length" {
+			return "", &callError{FailureTruncated, 0, "model output was truncated"}
+		}
+		return "", &callError{FailureIncomplete, 0, "model did not return a complete text reply"}
 	}
 	if strings.TrimSpace(choice.Message.Content) == "" {
-		return "", errors.New("model returned an empty reply")
+		return "", &callError{FailureIncomplete, 0, "model returned an empty reply"}
 	}
 	return choice.Message.Content, nil
 }
@@ -195,14 +298,43 @@ const maxStreamBody = 4 * 1024 * 1024
 // delta to onDelta and returns the accumulated text only when the stream completed
 // normally; a cancelled, truncated or oversized stream is never reported as success.
 func (c *OpenAI) CompleteStream(ctx context.Context, messages []Message, onDelta func(delta string) error) (string, error) {
+	return c.stream(ctx, messages, func(content string) bool {
+		return utf8.RuneCountInString(content) > MaxReplyRunes
+	}, onDelta, false)
+}
+
+// CompleteStreamBounded streams one reply whose accumulated text may reach limit bytes. It
+// exists for callers that must accept a long single result while staying bounded; the bound
+// is checked here and the reply is still validated by the caller.
+func (c *OpenAI) CompleteStreamBounded(ctx context.Context, messages []Message, limit int, onDelta func(delta string) error) (string, error) {
+	if limit <= 0 || limit > maxStreamBody {
+		return "", &callError{FailureInvalidResponse, 0, "invalid stream limit"}
+	}
+	return c.stream(ctx, messages, func(content string) bool { return len(content) > limit }, onDelta, c.draftThinking())
+}
+
+// streamRequest is one streamed Chat Completions body. The optional disabled thinking block is
+// only set for the measured draft combination, so every other caller sends the original shape.
+type streamRequest struct {
+	Model    string    `json:"model"`
+	Messages []Message `json:"messages"`
+	Stream   bool      `json:"stream"`
+	Thinking *struct {
+		Type string `json:"type"`
+	} `json:"thinking,omitempty"`
+}
+
+func (c *OpenAI) stream(ctx context.Context, messages []Message, overLimit func(string) bool, onDelta func(delta string) error, disabledThinking bool) (text string, err error) {
 	if err := validateMessages(messages); err != nil {
 		return "", err
 	}
-	payload, err := json.Marshal(struct {
-		Model    string    `json:"model"`
-		Messages []Message `json:"messages"`
-		Stream   bool      `json:"stream"`
-	}{c.model, messages, true})
+	body := streamRequest{Model: c.model, Messages: messages, Stream: true}
+	if disabledThinking {
+		body.Thinking = &struct {
+			Type string `json:"type"`
+		}{"disabled"}
+	}
+	payload, err := json.Marshal(body)
 	if err != nil {
 		return "", errors.New("could not encode model request")
 	}
@@ -219,16 +351,27 @@ func (c *OpenAI) CompleteStream(ctx context.Context, messages []Message, onDelta
 		withDeadline.Timeout = 0
 		client = &withDeadline
 	}
+	start := time.Now()
+	var phases StreamPhases
+	defer func() {
+		if err != nil {
+			// Attach the adapter-visible stages to whatever this attempt failed with, so the
+			// caller can describe the HTTP stage without parsing provider text.
+			phases.TotalMS = time.Since(start).Milliseconds()
+			err = &phaseError{err: err, phases: phases}
+		}
+	}()
 	response, err := client.Do(req)
 	if err != nil {
 		if deadlineErr := completionDeadlineError(ctx, err); deadlineErr != nil {
 			return "", deadlineErr
 		}
-		return "", errors.New("model connection failed or timed out")
+		return "", &callError{FailureConnection, 0, "model connection failed or timed out"}
 	}
+	phases.HeadersSeen, phases.HeadersMS = true, time.Since(start).Milliseconds()
 	defer response.Body.Close()
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
-		return "", fmt.Errorf("model returned HTTP %d", response.StatusCode)
+		return "", &callError{FailureStatus, response.StatusCode, fmt.Sprintf("model returned HTTP %d", response.StatusCode)}
 	}
 	var content strings.Builder
 	reader := bufio.NewReader(io.LimitReader(response.Body, maxStreamBody+1))
@@ -242,6 +385,9 @@ func (c *OpenAI) CompleteStream(ctx context.Context, messages []Message, onDelta
 		}
 		raw := strings.Join(dataLines, "\n")
 		dataLines = dataLines[:0]
+		// A dispatched event is one complete frame. It may still hold no reply text, which is
+		// recorded separately so a silent attempt can be described without guessing why.
+		phases.FramesSeen = true
 		if raw == "[DONE]" {
 			return true, nil
 		}
@@ -251,11 +397,25 @@ func (c *OpenAI) CompleteStream(ctx context.Context, messages []Message, onDelta
 		// Validate the raw event bytes first: encoding/json would silently replace bad
 		// bytes with U+FFFD, which would let a corrupt stream pass as valid text.
 		if !utf8.ValidString(raw) {
-			return false, errors.New("invalid model stream encoding")
+			return false, &callError{FailureInvalidResponse, 0, "invalid model stream encoding"}
 		}
 		reason, appended, err := consumeChunk(raw)
 		if err != nil {
 			return false, err
+		}
+		if appended == "" {
+			phases.AuxSeen = true
+		}
+		if finishReason != "" {
+			// The first terminal reason is the verdict and the reply ends with its frame.
+			// Text after it would be assembled past completion, so it is refused instead of
+			// delivered; a second reason in a completed stream is refused too, because the
+			// outcome would otherwise depend on frame order. A stream that already failed
+			// on its first reason keeps that reason: a later "stop" cannot erase it.
+			if appended != "" || (reason != "" && finishReason == "stop") {
+				return false, &callError{FailureInvalidResponse, 0, "model stream continued after completion"}
+			}
+			return false, nil
 		}
 		if reason != "" {
 			finishReason = reason
@@ -265,10 +425,16 @@ func (c *OpenAI) CompleteStream(ctx context.Context, messages []Message, onDelta
 		}
 		content.WriteString(appended)
 		if !utf8.ValidString(content.String()) {
-			return false, errors.New("invalid model stream content")
+			return false, &callError{FailureInvalidResponse, 0, "invalid model stream content"}
 		}
-		if utf8.RuneCountInString(content.String()) > MaxReplyRunes {
-			return false, errors.New("model stream exceeds length limit")
+		if overLimit(content.String()) {
+			return false, &callError{FailureInvalidResponse, 0, "model stream exceeds length limit"}
+		}
+		// Match the final empty-reply check: a delta holding only blanks carries no reply
+		// text, so it must not start the first-text clock. The blanks themselves are still
+		// appended and delivered unchanged.
+		if !phases.TextSeen && strings.TrimSpace(appended) != "" {
+			phases.TextSeen, phases.TextMS = true, time.Since(start).Milliseconds()
 		}
 		if onDelta != nil {
 			if err := onDelta(appended); err != nil {
@@ -282,13 +448,13 @@ func (c *OpenAI) CompleteStream(ctx context.Context, messages []Message, onDelta
 		line, readErr := reader.ReadString('\n')
 		read += int64(len(line))
 		if read > maxStreamBody {
-			return "", errors.New("model stream exceeds size limit")
+			return "", &callError{FailureInvalidResponse, 0, "model stream exceeds size limit"}
 		}
 		if readErr != nil && readErr != io.EOF {
 			if deadlineErr := completionDeadlineError(ctx, readErr); deadlineErr != nil {
 				return "", deadlineErr
 			}
-			return "", errors.New("could not read model stream")
+			return "", &callError{FailureConnection, 0, "could not read model stream"}
 		}
 		// Bytes without a trailing newline are the remains of an unfinished line.
 		truncated := line != "" && !strings.HasSuffix(line, "\n")
@@ -311,7 +477,7 @@ func (c *OpenAI) CompleteStream(ctx context.Context, messages []Message, onDelta
 			// EOF, or a stream that ended without a blank line: a trailing partial line or an
 			// undispatched event is an incomplete stream, never a complete event.
 			if truncated || len(dataLines) > 0 {
-				return "", errors.New("incomplete model stream")
+				return "", &callError{FailureConnection, 0, "incomplete model stream"}
 			}
 			break
 		}
@@ -323,11 +489,14 @@ func (c *OpenAI) CompleteStream(ctx context.Context, messages []Message, onDelta
 		return "", deadlineErr
 	}
 	if finishReason != "stop" {
-		return "", errors.New("model did not return a complete text reply")
+		if finishReason == "length" {
+			return "", &callError{FailureTruncated, 0, "model output was truncated"}
+		}
+		return "", &callError{FailureIncomplete, 0, "model did not return a complete text reply"}
 	}
-	text := content.String()
+	text = content.String()
 	if strings.TrimSpace(text) == "" {
-		return "", errors.New("model returned an empty reply")
+		return "", &callError{FailureIncomplete, 0, "model returned an empty reply"}
 	}
 	return text, nil
 }
@@ -354,7 +523,7 @@ func consumeChunk(data string) (string, string, error) {
 		} `json:"choices"`
 	}
 	if json.Unmarshal([]byte(data), &chunk) != nil || len(chunk.Choices) > 1 {
-		return "", "", errors.New("invalid model stream chunk")
+		return "", "", &callError{FailureInvalidResponse, 0, "invalid model stream chunk"}
 	}
 	if len(chunk.Choices) == 0 {
 		// Trailing usage-only chunks are valid and carry no text.
@@ -362,7 +531,7 @@ func consumeChunk(data string) (string, string, error) {
 	}
 	choice := chunk.Choices[0]
 	if len(choice.Delta.ToolCalls) > 0 || (choice.Delta.Role != "" && choice.Delta.Role != "assistant") {
-		return "", "", errors.New("model did not return a complete text reply")
+		return "", "", &callError{FailureIncomplete, 0, "model did not return a complete text reply"}
 	}
 	return choice.FinishReason, choice.Delta.Content, nil
 }

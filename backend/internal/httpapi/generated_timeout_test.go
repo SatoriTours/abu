@@ -2,6 +2,8 @@ package httpapi
 
 import (
 	"encoding/json"
+	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -22,7 +24,10 @@ func TestGeneratedDraftBudgetDoesNotExtendProposalOrText(t *testing.T) {
 	var hits atomic.Int32
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		hits.Add(1)
-		var body struct{ Messages []model.Message }
+		var body struct {
+			Messages []model.Message
+			Stream   bool
+		}
 		if json.NewDecoder(r.Body).Decode(&body) != nil || len(body.Messages) == 0 {
 			w.WriteHeader(400)
 			return
@@ -49,6 +54,14 @@ func TestGeneratedDraftBudgetDoesNotExtendProposalOrText(t *testing.T) {
 		select {
 		case <-r.Context().Done():
 		case <-time.After(delay):
+			if body.Stream {
+				// Drafts stream; deliver the same text as one SSE delta.
+				w.Header().Set("Content-Type", "text/event-stream")
+				quoted, _ := json.Marshal(answer)
+				fmt.Fprintf(w, "data: "+`{"choices":[{"delta":{"content":%s},"finish_reason":"stop"}]}`+"\n\n", quoted)
+				_, _ = io.WriteString(w, "data: [DONE]\n\n")
+				return
+			}
 			_ = json.NewEncoder(w).Encode(map[string]any{"choices": []any{map[string]any{
 				"message": map[string]string{"role": "assistant", "content": answer}, "finish_reason": "stop",
 			}}})

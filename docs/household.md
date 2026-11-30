@@ -66,7 +66,7 @@ go run ./cmd/abu
 - 密码：8–128 字节，按原样参与哈希，不做 trim；首尾空格属于密码本身。
 - 登录失败统一返回 401 `invalid_credentials`，不区分账号不存在与密码错误；未知账号也会执行同等代价的哈希。
 - 除账号接口外的全部 `/api/*` 业务接口协议不变，只是 Bearer 令牌换成会话令牌。没有令牌、令牌过期或已登出返回 401 `{"error":"unauthorized"}`；账号空间损坏返回 503 `{"error":"storage_unavailable"}`。
-- 小程序页面在自己的数据接口 `/api/apps/<app>/data` 上仍使用应用会话令牌（`POST /api/apps/<app>/session` 取得）。服务端按令牌签名找到所属账号空间，其他账号的签名无法通过。
+- 小程序页面在自己的数据接口 `/api/apps/<app>/data` 和生成应用的 `/api/generated-apps/<app>/data` 上使用应用会话令牌（分别由 `POST /api/apps/<app>/session`、`POST /api/generated-apps/<app>/session` 取得），不携带账号会话。服务端按令牌签名找到所属账号空间，其他账号的签名无法通过。
 
 ## 关闭注册后仍可登录
 
@@ -77,7 +77,7 @@ go run ./cmd/abu
 ## 模型配置
 
 - 服务端一份模型配置供所有账号共用：`go run ./cmd/abu -model-env "$HOME/.config/abu/model.env"`。文件必须仅当前用户可读写（600），只接受 `ABU_MODEL_BASE_URL`、`ABU_MODEL_NAME`、`ABU_MODEL_API_KEY` 三行已知条目，同名环境变量优先。
-- 未配置模型时聊天回复、任务和生成接口返回 503 `model_not_configured`，角色、会话、消息、小程序数据等不受影响。
+- 未配置模型时聊天回复和普通任务返回 503 `model_not_configured`，生成草稿与数据建议接口返回 503 `generation_unavailable`；角色、会话、消息、小程序数据、已安装生成应用的数据读写不受影响。
 - 模型 API Key 不是账号密码，也不是安卓填写的会话令牌，不要把两者互换。
 
 ## HTTPS 部署
