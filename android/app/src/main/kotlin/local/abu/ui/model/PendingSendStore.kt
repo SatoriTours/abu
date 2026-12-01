@@ -1,0 +1,66 @@
+package local.abu.ui.model
+
+import java.io.DataInputStream
+import java.io.DataOutputStream
+import java.io.File
+import java.io.FileOutputStream
+import java.io.IOException
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
+import java.security.MessageDigest
+
+internal data class PendingSend(val id: String, val text: String, val draftRevision: String = "")
+
+// The server exposes a verified username for accounts, but only a bearer token for dev mode.
+// Hash the tagged identity and server together; neither credentials nor addresses enter paths.
+internal class PendingSendStore(root: File, server: String, username: String, token: String) {
+    val ownerKey = digest(server + "\u0000" + if (username.isEmpty()) "dev:$token" else "account:$username")
+    private val directory = File(root, ownerKey)
+
+    private fun slot(bot: String, session: String) = File(File(directory, digest(bot)), digest(session))
+
+    fun read(bot: String, session: String): PendingSend? {
+        val file = slot(bot, session)
+        if (Files.notExists(file.toPath())) return null
+        return DataInputStream(file.inputStream().buffered()).use { input ->
+            val ticket = PendingSend(input.readUTF(), input.readUTF(), input.readUTF())
+            if (ticket.id.isBlank() || ticket.text.isBlank() || input.read() != -1) throw IOException("Invalid pending record")
+            ticket
+        }
+    }
+
+    // Main-thread only. Never let a stale screen replace or clear a later send's slot.
+    fun replace(bot: String, session: String, expected: PendingSend?, next: PendingSend?) {
+        if (read(bot, session) != expected) throw IOException("Pending record changed")
+        val file = slot(bot, session)
+        if (next == null) {
+            Files.delete(file.toPath())
+            return
+        }
+        val parent = file.parentFile!!
+        Files.createDirectories(parent.toPath())
+        val temp = File.createTempFile("send-", ".tmp", parent)
+        try {
+            FileOutputStream(temp).use { fileOut ->
+                val out = DataOutputStream(fileOut.buffered())
+                out.writeUTF(next.id)
+                out.writeUTF(next.text)
+                out.writeUTF(next.draftRevision)
+                out.flush()
+                fileOut.fd.sync()
+            }
+            Files.move(temp.toPath(), file.toPath(), StandardCopyOption.ATOMIC_MOVE)
+        } finally {
+            temp.delete()
+        }
+    }
+
+    fun removeSession(bot: String, session: String) { Files.deleteIfExists(slot(bot, session).toPath()) }
+
+    fun removeBot(bot: String) {
+        if (!File(directory, digest(bot)).deleteRecursively()) throw IOException("Cannot remove pending records")
+    }
+
+    private fun digest(value: String) = MessageDigest.getInstance("SHA-256")
+        .digest(value.toByteArray(Charsets.UTF_8)).joinToString("") { "%02x".format(it) }
+}

@@ -411,7 +411,7 @@ class ChatClient(
         return message ?: throw ChatException("回复流提前中断，请刷新历史", "stream_interrupted")
     }
 
-    private suspend fun <T> request(
+    internal suspend fun <T> request(
         token: String, method: HttpMethod, path: String, body: JsonObject? = null,
         query: List<Pair<String, String>> = emptyList(), limit: Long = 64L * 1024,
         acceptCreated: Boolean = false, parse: (JsonObject) -> T,
@@ -438,7 +438,7 @@ class ChatClient(
                 fail(status, code?.takeIf { it in serverErrors } ?: "http_error")
             }
             try {
-                parse(Json.parseToJsonElement(bytes.decodeToString(throwOnInvalidSequence = true)).jsonObject)
+                parse(parseAppJson(bytes))
             } catch (_: Exception) {
                 throw ChatException("聊天响应不符合协议", "invalid_response", status)
             }
@@ -465,6 +465,12 @@ class ChatClient(
         }
 
     private fun fail(status: Int, code: String): Nothing = throw ChatException(when (code) {
+        "storage_unavailable", "storage_failed" -> "存储不可用，修改未确认；请刷新核对"
+        "revision_conflict", "id_conflict" -> "记录有变化，请刷新核对"
+        "collaboration_disabled" -> "此会话未授权角色协作"
+        "no_recipient" -> "请先添加其他角色"
+        "collaboration_busy" -> "有协作任务仍在运行"
+        "collaboration_limit", "memory_limit" -> "已到记录数量上限"
         "bot_not_found", "invalid_bot_id" -> "角色不可用，请刷新角色列表"
         "message_not_found" -> "此角色下未找到消息，请刷新历史"
         "not_latest_message" -> "仅支持编辑当前角色的最新一条消息"
@@ -490,7 +496,9 @@ class ChatClient(
         val sessionIdPattern = Regex("[A-Za-z0-9_-]{1,128}")
         val serverErrors = setOf("unauthorized", "invalid_bot_id", "bot_not_found", "invalid_message",
             "invalid_reply_request", "message_not_found", "id_conflict", "reply_in_progress", "history_limit",
-            "storage_failed", "model_not_configured", "reply_in_progress_or_not_latest", "explicit_retry_required",
+            "invalid_memory", "invalid_request", "memory_not_found", "memory_limit", "storage_unavailable",
+            "revision_conflict", "collaboration_disabled", "no_recipient", "collaboration_busy",
+            "collaboration_limit", "run_not_found", "storage_failed", "model_not_configured", "reply_in_progress_or_not_latest", "explicit_retry_required",
             "reply_storage_failed", "model_reply_failed", "not_latest_message", "invalid_session",
             "invalid_session_id", "session_not_found", "session_limit", "cannot_delete_default_session")
     }

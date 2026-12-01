@@ -48,10 +48,15 @@ import local.abu.data.ChatSessionInfo
 import local.abu.data.DEFAULT_SESSION_ID
 import local.abu.ui.ChatSession
 import local.abu.ui.ChatState
+import local.abu.ui.model.MemoryCommandKind
+import local.abu.ui.model.classifyMemoryCommand
+import local.abu.ui.model.collaborationStatusLabel
+import local.abu.ui.model.RememberCandidate
 import local.abu.ui.model.formatChatDayHeader
 import local.abu.ui.model.formatRelativeChatTime
 import local.abu.ui.model.formatShortClock
-import local.abu.ui.model.sendableChatText
+import local.abu.ui.model.chatMessageError
+import local.abu.ui.model.newChatTextError
 import local.abu.ui.model.shouldShowTimeHeader
 import local.abu.ui.navigation.AppNavigationState
 import java.util.UUID
@@ -67,6 +72,7 @@ internal fun ChatDetailScreen(
     state: ChatState,
     navState: AppNavigationState,
     bot: Bot,
+    bots: List<Bot>,
     scope: CoroutineScope,
     onEditBot: () -> Unit = {},
     onUnauthorized: () -> Unit = {},
@@ -99,6 +105,19 @@ internal fun ChatDetailScreen(
     val sessions = session.sessionsForBot(bot.id)
     val activeSessionTitle = sessions.firstOrNull { it.id == state.sessionId }?.title
         ?: if (state.sessionId == DEFAULT_SESSION_ID) "默认对话" else "对话"
+    var memoryPage by remember { mutableStateOf<MemoryPage?>(null) }
+    var rememberPrompt by remember { mutableStateOf<String?>(null) }
+    var showCollaboration by remember { mutableStateOf(false) }
+    val collaboration = remember(session, state) { session.collaboration(bot.id, state.sessionId) }
+    SessionCollaboration(client, token, collaboration, activeSessionTitle, bots, showCollaboration,
+        close = { showCollaboration = false }, onUnauthorized = onUnauthorized)
+    memoryPage?.let { page ->
+        val memory = remember(session, state) { session.memory(bot.id) }
+        ChatMemoryDialog(client, token, bot, state.messages, memory, page, onUnauthorized, onSaved = {
+            if (rememberPrompt != null && state.draft == rememberPrompt) state.draft = ""
+            rememberPrompt = null
+        }) { memoryPage = null; rememberPrompt = null }
+    }
     val headerOffset = if (state.hasMore) 1 else 0
 
     val matchingIndices = remember(state.messages, searchQuery, searchOpen) {
@@ -251,39 +270,31 @@ internal fun ChatDetailScreen(
         }
     }
 
-    fun send() {
+    fun send(retryOriginal: Boolean = false) {
         if (token.isBlank()) return
-        val content = sendableChatText(state.draft, state.busy) ?: return
-        if (state.pendingText != content) {
-            state.pendingId = UUID.randomUUID().toString()
-            state.pendingText = content
+        if (!retryOriginal && classifyMemoryCommand(state.draft) == MemoryCommandKind.BARE_REMEMBER_PROMPT) {
+            keyboard?.hide()
+            rememberPrompt = state.draft
+            memoryPage = MemoryPage.Choose
+            return
         }
-        val id = requireNotNull(state.pendingId)
-        state.busy = true
-        state.error = null
         scope.launch {
-            var saved = false
+            var replyStarted = false
             try {
-                val message = client.send(token, id, content, state.botId, sessionId = state.sessionId)
-                currentCoroutineContext().ensureActive()
-                state.update(message)
-                state.draft = ""
-                state.pendingId = null
-                state.pendingText = null
-                saved = true
-                if (state.modelConfigured) requestReply(message.id, false)
+                state.submit(retryOriginal, { pending ->
+                    client.send(token, pending.id, pending.text, state.botId, sessionId = state.sessionId)
+                }, { id ->
+                    replyStarted = true
+                    requestReply(id, false)
+                })
             } catch (e: CancellationException) {
-                if (saved && scope.isActive) {
-                    scope.launch { refreshAfterError() }
-                }
+                if (replyStarted && scope.isActive) scope.launch { refreshAfterError() }
                 throw e
             } catch (e: Exception) {
                 if (reportIfUnauthorized(e)) return@launch
-                state.error = (e as? ChatException)?.message
-                    ?: if (saved) "消息已保存，回复未确认；请刷新历史" else "保存失败，内容已保留，可重试"
-                if (saved) refreshAfterError()
-            } finally {
-                state.busy = false
+                state.error = (e as? ChatException)?.message ?: if (replyStarted)
+                    "消息已保存，回复未确认；请刷新历史" else "发送未确认，请查看历史后再操作。"
+                if (replyStarted) refreshAfterError()
             }
         }
     }
@@ -312,7 +323,12 @@ internal fun ChatDetailScreen(
 
     fun editAndResend(msg: ChatMessage, updatedText: String) {
         if (state.busy || token.isBlank()) return
-        val content = sendableChatText(updatedText, busy = false) ?: return
+        val content = updatedText.takeIf { chatMessageError(it) == null } ?: return
+        if (classifyMemoryCommand(content) == MemoryCommandKind.BARE_REMEMBER_PROMPT) {
+            keyboard?.hide()
+            memoryPage = MemoryPage.Choose
+            return
+        }
         state.busy = true
         state.error = null
         scope.launch {
@@ -615,7 +631,7 @@ internal fun ChatDetailScreen(
             containerColor = colors.surface,
             shape = RoundedCornerShape(22.dp),
             title = { Text("删除会话「${target.title}」？", fontWeight = FontWeight.SemiBold) },
-            text = { Text("将删除该会话中的全部消息及本地草稿，且无法恢复。", color = colors.onSurfaceVariant) },
+            text = { Text("将删除该会话中的全部消息、本地草稿及协作授权和记录，且无法恢复。", color = colors.onSurfaceVariant) },
             dismissButton = { TextButton(enabled = !sessionBusy, onClick = { deletingSession = null }) { Text("取消") } },
             confirmButton = {
                 TextButton(
@@ -628,7 +644,7 @@ internal fun ChatDetailScreen(
 
     editingMessage?.let { target ->
         val editCodePoints = editDraft.codePointCount(0, editDraft.length)
-        val canConfirmEdit = sendableChatText(editDraft, busy = state.busy) != null
+        val canConfirmEdit = !state.busy && chatMessageError(editDraft) == null
         AlertDialog(
             onDismissRequest = { editingMessage = null },
             containerColor = colors.surface,
@@ -794,6 +810,10 @@ internal fun ChatDetailScreen(
                     )
                 }
                 DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
+                    DropdownMenuItem(text = { Text("角色长期记忆") },
+                        onClick = { menuOpen = false; keyboard?.hide(); memoryPage = MemoryPage.Library })
+                    DropdownMenuItem(text = { Text("会话协作") },
+                        onClick = { menuOpen = false; keyboard?.hide(); showCollaboration = true })
                     DropdownMenuItem(
                         text = { Text("切换 / 管理会话") },
                         enabled = token.isNotBlank(),
@@ -1011,6 +1031,14 @@ internal fun ChatDetailScreen(
                                         copyText(msg.content, userCopyKey)
                                     },
                                 )
+                                DropdownMenuItem(text = { Text("保存消息为长期记忆") }, onClick = {
+                                    messageMenuId = null
+                                    memoryPage = MemoryPage.Compose(RememberCandidate("user:${msg.id}", "来自你的消息", msg.content, false))
+                                })
+                                if (msg.reply.isNotBlank()) DropdownMenuItem(text = { Text("保存回复为长期记忆") }, onClick = {
+                                    messageMenuId = null
+                                    memoryPage = MemoryPage.Compose(RememberCandidate("reply:${msg.id}", "来自 ${bot.name} 的回复", msg.reply, true))
+                                })
                                 if (canMutateHistory && index == state.messages.lastIndex) {
                                     DropdownMenuItem(
                                         text = { Text("编辑并重发") },
@@ -1194,6 +1222,16 @@ internal fun ChatDetailScreen(
                 }
             }
 
+            if (collaboration.runs.isNotEmpty() || collaboration.pendingStart != null) item {
+                val latest = collaboration.runs.lastOrNull()
+                OutlinedCard(onClick = { showCollaboration = true }, modifier = Modifier.fillMaxWidth()) {
+                    Column(Modifier.padding(12.dp)) {
+                        Text("查看本会话协作", style = MaterialTheme.typography.titleSmall)
+                        Text(if (collaboration.pendingStart != null) "有待核对的派发回执"
+                            else "${collaborationStatusLabel(latest!!.status)} · ${latest.task}", maxLines = 2, overflow = TextOverflow.Ellipsis)
+                    }
+                }
+            }
             if (state.messages.isEmpty()) {
                 item {
                     Text(
@@ -1215,18 +1253,47 @@ internal fun ChatDetailScreen(
             }
         }
 
+        if (state.pendingStorageUnavailable) {
+            Text("无法读写本机发送记录，已暂停发送。", Modifier.padding(horizontal = 16.dp), color = colors.error)
+            TextButton(onClick = state::restorePending, enabled = !state.busy) { Text("重新读取本机记录") }
+        } else state.pending?.let { pending ->
+            var forgetting by remember(pending.id) { mutableStateOf(false) }
+            Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp)) {
+                Text("待确认消息：${pending.text}", maxLines = 2, overflow = TextOverflow.Ellipsis)
+                Text(
+                    if (state.hasMore) "可加载更早消息核对；重试只保存原消息。"
+                    else "先查历史；重试只保存原消息，不生成回复。",
+                    style = MaterialTheme.typography.bodySmall,
+                )
+                Row {
+                    TextButton(onClick = { refresh++ }, enabled = !state.busy && !state.loadingOlder) { Text("查历史") }
+                    TextButton(onClick = { send(true) }, enabled = !state.busy && !state.loadingOlder) { Text("重试原消息") }
+                    TextButton(onClick = { forgetting = true }, enabled = !state.busy) { Text("放弃记录") }
+                }
+            }
+            if (forgetting) AlertDialog(
+                onDismissRequest = { forgetting = false },
+                title = { Text("放弃本机待确认记录？") },
+                text = { Text("服务器可能已保存此消息。放弃不会删除历史，之后再发送将作为新消息。") },
+                dismissButton = { TextButton(onClick = { forgetting = false }) { Text("保留记录") } },
+                confirmButton = { TextButton(onClick = { forgetting = false; state.forgetPending() }) { Text("确认放弃") } },
+            )
+        }
+
+        state.receiptNotice?.let { Text(it, Modifier.padding(horizontal = 16.dp), style = MaterialTheme.typography.bodySmall) }
         val draftCodePoints = state.draft.codePointCount(0, state.draft.length)
-        if (draftCodePoints > 3600) {
+        val draftError = remember(state.draft) { newChatTextError(state.draft) }
+        if ((draftError != null && state.draft.isNotEmpty()) || draftCodePoints > 3600) {
             Text(
-                if (draftCodePoints > 4000) "消息最多 4000 字符（当前 $draftCodePoints），请缩短后再发送。"
-                else "$draftCodePoints / 4000",
+                draftError ?: "$draftCodePoints / 4000",
                 Modifier.padding(horizontal = 20.dp, vertical = 2.dp),
-                color = if (draftCodePoints > 4000) colors.error else colors.onSurfaceVariant,
+                color = if (draftError != null) colors.error else colors.onSurfaceVariant,
                 style = MaterialTheme.typography.labelMedium,
             )
         }
 
-        val canSend = token.isNotBlank() && sendableChatText(state.draft, state.busy) != null
+        val canSend = token.isNotBlank() && state.pending == null && !state.pendingStorageUnavailable &&
+            !state.loadingOlder && !state.busy && draftError == null
         val composerShape = RoundedCornerShape(26.dp)
         Row(
             Modifier
@@ -1306,7 +1373,7 @@ internal fun ChatDetailScreen(
                     }
                 }
             } else {
-                IconButton(onClick = ::send, enabled = canSend, modifier = Modifier.size(44.dp)) {
+                IconButton(onClick = { send() }, enabled = canSend, modifier = Modifier.size(44.dp)) {
                     Box(
                         Modifier
                             .size(34.dp)

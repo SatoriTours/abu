@@ -202,14 +202,27 @@ func validateMessages(messages []Message) error {
 }
 
 func (c *OpenAI) Complete(ctx context.Context, messages []Message) (string, error) {
+	return c.complete(ctx, messages, 0)
+}
+
+// CompleteLimited caps upstream generation as well as the caller's output validation.
+// Ordinary chat retains the configured model's existing defaults.
+func (c *OpenAI) CompleteLimited(ctx context.Context, messages []Message, maxTokens int) (string, error) {
+	if maxTokens < 1 || maxTokens > 4096 {
+		return "", errors.New("invalid completion budget")
+	}
+	return c.complete(ctx, messages, maxTokens)
+}
+func (c *OpenAI) complete(ctx context.Context, messages []Message, maxTokens int) (string, error) {
 	if err := validateMessages(messages); err != nil {
 		return "", err
 	}
 	payload, err := json.Marshal(struct {
-		Model    string    `json:"model"`
-		Messages []Message `json:"messages"`
-		Stream   bool      `json:"stream"`
-	}{c.model, messages, false})
+		Model     string    `json:"model"`
+		Messages  []Message `json:"messages"`
+		Stream    bool      `json:"stream"`
+		MaxTokens int       `json:"max_tokens,omitempty"`
+	}{c.model, messages, false, maxTokens})
 	if err != nil {
 		return "", errors.New("could not encode model request")
 	}

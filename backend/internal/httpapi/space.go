@@ -1,6 +1,7 @@
 package httpapi
 
 import (
+	"context"
 	"errors"
 	"log"
 	"net/http"
@@ -17,6 +18,7 @@ import (
 type Space struct {
 	Handler http.Handler
 	Tasks   *TaskAPI
+	chat    *chatHandler
 }
 
 // NewSpace opens every private store under dir.
@@ -83,5 +85,16 @@ func NewSpace(dir, token string, provider model.Completer) (*Space, error) {
 		}
 		mux.ServeHTTP(w, r)
 	})
-	return &Space{Handler: handler, Tasks: tasks}, nil
+	return &Space{Handler: handler, Tasks: tasks, chat: chat.(*chatHandler)}, nil
+}
+
+func (s *Space) Shutdown(ctx context.Context) error {
+	var err error
+	if s.chat != nil {
+		err = s.chat.shutdown(ctx)
+	}
+	if s.Tasks != nil {
+		err = errors.Join(err, s.Tasks.Shutdown(ctx))
+	}
+	return err
 }

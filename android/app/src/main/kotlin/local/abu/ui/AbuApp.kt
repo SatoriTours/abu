@@ -44,6 +44,8 @@ import local.abu.ui.model.GeneratedUiState
 import local.abu.ui.model.GenerationAction
 import local.abu.ui.model.InMemoryConnectionStorage
 import local.abu.ui.model.InMemoryDraftStorage
+import local.abu.ui.model.AuthMode
+import local.abu.ui.model.PendingSendStore
 import local.abu.ui.model.SessionPhase
 import local.abu.ui.model.TasksState
 import local.abu.ui.model.extractChatDistillationContext
@@ -73,7 +75,10 @@ internal fun AbuApp(
     val baseUrl: () -> String = remember { { activeServerUrl } }
     val health = remember(http) { HealthClient(http, baseUrl) }
     val authClient = remember(http) { AuthClient(http, baseUrl) }
-    val chat = remember(http) { ChatClient(http, baseUrl) }
+    val chat = remember(http, activeServerUrl) {
+        val server = activeServerUrl
+        ChatClient(http) { server }
+    }
 
     var onUnauthorizedRef by remember { mutableStateOf<(String) -> Unit>({}) }
     val handleUnauthorized: (String) -> Unit = remember { { failedToken -> onUnauthorizedRef(failedToken) } }
@@ -133,7 +138,17 @@ internal fun AbuApp(
     var authorShortcut by remember(sessionEpoch) { mutableStateOf<Bot?>(null) }
     var chatDistillation by remember(sessionEpoch) { mutableStateOf<ChatDistillationContext?>(null) }
     var todoDirectory by remember(sessionEpoch) { mutableStateOf(false) }
-    var conversations by remember { mutableStateOf(ChatSession(activeToken, drafts)) }
+    fun newChatSession(url: String, token: String, adoptLegacyDrafts: Boolean): ChatSession {
+        val username = if (connection.authMode == AuthMode.ACCOUNT) connection.username else ""
+        val store = if (token.isBlank()) null else PendingSendStore(
+            context.noBackupFilesDir.resolve("chat-pending"), url, username, token,
+        )
+        return ChatSession(token, drafts, store, adoptLegacyDrafts,
+            memoryStore = local.abu.ui.model.PendingMemoryStore(context.noBackupFilesDir.resolve("memory-pending"), url, username, token),
+            collabStore = local.abu.ui.model.PendingCollaborationStore(context.noBackupFilesDir.resolve("collaboration-pending"), url, username, token),
+        )
+    }
+    var conversations by remember { mutableStateOf(newChatSession(activeServerUrl, activeToken, adoptLegacyDrafts = true)) }
     val sessionScope = remember(sessionEpoch, scope) {
         CoroutineScope(scope.coroutineContext + SupervisorJob(scope.coroutineContext[Job]))
     }
@@ -187,7 +202,7 @@ internal fun AbuApp(
         bots.resetSession(nextToken)
         tasks.resetSession(nextToken)
         todo.setToken(nextToken)
-        conversations = ChatSession(nextToken, drafts)
+        conversations = newChatSession(nextUrl, nextToken, adoptLegacyDrafts = !clearSavedDrafts)
         selectedChat = null
         authorShortcut = null
         chatDistillation = null
@@ -360,7 +375,9 @@ internal fun AbuApp(
                                     sessionScope.launch {
                                         val deletedId = bots.deleteEditing()
                                         if (deletedId != null) {
-                                            conversations.removeBot(deletedId)
+                                            runCatching { conversations.removeBot(deletedId) }.onFailure {
+                                                android.widget.Toast.makeText(context, "角色已删除，本机记录清理失败。", android.widget.Toast.LENGTH_LONG).show()
+                                            }
                                             if (selectedChat == deletedId) {
                                                 selectedChat = null
                                                 navState.backToList()
@@ -374,6 +391,8 @@ internal fun AbuApp(
                                 val activeSessionTitle = conversations.sessionsForBot(bot.id)
                                     .firstOrNull { it.id == activeSessionId }?.title
                                     ?: if (activeSessionId == local.abu.data.DEFAULT_SESSION_ID) "默认对话" else "对话"
+                                val chatOwner = conversations
+                                val chatToken = chatOwner.token
                                 val activeChatState = conversations.forSession(bot.id, activeSessionId)
                                 fun currentSessionDistillation(): ChatDistillationContext =
                                     extractChatDistillationContext(
@@ -388,14 +407,15 @@ internal fun AbuApp(
                                 key(sessionEpoch, conversations, bot.id, activeSessionId) {
                                     ChatDetailScreen(
                                         client = chat,
-                                        token = conversations.token,
+                                        token = chatToken,
                                         session = conversations,
                                         state = activeChatState,
                                         navState = navState,
                                         bot = bot,
+                                        bots = bots.bots,
                                         scope = sessionScope,
                                         onEditBot = { bots.startEdit(bot.id) },
-                                        onUnauthorized = { handleUnauthorized(conversations.token) },
+                                        onUnauthorized = { if (conversations === chatOwner) handleUnauthorized(chatToken) },
                                         onDistillMiniApp = { focusedMessageId ->
                                             val ctx = currentSessionDistillation()
                                             chatDistillation = ctx

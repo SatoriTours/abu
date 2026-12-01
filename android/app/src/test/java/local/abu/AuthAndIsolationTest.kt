@@ -280,7 +280,7 @@ class AuthAndIsolationTest {
             val aliceToken = auth.token
             val aliceIdentity = todoIdentity(aliceToken)
             chatSession.forBot("abu").draft = "Alice 私密草稿"
-            assertEquals("Alice 私密草稿", drafts.load("abu"))
+            assertEquals("Alice 私密草稿", drafts.load("abu").text)
 
             val todoCache = TodoCache(serverScopedCacheDir(tempRoot, "miniapps", auth.serverUrl))
             val genDir = serverScopedCacheDir(tempRoot, "generated-miniapps", auth.serverUrl)
@@ -305,7 +305,7 @@ class AuthAndIsolationTest {
             assertEquals(SessionPhase.UNAUTHENTICATED, auth.phase)
             assertEquals(1, service.logoutCalls.size)
             assertEquals("", auth.usernameInput)
-            assertEquals("", drafts.load("abu"))
+            assertEquals("", drafts.load("abu").text)
             assertNull(todoCache.catalog(aliceIdentity))
             assertNull(genCache.journal(aliceIdentity, "gen-alice").timed)
             assertTrue(genEntries.load(aliceIdentity).isEmpty())

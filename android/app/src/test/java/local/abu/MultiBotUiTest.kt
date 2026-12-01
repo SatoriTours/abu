@@ -17,11 +17,13 @@ class MultiBotUiTest {
         val a = previous.forBot("a")
         val b = previous.forBot("b")
         a.draft = "a draft"
-        a.pendingId = "same"
-        a.pendingText = a.draft
+        assertFailsWith<java.io.IOException> {
+            a.submit(false, { throw java.io.IOException() }, { fail("no receipt") })
+        }
+        val id = assertNotNull(a.pending).id
         b.draft = "b draft"
-        val first = ChatMessage("same", "first", "", botId = "a")
-        val second = ChatMessage("same", "second", "", botId = "b")
+        val first = ChatMessage(id, "first", "", botId = "a")
+        val second = ChatMessage(id, "second", "", botId = "b")
         val reply = CompletableDeferred<ChatHistory>()
         val inflight = launch { a.refreshHistory { reply.await() } }
         runCurrent()
@@ -32,10 +34,10 @@ class MultiBotUiTest {
         assertEquals(listOf(first), previous.forBot("a").messages)
         assertEquals(listOf(second), b.messages)
         assertEquals("b draft", b.draft)
-        assertEquals("same", previous.forBot("a").pendingId)
-        assertEquals("a draft", previous.forBot("a").pendingText)
+        assertEquals(id, previous.forBot("a").pending?.id)
+        assertEquals("a draft", previous.forBot("a").pending?.text)
         assertTrue(next.forBot("a").messages.isEmpty())
-        assertNull(next.forBot("a").pendingId)
+        assertNull(next.forBot("a").pending?.id)
         assertFailsWith<IllegalArgumentException> { b.update(first) }
     }
 

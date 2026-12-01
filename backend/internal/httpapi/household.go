@@ -234,9 +234,7 @@ func (h *Household) Shutdown(ctx context.Context) error {
 	h.mu.Unlock()
 	var errs []error
 	for _, space := range spaces {
-		if space.Tasks != nil {
-			errs = append(errs, space.Tasks.Shutdown(ctx))
-		}
+		errs = append(errs, space.Shutdown(ctx))
 	}
 	return errors.Join(errs...)
 }

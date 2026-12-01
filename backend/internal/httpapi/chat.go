@@ -61,9 +61,10 @@ type Session struct {
 // chatSnapshot is the on-disk form. Sessions and messages share one file, so a session rename
 // and a message write can never be split across two snapshots that disagree.
 type chatSnapshot struct {
-	Version  int       `json:"version"`
-	Sessions []Session `json:"sessions"`
-	Messages []Message `json:"messages"`
+	Version  int         `json:"version"`
+	Sessions []Session   `json:"sessions"`
+	Messages []Message   `json:"messages"`
+	Extras   *chatExtras `json:"extras,omitempty"`
 }
 
 // activeReply tracks the single in-flight generation of one (role, session) so that a client can
@@ -78,10 +79,15 @@ type activeReply struct {
 }
 
 type chatStore struct {
-	mu       sync.Mutex
-	path     string
-	sessions []Session
-	messages []Message
+	extras              chatExtras
+	workers             map[runKey]context.CancelFunc
+	workersDone         sync.WaitGroup
+	closing             bool
+	collabStorageFailed bool
+	mu                  sync.Mutex
+	path                string
+	sessions            []Session
+	messages            []Message
 	// generating and active are keyed by (role, session), so two sessions of one role never
 	// block each other's newest turn and a role delete sees every in-flight generation.
 	generating map[[2]string]bool
@@ -103,15 +109,23 @@ func NewChatHandlerWithBots(path, token string, provider model.Completer, bots *
 	if token != "" && len(token) < 32 {
 		return nil, errors.New("ABU_DEV_TOKEN must contain at least 32 bytes")
 	}
-	sessions, messages, err := loadChatStore(path, bots)
+	var extras chatExtras
+	sessions, messages, err := loadChatStore(path, bots, &extras)
 	if err != nil {
 		return nil, err
 	}
 	store := &chatStore{
-		path: path, sessions: sessions, messages: messages, provider: provider, bots: bots,
+		path: path, sessions: sessions, messages: messages, extras: extras, provider: provider, bots: bots,
+		workers:    map[runKey]context.CancelFunc{},
 		generating: map[[2]string]bool{}, active: map[[2]string]*activeReply{},
 	}
 	recovered := false
+	for i, r := range store.extras.Runs {
+		if r.Status == "running" {
+			store.extras.Runs[i].Status = "interrupted"
+			recovered = true
+		}
+	}
 	for i := range store.messages {
 		if store.messages[i].ReplyStatus == "running" {
 			store.messages[i].ReplyStatus = "interrupted"
@@ -139,12 +153,13 @@ func NewChatHandlerWithBots(path, token string, provider model.Completer, bots *
 	mux.HandleFunc("PUT /api/chat/messages/{id}", store.editMessage)
 	mux.HandleFunc("DELETE /api/chat/messages", store.clearMessages)
 	mux.HandleFunc("DELETE /api/chat/messages/{id}", store.deleteMessage)
-	return spaceGuard(token, mux), nil
+	store.registerExtras(mux)
+	return &chatHandler{spaceGuard(token, mux), store}, nil
 }
 
 // loadChatStore reads the snapshot, if any. A damaged file is an error that keeps its bytes
 // untouched: the service refuses to start instead of overwriting an unreadable history.
-func loadChatStore(path string, bots *Bots) ([]Session, []Message, error) {
+func loadChatStore(path string, bots *Bots, extras *chatExtras) ([]Session, []Message, error) {
 	f, err := os.Open(path)
 	if errors.Is(err, os.ErrNotExist) {
 		return []Session{}, []Message{}, nil
@@ -160,12 +175,12 @@ func loadChatStore(path string, bots *Bots) ([]Session, []Message, error) {
 	if len(raw) > maxChatSnapshotBytes {
 		return nil, nil, errors.New("chat store too large")
 	}
-	return loadChatSnapshot(raw, bots)
+	return loadChatSnapshot(raw, bots, extras)
 }
 
 // loadChatSnapshot accepts both on-disk forms: the legacy bare message array and the version 2
 // object that also carries the stored sessions.
-func loadChatSnapshot(raw []byte, bots *Bots) ([]Session, []Message, error) {
+func loadChatSnapshot(raw []byte, bots *Bots, extras *chatExtras) ([]Session, []Message, error) {
 	trimmed := bytes.TrimSpace(raw)
 	if !validRoleJSON(raw) || len(trimmed) == 0 {
 		return nil, nil, errors.New("invalid chat snapshot")
@@ -174,7 +189,7 @@ func loadChatSnapshot(raw []byte, bots *Bots) ([]Session, []Message, error) {
 		messages, err := loadLegacyMessages(trimmed, bots)
 		return []Session{}, messages, err
 	}
-	return loadSessionSnapshot(trimmed, bots)
+	return loadSessionSnapshot(trimmed, bots, extras)
 }
 
 // loadLegacyMessages reads the original array form: every message belongs to its role's default
@@ -213,8 +228,11 @@ func loadLegacyMessages(raw []byte, bots *Bots) ([]Message, error) {
 
 // loadSessionSnapshot reads the version 2 form and rejects anything it cannot represent exactly,
 // including unknown fields, duplicate keys, null members and cross-scope references.
-func loadSessionSnapshot(raw []byte, bots *Bots) ([]Session, []Message, error) {
+func loadSessionSnapshot(raw []byte, bots *Bots, extras *chatExtras) ([]Session, []Message, error) {
 	fields := exactTodoObject(raw, "version", "sessions", "messages")
+	if fields == nil {
+		fields = exactTodoObject(raw, "version", "sessions", "messages", "extras")
+	}
 	if fields == nil {
 		return nil, nil, errors.New("invalid chat snapshot")
 	}
@@ -285,6 +303,11 @@ func loadSessionSnapshot(raw []byte, bots *Bots) ([]Session, []Message, error) {
 		perSession[scope]++
 		messages = append(messages, m)
 	}
+	if data := fields["extras"]; data != nil {
+		if !extras.load(data, bots, known) {
+			return nil, nil, errors.New("invalid chat extension snapshot")
+		}
+	}
 	return sessions, messages, nil
 }
 
@@ -296,9 +319,14 @@ func (s *chatStore) save(sessions []Session, messages []Message) error {
 	if messages == nil {
 		messages = []Message{}
 	}
-	return saveJSONSnapshot(s.path, ".messages-*", chatSnapshot{
+	var extras *chatExtras
+	if !s.extras.empty() {
+		extras = &s.extras
+	}
+	snap := chatSnapshot{Extras: extras,
 		Version: chatSnapshotVersion, Sessions: sessions, Messages: messages,
-	})
+	}
+	return saveBoundedSnapshot(s.path, ".messages-*", snap, maxChatSnapshotBytes)
 }
 
 // commit adopts a snapshot in memory only after it reached the disk.
@@ -523,7 +551,15 @@ func (s *chatStore) createMessage(w http.ResponseWriter, r *http.Request) {
 		message := Message{ID: input.ID, BotID: bot.ID, SessionID: sessionID, Content: input.Content, CreatedAt: now}
 		messages := append(slices.Clone(s.messages), message)
 		sessions := touchSession(s.sessions, bot.ID, sessionID, now)
+		old := s.extras
+		if text, ok := rememberCommand(message.Content); ok {
+			if _, status, code := s.extras.createMemory(bot.ID, commandMemoryID(message.ID), text); code != "" {
+				apiError(w, status, code)
+				return
+			}
+		}
 		if err := s.commit(sessions, messages); err != nil {
+			s.extras = old
 			apiError(w, 500, "storage_failed")
 			return
 		}
@@ -558,6 +594,9 @@ func (s *chatStore) sessionMessageCountLocked(botID, sessionID string) int {
 func (s *chatStore) CheckBotDeletable(botID string) (int, string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if len(s.workers) > 0 {
+		return 409, "bot_busy"
+	}
 	for key := range s.generating {
 		if key[0] == botID {
 			return 409, "bot_busy"
@@ -589,10 +628,13 @@ func (s *chatStore) PurgeBot(botID string) (func() error, int, string) {
 			messages = append(messages, m)
 		}
 	}
-	if len(removedSessions) == 0 && len(removed) == 0 {
+	old := s.extras
+	changed := s.extras.dropOwner(botID)
+	if len(removedSessions) == 0 && len(removed) == 0 && !changed {
 		return nil, 0, ""
 	}
 	if err := s.save(sessions, messages); err != nil {
+		s.extras = old
 		return nil, 503, "storage_unavailable"
 	}
 	s.sessions, s.messages = sessions, messages
@@ -604,7 +646,11 @@ func (s *chatStore) PurgeBot(botID string) (func() error, int, string) {
 		// purged rows back into the current snapshot instead of the older full slice.
 		mergedSessions := mergeSessions(s.sessions, removedSessions)
 		merged := mergeMessages(s.messages, removed)
+		after := s.extras
+		// Bots.mu still excludes all extension writers and active delegation blocked deletion.
+		s.extras = old
 		if err := s.save(mergedSessions, merged); err != nil {
+			s.extras = after
 			return err
 		}
 		s.sessions, s.messages = mergedSessions, merged
@@ -817,6 +863,9 @@ func writeJSON(w http.ResponseWriter, status int, value any) {
 }
 
 func saveJSONSnapshot(path, tempPattern string, value any) error {
+	return saveBoundedSnapshot(path, tempPattern, value, 0)
+}
+func saveBoundedSnapshot(path, tempPattern string, value any, limit int64) error {
 	dir := filepath.Dir(path)
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		return err
@@ -829,6 +878,13 @@ func saveJSONSnapshot(path, tempPattern string, value any) error {
 	if err = json.NewEncoder(f).Encode(value); err != nil {
 		f.Close()
 		return err
+	}
+	if limit > 0 {
+		info, err := f.Stat()
+		if err != nil || info.Size() > limit {
+			f.Close()
+			return errors.New("snapshot exceeds read limit")
+		}
 	}
 	if err = f.Sync(); err != nil {
 		f.Close()

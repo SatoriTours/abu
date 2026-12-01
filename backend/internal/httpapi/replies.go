@@ -145,7 +145,7 @@ func (s *chatStore) planReply(w http.ResponseWriter, r *http.Request) (*replyPla
 				history = append(history, next[i])
 			}
 		}
-		contextMessages := rolePrompt(bot.Instructions)
+		contextMessages := append(rolePrompt(bot.Instructions), s.extras.memoryContext(bot.ID)...)
 		for i := len(history) - 1; i >= 0; i-- {
 			m := history[i]
 			contextMessages = append(contextMessages, model.Message{Role: "user", Content: m.Content})

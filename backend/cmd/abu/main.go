@@ -142,7 +142,7 @@ type serverConfig struct {
 type server struct {
 	handler     http.Handler
 	household   *httpapi.Household
-	legacyTasks *httpapi.TaskAPI
+	legacySpace *httpapi.Space
 	tls         *tlsFilesPair
 }
 
@@ -165,13 +165,13 @@ func newServer(cfg serverConfig) (*server, error) {
 		return nil, err
 	}
 	var legacy http.Handler
-	var legacyTasks *httpapi.TaskAPI
+	var legacySpace *httpapi.Space
 	if strings.TrimSpace(cfg.devToken) != "" {
 		space, err := httpapi.NewSpace(dir, cfg.devToken, cfg.provider)
 		if err != nil {
 			return nil, err
 		}
-		legacy, legacyTasks = space.Handler, space.Tasks
+		legacy, legacySpace = space.Handler, space
 	}
 	household, private, err := httpapi.NewHousehold(httpapi.HouseholdConfig{
 		Dir: dir, Accounts: accounts, Provider: cfg.provider, Legacy: legacy, DevToken: cfg.devToken,
@@ -189,7 +189,7 @@ func newServer(cfg serverConfig) (*server, error) {
 	root.Handle("/", httpapi.NewHandler())
 	root.Handle("/api/auth/", httpapi.NewAuthAPI(accounts))
 	root.Handle("/api/", private)
-	return &server{handler: root, household: household, legacyTasks: legacyTasks, tls: cfg.tls}, nil
+	return &server{handler: root, household: household, legacySpace: legacySpace, tls: cfg.tls}, nil
 }
 
 func dataDir(dir string) string {
@@ -262,8 +262,8 @@ func shutdownStores(srv *server) error {
 	if srv.household != nil {
 		errs = append(errs, srv.household.Shutdown(ctx))
 	}
-	if srv.legacyTasks != nil {
-		errs = append(errs, srv.legacyTasks.Shutdown(ctx))
+	if srv.legacySpace != nil {
+		errs = append(errs, srv.legacySpace.Shutdown(ctx))
 	}
 	return errors.Join(errs...)
 }

@@ -155,7 +155,7 @@ internal fun JsonObject.responseBotId(expected: String?): String {
 private fun validBotText(name: String, instructions: String): Boolean =
     name.isNotBlank() && botCodePoints(name) in 1..40 && botCodePoints(instructions) in 0..4000
 
-private fun botCodePoints(text: String): Int {
+internal fun botCodePoints(text: String): Int {
     var count = 0
     var i = 0
     while (i < text.length) {

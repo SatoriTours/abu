@@ -89,12 +89,12 @@ class ConnectionAndSessionUiTest {
         assertEquals("小叶草稿", reopened.forSession("leaf", DEFAULT_SESSION_ID).draft)
 
         reopened.removeSession("abu", "s2")
-        assertEquals("", drafts.load("abu", "s2"))
-        assertEquals("默认草稿", drafts.load("abu", DEFAULT_SESSION_ID))
+        assertEquals("", drafts.load("abu", "s2").text)
+        assertEquals("默认草稿", drafts.load("abu", DEFAULT_SESSION_ID).text)
 
         reopened.removeBot("abu")
-        assertEquals("", drafts.load("abu", DEFAULT_SESSION_ID))
-        assertEquals("小叶草稿", drafts.load("leaf", DEFAULT_SESSION_ID))
+        assertEquals("", drafts.load("abu", DEFAULT_SESSION_ID).text)
+        assertEquals("小叶草稿", drafts.load("leaf", DEFAULT_SESSION_ID).text)
     }
 
     @Test

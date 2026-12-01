@@ -3,22 +3,29 @@ package local.abu.ui.model
 import android.content.Context
 import local.abu.data.DEFAULT_SESSION_ID
 
+internal data class ChatDraft(val text: String = "", val revision: String = "")
+
 internal interface DraftStorage {
-    fun load(botId: String, sessionId: String = DEFAULT_SESSION_ID): String
-    fun save(botId: String, sessionId: String = DEFAULT_SESSION_ID, text: String)
+    fun load(botId: String, sessionId: String = DEFAULT_SESSION_ID): ChatDraft
+    fun save(botId: String, sessionId: String = DEFAULT_SESSION_ID, draft: ChatDraft)
+    fun clearConfirmed(botId: String, sessionId: String, revision: String)
     fun removeSession(botId: String, sessionId: String)
     fun removeBot(botId: String)
     fun clearAll()
 }
 
 internal class InMemoryDraftStorage : DraftStorage {
-    private val entries = mutableMapOf<Pair<String, String>, String>()
+    private val entries = mutableMapOf<Pair<String, String>, ChatDraft>()
 
-    override fun load(botId: String, sessionId: String): String = entries[botId to sessionId].orEmpty()
+    override fun load(botId: String, sessionId: String): ChatDraft = entries[botId to sessionId] ?: ChatDraft()
 
-    override fun save(botId: String, sessionId: String, text: String) {
-        if (text.isEmpty()) entries.remove(botId to sessionId)
-        else entries[botId to sessionId] = text
+    override fun save(botId: String, sessionId: String, draft: ChatDraft) {
+        if (draft.text.isEmpty()) entries.remove(botId to sessionId)
+        else entries[botId to sessionId] = draft
+    }
+
+    override fun clearConfirmed(botId: String, sessionId: String, revision: String) {
+        if (load(botId, sessionId).revision == revision) removeSession(botId, sessionId)
     }
 
     override fun removeSession(botId: String, sessionId: String) {
@@ -37,17 +44,28 @@ internal class InMemoryDraftStorage : DraftStorage {
 internal class SharedPrefsDraftStorage(context: Context) : DraftStorage {
     private val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
 
-    override fun load(botId: String, sessionId: String): String =
-        prefs.getString(keyOf(botId, sessionId), "").orEmpty()
-
-    override fun save(botId: String, sessionId: String, text: String) {
+    override fun load(botId: String, sessionId: String): ChatDraft {
         val key = keyOf(botId, sessionId)
-        if (text.isEmpty()) prefs.edit().remove(key).apply()
-        else prefs.edit().putString(key, text).apply()
+        return ChatDraft(prefs.getString(key, "").orEmpty(), prefs.getString("$key:revision", "").orEmpty())
+    }
+
+    override fun save(botId: String, sessionId: String, draft: ChatDraft) {
+        val key = keyOf(botId, sessionId)
+        if (draft.text.isEmpty()) removeSession(botId, sessionId)
+        else prefs.edit().putString(key, draft.text).putString("$key:revision", draft.revision).apply()
+    }
+
+    override fun clearConfirmed(botId: String, sessionId: String, revision: String) {
+        val key = keyOf(botId, sessionId)
+        if (load(botId, sessionId).revision == revision) {
+            // Do not release the durable receipt slot while the old composer text is still on disk.
+            check(prefs.edit().remove(key).remove("$key:revision").commit())
+        }
     }
 
     override fun removeSession(botId: String, sessionId: String) {
-        prefs.edit().remove(keyOf(botId, sessionId)).apply()
+        val key = keyOf(botId, sessionId)
+        prefs.edit().remove(key).remove("$key:revision").apply()
     }
 
     override fun removeBot(botId: String) {

@@ -25,6 +25,7 @@ android {
 }
 dependencies {
     testImplementation(kotlin("test"))
+    testImplementation(libs.ktor.mock)
     testImplementation(libs.coroutines.test)
     implementation(project(":shared"))
     implementation(libs.activity.compose)

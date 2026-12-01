@@ -92,18 +92,16 @@ class ChatUpgradeLogicTest {
 
     @Test
     fun clearAllKeepsDraftAndPendingRequest() {
-        val state = ChatState()
+        val state = ChatState(readPending = { PendingSend("keep-id", "待发送") })
         state.update(ChatMessage(id = "a", content = "第一条", createdAt = "", botId = "abu"))
         state.draft = "草稿"
-        state.pendingId = "keep-id"
-        state.pendingText = "待发送"
         state.error = "读取失败"
         state.clearAll()
         assertTrue(state.messages.isEmpty())
         assertNull(state.error)
         assertEquals("草稿", state.draft)
-        assertEquals("keep-id", state.pendingId)
-        assertEquals("待发送", state.pendingText)
+        assertEquals("keep-id", state.pending?.id)
+        assertEquals("待发送", state.pending?.text)
     }
 
     @Test

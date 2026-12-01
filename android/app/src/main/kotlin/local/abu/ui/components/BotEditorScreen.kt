@@ -37,7 +37,7 @@ internal fun BotEditorScreen(
             containerColor = colors.surface,
             shape = RoundedCornerShape(22.dp),
             title = { Text("删除角色「${fields.name.ifBlank { state.editingBotId.orEmpty() }}」？", fontWeight = FontWeight.SemiBold) },
-            text = { Text("将同时清除该角色的聊天记录和已结束的后台任务，且无法恢复。若存在正在进行的回复、排队/执行中任务或关联小程序，将阻止删除。", color = colors.onSurfaceVariant) },
+            text = { Text("将同时清除该角色的聊天、长期记忆（含共享项）、会话协作记录和已结束的后台任务，且无法恢复。若存在正在进行的回复或协作、排队/执行中任务或关联小程序，将阻止删除。", color = colors.onSurfaceVariant) },
             dismissButton = { TextButton(onClick = { confirmDelete = false }) { Text("取消") } },
             confirmButton = {
                 TextButton(

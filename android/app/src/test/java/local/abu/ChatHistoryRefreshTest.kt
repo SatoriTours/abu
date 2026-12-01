@@ -9,6 +9,7 @@ import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.SerializationException
 import local.abu.data.ChatHistory
 import local.abu.data.ChatMessage
+import local.abu.ui.model.PendingSend
 import local.abu.ui.ChatState
 import java.io.IOException
 import kotlin.test.*
@@ -82,11 +83,19 @@ class ChatHistoryRefreshTest {
         assertDraft(state)
     }
 
-    private fun withPendingDraft() = ChatState().apply {
+    @Test
+    fun matchingHistoryAcknowledgesOriginalWithoutClearingNewDraft() = runTest {
+        val state = withPendingDraft()
+        val receipt = previous.copy(id = "keep-this-id", content = state.draft)
+        state.draft = "下一条"
+        state.refreshHistory { ChatHistory(listOf(receipt), true) }
+        assertNull(state.pending?.id)
+        assertEquals("下一条", state.draft)
+    }
+
+    private fun withPendingDraft() = ChatState(readPending = { PendingSend("keep-this-id", "需要重试的原文") }).apply {
         messages = listOf(previous)
         draft = "需要重试的原文"
-        pendingId = "keep-this-id"
-        pendingText = draft
     }
 
     private fun assertUnchangedAfterFailure(state: ChatState) {
@@ -99,7 +108,7 @@ class ChatHistoryRefreshTest {
 
     private fun assertDraft(state: ChatState) {
         assertEquals("需要重试的原文", state.draft)
-        assertEquals("keep-this-id", state.pendingId)
-        assertEquals(state.draft, state.pendingText)
+        assertEquals("keep-this-id", state.pending?.id)
+        assertEquals(state.draft, state.pending?.text)
     }
 }

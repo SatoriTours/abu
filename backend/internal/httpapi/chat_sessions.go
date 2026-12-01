@@ -257,7 +257,7 @@ func (s *chatStore) deleteSession(w http.ResponseWriter, r *http.Request) {
 			apiError(w, 404, "session_not_found")
 			return
 		}
-		if s.generating[[2]string{bot.ID, id}] {
+		if s.sessionWorker(bot.ID, id) || s.generating[[2]string{bot.ID, id}] {
 			apiError(w, 409, "reply_in_progress")
 			return
 		}
@@ -271,7 +271,10 @@ func (s *chatStore) deleteSession(w http.ResponseWriter, r *http.Request) {
 			}
 			messages = append(messages, m)
 		}
+		old := s.extras
+		s.extras.dropSession(bot.ID, id)
 		if err := s.commit(sessions, messages); err != nil {
+			s.extras = old
 			apiError(w, 500, "storage_failed")
 			return
 		}
