@@ -9,7 +9,13 @@ import java.nio.file.Files
 import java.nio.file.StandardCopyOption
 import java.security.MessageDigest
 
-internal data class PendingSend(val id: String, val text: String, val draftRevision: String = "")
+internal data class PendingSend(
+    val id: String,
+    val text: String,
+    val draftRevision: String = "",
+    val quoteId: String = "",
+    val reminder: Boolean = false,
+)
 
 // The server exposes a verified username for accounts, but only a bearer token for dev mode.
 // Hash the tagged identity and server together; neither credentials nor addresses enter paths.
@@ -23,8 +29,26 @@ internal class PendingSendStore(root: File, server: String, username: String, to
         val file = slot(bot, session)
         if (Files.notExists(file.toPath())) return null
         return DataInputStream(file.inputStream().buffered()).use { input ->
-            val ticket = PendingSend(input.readUTF(), input.readUTF(), input.readUTF())
-            if (ticket.id.isBlank() || ticket.text.isBlank() || input.read() != -1) throw IOException("Invalid pending record")
+            val id = input.readUTF()
+            val text = input.readUTF()
+            val rev = input.readUTF()
+            val marker = input.read()
+            val quoteId: String
+            val reminder: Boolean
+            when (marker) {
+                -1 -> {
+                    quoteId = ""
+                    reminder = false
+                }
+                1 -> {
+                    quoteId = input.readUTF()
+                    reminder = input.readBoolean()
+                    if (input.read() != -1) throw IOException("Invalid pending record")
+                }
+                else -> throw IOException("Invalid pending record")
+            }
+            val ticket = PendingSend(id, text, rev, quoteId, reminder)
+            if (ticket.id.isBlank() || ticket.text.isBlank()) throw IOException("Invalid pending record")
             ticket
         }
     }
@@ -46,6 +70,11 @@ internal class PendingSendStore(root: File, server: String, username: String, to
                 out.writeUTF(next.id)
                 out.writeUTF(next.text)
                 out.writeUTF(next.draftRevision)
+                if (next.quoteId.isNotEmpty() || next.reminder) {
+                    out.write(1)
+                    out.writeUTF(next.quoteId)
+                    out.writeBoolean(next.reminder)
+                }
                 out.flush()
                 fileOut.fd.sync()
             }

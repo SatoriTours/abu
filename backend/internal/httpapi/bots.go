@@ -1,6 +1,7 @@
 package httpapi
 
 import (
+	"abu.local/backend/internal/model"
 	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
@@ -25,6 +26,7 @@ const botBodyLimit = 32 * 1024
 const maxBotRevision = 1<<53 - 1
 
 type Bot struct {
+	ModelID      string `json:"modelId,omitempty"`
 	ID           string `json:"id"`
 	Name         string `json:"name"`
 	Instructions string `json:"instructions"`
@@ -87,6 +89,7 @@ func loadDeleteIntent(path string) (string, error) {
 }
 
 type Bots struct {
+	provider    model.Completer
 	mu          sync.RWMutex
 	path        string
 	records     []storedBot
@@ -131,6 +134,9 @@ func NewBots(path, token string) (*Bots, error) {
 	}
 	s.pendingDeleteID = pendingID
 	mux := http.NewServeMux()
+	mux.HandleFunc("GET /api/bots/models", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, 200, map[string]any{"models": model.Options(s.provider)})
+	})
 	mux.HandleFunc("GET /api/bots", s.list)
 	mux.HandleFunc("POST /api/bots", s.write)
 	mux.HandleFunc("PUT /api/bots/{id}", s.write)
@@ -162,7 +168,7 @@ func loadBots(path string) ([]storedBot, error) {
 			fields = append(fields, "creationHash")
 		}
 		var b storedBot
-		if exactTodoObject(entry, fields...) == nil || json.Unmarshal(entry, &b) != nil || !validBot(b.Bot) ||
+		if (exactTodoObject(entry, fields...) == nil && exactTodoObject(entry, append(fields, "modelId")...) == nil) || json.Unmarshal(entry, &b) != nil || !validBot(b.Bot) ||
 			b.Revision < 1 || b.Revision > maxBotRevision || ids[b.ID] || (i == 0) != (b.ID == defaultBotID) ||
 			(i != 0 && !validCreationHash(b.CreationHash)) {
 			return nil, errors.New("invalid bot record")
@@ -239,11 +245,15 @@ func (s *Bots) withBotReadLock(id string, fn func(Bot)) (status int, code string
 
 func (s *Bots) ServeHTTP(w http.ResponseWriter, r *http.Request) { s.handler.ServeHTTP(w, r) }
 
-func (s *Bots) list(w http.ResponseWriter, _ *http.Request) {
+func (s *Bots) list(w http.ResponseWriter, r *http.Request) {
 	s.mu.RLock()
 	result := make([]Bot, 0, len(s.records))
 	for _, b := range s.records {
-		result = append(result, b.Bot)
+		bot := b.Bot
+		if !workflowsClient(r) {
+			bot.ModelID = ""
+		}
+		result = append(result, bot)
 	}
 	s.mu.RUnlock()
 	writeJSON(w, 200, map[string]any{"bots": result})
@@ -261,8 +271,9 @@ func (s *Bots) write(w http.ResponseWriter, r *http.Request) {
 	if creating {
 		fields[3] = "id"
 	}
+	hasModel := exactTodoObject(raw, append(fields, "modelId")...) != nil
 	var input Bot
-	if err != nil || !validRoleJSON(raw) || exactTodoObject(raw, fields...) == nil || json.Unmarshal(raw, &input) != nil {
+	if err != nil || !validRoleJSON(raw) || (!hasModel && exactTodoObject(raw, fields...) == nil) || json.Unmarshal(raw, &input) != nil {
 		apiError(w, 400, "invalid_bot")
 		return
 	}
@@ -275,10 +286,24 @@ func (s *Bots) write(w http.ResponseWriter, r *http.Request) {
 		apiError(w, 400, "invalid_bot")
 		return
 	}
+	if !creating && !hasModel && !workflowsClient(r) {
+		if old, ok := s.lookup(input.ID); ok {
+			input.ModelID = old.ModelID
+		}
+	}
+	if input.ModelID != "" {
+		if p, _, _ := model.Resolve(s.provider, input.ModelID); p == nil {
+			apiError(w, 409, "model_unavailable")
+			return
+		}
+	}
 	b, status, code := s.save(input, creating)
 	if code != "" {
 		apiError(w, status, code)
 		return
+	}
+	if !hasModel && !workflowsClient(r) {
+		b.ModelID = ""
 	}
 	writeJSON(w, status, b)
 }
@@ -612,3 +637,6 @@ func (s *Bots) finishPurges() error {
 	}
 	return nil
 }
+
+// Old clients use exact response schemas and never requested model settings.
+func workflowsClient(r *http.Request) bool { return r.Header.Get("Abu-Chat-Workflows") == "1" }

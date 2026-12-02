@@ -40,6 +40,7 @@ func optionalRunID(fields map[string]json.RawMessage, runID string) bool {
 
 // replyPlan is the result of the shared precondition stage of both reply variants.
 type replyPlan struct {
+	provider     model.Completer
 	bot          Bot
 	messageID    string
 	sessionID    string
@@ -85,11 +86,12 @@ func (s *chatStore) planReply(w http.ResponseWriter, r *http.Request) (*replyPla
 	// happens after the lock is released, so no network wait blocks a role deletion.
 	var plan *replyPlan
 	if status, code := s.bots.withBotReadLock(bodyBotID(fields), func(bot Bot) {
-		if s.provider == nil {
-			apiError(w, 503, "model_not_configured")
+		provider, vision, dest := model.Resolve(s.provider, bot.ModelID)
+		if provider == nil {
+			missingRoleModel(w, bot)
 			return
 		}
-		p := &replyPlan{bot: bot, messageID: input.MessageID, sessionID: sessionID,
+		p := &replyPlan{provider: provider, bot: bot, messageID: input.MessageID, sessionID: sessionID,
 			key: [2]string{bot.ID, sessionID}}
 		s.mu.Lock()
 		defer s.mu.Unlock()
@@ -131,6 +133,11 @@ func (s *chatStore) planReply(w http.ResponseWriter, r *http.Request) (*replyPla
 			apiError(w, 500, "storage_failed")
 			return
 		}
+		sources, sensitive, ok := s.replySources(w, bot, history, dest, vision)
+		if !ok {
+			return
+		}
+		message.UsesSource = sensitive
 		next := message
 		next.ReplyStatus = "running"
 		if input.Regenerate {
@@ -152,9 +159,10 @@ func (s *chatStore) planReply(w http.ResponseWriter, r *http.Request) (*replyPla
 		}
 		s.generating[p.key] = true
 		contextMessages := append(rolePrompt(bot.Instructions), memory...)
+		contextMessages = append(contextMessages, sources...)
 		for _, m := range history {
 			contextMessages = append(contextMessages, model.Message{Role: "user", Content: m.Content})
-			if m.ReplyStatus == "completed" {
+			if m.ReplyStatus == "completed" && !m.UsesSource {
 				contextMessages = append(contextMessages, model.Message{Role: "assistant", Content: m.Reply})
 			}
 		}
@@ -233,7 +241,7 @@ func (s *chatStore) reply(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 200, plan.message)
 		return
 	}
-	result, callErr := s.provider.Complete(plan.ctx, plan.context)
+	result, callErr := plan.provider.Complete(plan.ctx, plan.context)
 	message, outcome := s.settleReply(plan, result, "", callErr)
 	switch outcome {
 	case "storage_failed":
@@ -259,7 +267,7 @@ func (s *chatStore) replyStream(w http.ResponseWriter, r *http.Request) {
 	var partial strings.Builder
 	var result string
 	var callErr error
-	if streamer, canStream := s.provider.(model.StreamCompleter); canStream {
+	if streamer, canStream := plan.provider.(model.StreamCompleter); canStream {
 		result, callErr = streamer.CompleteStream(plan.ctx, plan.context, func(delta string) error {
 			if delta == "" {
 				return nil
@@ -274,7 +282,7 @@ func (s *chatStore) replyStream(w http.ResponseWriter, r *http.Request) {
 			}{delta}))
 		})
 	} else {
-		result, callErr = s.provider.Complete(plan.ctx, plan.context)
+		result, callErr = plan.provider.Complete(plan.ctx, plan.context)
 		if callErr == nil && validReplyText(result) {
 			partial.WriteString(result)
 			// A lost client is handled by the stored state, not by failing the reply.

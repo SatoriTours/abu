@@ -12,6 +12,7 @@ import local.abu.data.CollaborationRun
 import local.abu.data.CollaborationState
 import local.abu.data.DEFAULT_BOT_ID
 import local.abu.data.DEFAULT_SESSION_ID
+import local.abu.data.RoleModel
 import java.io.File
 import java.util.UUID
 
@@ -23,6 +24,10 @@ internal data class PendingCollaborationStart(
     val id: String,
     val task: String,
     val revision: Long,
+    val targetBotId: String? = null,
+    val sourceMessageId: String? = null,
+    val targetModelId: String = "",
+    val targetDestinationId: String = "",
 )
 
 internal fun isValidCollaborationTask(text: String): Boolean {
@@ -53,6 +58,11 @@ internal fun collaborationRunErrorMessage(code: String): String = when (code) {
     "invalid_recipient" -> "指定的接收角色不可用。"
     "dispatch_cycle" -> "检测到角色循环派发，已中止。"
     "hop_limit" -> "协作转交超过 3 跳上限，已中止。"
+    "vision_not_supported" -> "接收角色的模型不支持查看图片材料，请更换支持看图的角色或模型。"
+    "model_unavailable" -> "接收角色配置的模型当前不可用，请先更新角色模型。"
+    "material_model_changed" -> "接收角色的模型配置已变更，请刷新角色并重新预览确认后再派发（未自动重发）。"
+    "invalid_material" -> "所选材料不符合限制或已损坏。"
+    "source_not_found" -> "来源消息已删除或不属于当前会话。"
     else -> code
 }
 
@@ -65,10 +75,24 @@ internal fun resolveBotDisplayName(botId: String, bots: List<Bot>): String =
  */
 internal class PendingCollaborationStore(root: File, server: String, username: String, token: String) {
     private val slots = PendingSendStore(root, server, username, token)
-    private fun PendingCollaborationStart.record() = PendingSend(id, task, revision.toString())
+    private fun PendingCollaborationStart.record(): PendingSend {
+        val meta = if (targetBotId != null && sourceMessageId != null) {
+            "$revision\u0000$targetBotId\u0000$sourceMessageId\u0000$targetModelId\u0000$targetDestinationId"
+        } else {
+            revision.toString()
+        }
+        return PendingSend(id, task, meta)
+    }
 
     fun read(bot: String, session: String) = slots.read(bot, session)?.let {
-        PendingCollaborationStart(it.id, it.text, it.draftRevision.toLong().also { value -> require(value >= 0) })
+        val parts = it.draftRevision.split('\u0000')
+        val rev = parts[0].toLong().also { value -> require(value >= 0) }
+        val target = parts.getOrNull(1)?.takeIf { s -> s.isNotEmpty() }
+        val source = parts.getOrNull(2)?.takeIf { s -> s.isNotEmpty() }
+        val model = parts.getOrNull(3).orEmpty()
+        val dest = parts.getOrNull(4).orEmpty()
+        require((target == null) == (source == null))
+        PendingCollaborationStart(it.id, it.text, rev, target, source, model, dest)
     }
 
     fun replace(bot: String, session: String, expected: PendingCollaborationStart?, next: PendingCollaborationStart?) =
@@ -102,6 +126,12 @@ internal class ChatCollaborationState(
     var pollExhausted by mutableStateOf(false)
         private set
     var taskDraft by mutableStateOf("")
+    var selectedTargetBotId by mutableStateOf<String?>(null)
+    var selectedSourceMessageId by mutableStateOf<String?>(null)
+    var frozenHandoffTarget by mutableStateOf<FrozenRouteTarget?>(null)
+        private set
+    var modelChangedRequiresRefresh by mutableStateOf(false)
+        private set
     var pendingStart by mutableStateOf<PendingCollaborationStart?>(null)
         private set
     var pendingStorageUnavailable by mutableStateOf(false)
@@ -122,9 +152,81 @@ internal class ChatCollaborationState(
     val canLoadOlder: Boolean
         get() = loaded && !busy && hasMore
 
+    val hasMaterialHandoffSelection: Boolean
+        get() = selectedSourceMessageId != null || selectedTargetBotId != null
+
+    val isMaterialHandoffValid: Boolean
+        get() = when {
+            selectedSourceMessageId == null && selectedTargetBotId == null -> true
+            selectedSourceMessageId != null && selectedTargetBotId != null ->
+                selectedTargetBotId != botId &&
+                    selectedSourceMessageId!!.isNotBlank() &&
+                    frozenHandoffTarget?.let { it.botId == selectedTargetBotId && it.hasValidDestination } == true &&
+                    !modelChangedRequiresRefresh
+            else -> false
+        }
+
     val canSubmitNewTask: Boolean
         get() = loaded && enabled && !busy && !hasRunning && pendingStart == null && !pendingStorageUnavailable &&
-            isValidCollaborationTask(taskDraft)
+            isValidCollaborationTask(taskDraft) && isMaterialHandoffValid
+
+    fun handoffRouteBlockReason(bots: List<Bot>, models: List<RoleModel>): RouteBlockReason {
+        if (selectedSourceMessageId == null) return RouteBlockReason.NONE
+        return evaluateRouteGate(
+            frozen = frozenHandoffTarget,
+            bots = bots,
+            models = models,
+            requiresVision = false,
+            serverModelChanged = modelChangedRequiresRefresh,
+        )
+    }
+
+    fun selectMaterialHandoff(
+        sourceMessageId: String?,
+        targetBotId: String? = selectedTargetBotId,
+        frozenTarget: FrozenRouteTarget? = null,
+    ) {
+        selectedSourceMessageId = sourceMessageId?.takeIf { it.isNotBlank() }
+        selectedTargetBotId = if (selectedSourceMessageId != null) {
+            targetBotId?.takeIf { it.isNotBlank() && it != botId }
+        } else {
+            null
+        }
+        frozenHandoffTarget = if (selectedSourceMessageId != null && selectedTargetBotId != null) {
+            frozenTarget?.takeIf { it.botId == selectedTargetBotId && it.hasValidDestination }
+        } else {
+            null
+        }
+        modelChangedRequiresRefresh = false
+        error = null
+    }
+
+    fun selectTargetBot(targetBotId: String?, frozenTarget: FrozenRouteTarget? = null) {
+        val cleanId = targetBotId?.takeIf { it.isNotBlank() && it != botId }
+        selectedTargetBotId = cleanId
+        frozenHandoffTarget = if (cleanId != null) {
+            frozenTarget?.takeIf { it.botId == cleanId && it.hasValidDestination }
+        } else {
+            null
+        }
+        modelChangedRequiresRefresh = false
+        error = null
+    }
+
+    fun refreezeHandoffTarget(bots: List<Bot>, models: List<RoleModel>) {
+        val targetId = selectedTargetBotId ?: return
+        frozenHandoffTarget = freezeRouteTarget(targetId, bots, models)
+        modelChangedRequiresRefresh = false
+        error = null
+    }
+
+    fun clearMaterialHandoff() {
+        selectedSourceMessageId = null
+        selectedTargetBotId = null
+        frozenHandoffTarget = null
+        modelChangedRequiresRefresh = false
+        error = null
+    }
 
     private var generation = 0
     private var historyExplored = false
@@ -344,8 +446,14 @@ internal class ChatCollaborationState(
         }
     }
 
+    fun clearModelChangedNotice() {
+        modelChangedRequiresRefresh = false
+    }
+
     suspend fun startTask(
         retryOriginal: Boolean = false,
+        liveBots: List<Bot>? = null,
+        liveModels: List<RoleModel>? = null,
         onUnauthorized: () -> Unit = {},
         post: suspend (PendingCollaborationStart) -> CollaborationRun,
         load: suspend () -> CollaborationState,
@@ -356,6 +464,12 @@ internal class ChatCollaborationState(
             val shown = pendingStart ?: return false
             restorePending()
             if (pendingStorageUnavailable || pendingStart != shown) return false
+            // Retry MUST preserve the originally confirmed (targetModelId, targetDestinationId)
+            // and never overwrite it with newer catalog values; missing fingerprint blocks retry.
+            if (shown.sourceMessageId != null && shown.targetDestinationId.isBlank()) {
+                error = "原交接记录缺少路由指纹，请放弃本机记录并刷新目录重新预览确认。"
+                return false
+            }
             shown
         } else {
             if (!loaded || !enabled || hasRunning || pendingStart != null) return false
@@ -364,8 +478,45 @@ internal class ChatCollaborationState(
                 error = "协作任务不能为空，且最多 $MAX_COLLAB_TASK_CODE_POINTS 个字符。"
                 return false
             }
+            val target = selectedTargetBotId
+            val source = selectedSourceMessageId
+            val frozen = frozenHandoffTarget
+            if (source != null) {
+                if (target == null || target == botId) {
+                    error = "交接材料时请同时选择来源消息和接收角色。"
+                    return false
+                }
+                if (frozen == null || frozen.botId != target || !frozen.hasValidDestination) {
+                    error = "接收角色缺少有效路由指纹，请刷新模型目录并重新预览确认。"
+                    return false
+                }
+                if (liveBots != null && liveModels != null) {
+                    val block = evaluateRouteGate(
+                        frozen = frozen,
+                        bots = liveBots,
+                        models = liveModels,
+                        requiresVision = false,
+                        serverModelChanged = modelChangedRequiresRefresh,
+                    )
+                    if (block != RouteBlockReason.NONE) {
+                        error = routeBlockUserMessage(block, frozen, frozen.botName)
+                        return false
+                    }
+                }
+            } else if (target != null) {
+                error = "交接材料时请同时选择来源消息和接收角色。"
+                return false
+            }
             try {
-                PendingCollaborationStart(newId(), trimmed, revision).also(::replacePending)
+                PendingCollaborationStart(
+                    id = newId(),
+                    task = trimmed,
+                    revision = revision,
+                    targetBotId = target,
+                    sourceMessageId = source,
+                    targetModelId = if (target != null && source != null) frozen!!.modelId else "",
+                    targetDestinationId = if (target != null && source != null) frozen!!.destinationId else "",
+                ).also(::replacePending)
             } catch (_: Exception) {
                 error = "无法写入本机待确认记录，已暂停派发。"
                 return false
@@ -377,15 +528,28 @@ internal class ChatCollaborationState(
         error = null
         loadOlderError = null
         notice = null
+        modelChangedRequiresRefresh = false
         return try {
             val run = post(ticket)
             currentCoroutineContext().ensureActive()
             if (session != generation) return false
-            require(run.id == ticket.id && run.botId == botId && run.sessionId == sessionId && run.task == ticket.task)
+            require(
+                run.id == ticket.id &&
+                    run.botId == botId &&
+                    run.sessionId == sessionId &&
+                    run.task == ticket.task &&
+                    run.targetBotId == ticket.targetBotId.orEmpty() &&
+                    run.sourceMessageId == ticket.sourceMessageId.orEmpty(),
+            )
             upsertRun(run)
             replacePending(null)
             if (taskDraft.trim() == ticket.task) {
                 taskDraft = ""
+            }
+            if (ticket.sourceMessageId != null && selectedSourceMessageId == ticket.sourceMessageId) {
+                selectedSourceMessageId = null
+                selectedTargetBotId = null
+                frozenHandoffTarget = null
             }
             pollExhausted = false
             notice = if (retryOriginal) "已确认原协作任务状态。" else "已派发协作任务。"
@@ -490,6 +654,15 @@ internal class ChatCollaborationState(
                 "run_not_found" -> "未找到该协作记录，请核对列表。"
                 "session_not_found" -> "当前会话已不存在，请刷新会话列表。"
                 "bot_not_found", "invalid_bot_id" -> "角色不可用，请刷新角色列表。"
+                "vision_not_supported" -> "接收角色的模型不支持查看图片材料，请更换支持看图的角色或更新其模型配置。"
+                "model_unavailable" -> "接收角色配置的模型已不可用，请在角色编辑中更换模型。"
+                "material_model_changed" -> {
+                    modelChangedRequiresRefresh = true
+                    frozenHandoffTarget = null
+                    "接收角色的模型或实际路由已变更，请刷新角色与模型目录并重新预览确认后再派发（未自动重发）。"
+                }
+                "invalid_material" -> "所选材料不符合限制或不可用。"
+                "source_not_found" -> "所选来源消息已删除或不属于当前会话，请刷新历史后重新选择。"
                 "invalid_request" -> "协作任务内容不符合限制（1–$MAX_COLLAB_TASK_CODE_POINTS 字符）。"
                 "storage_unavailable" -> "后台存储暂不可用，请稍后刷新核对。"
                 "connection_failed" -> fallback
@@ -514,6 +687,11 @@ internal class ChatCollaborationState(
             "no_recipient",
             "collaboration_busy",
             "collaboration_limit",
+            "vision_not_supported",
+            "model_unavailable",
+            "material_model_changed",
+            "invalid_material",
+            "source_not_found",
         )
     }
 }

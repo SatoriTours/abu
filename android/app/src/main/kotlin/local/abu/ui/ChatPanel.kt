@@ -23,10 +23,12 @@ import local.abu.ui.model.DraftStorage
 import local.abu.ui.model.PendingSend
 import local.abu.ui.model.PendingSendStore
 import local.abu.data.ChatException
+import local.abu.ui.model.detectReminderIntent
 import local.abu.ui.model.memoryCommandBody
 import local.abu.ui.model.newChatTextError
 import local.abu.ui.model.sendableChatText
 import local.abu.ui.model.InMemoryDraftStorage
+import local.abu.ui.model.truncateCodePoints
 
 internal class ChatSession(
     val token: String,
@@ -145,6 +147,12 @@ internal class ChatSession(
     }
 }
 
+internal data class QuotedSource(
+    val id: String,
+    val preview: String,
+    val materialName: String = "",
+)
+
 internal class ChatState(
     val botId: String = DEFAULT_BOT_ID,
     val sessionId: String = DEFAULT_SESSION_ID,
@@ -160,9 +168,93 @@ internal class ChatState(
         set(value) {
             if (draftState.text != value) {
                 draftState = ChatDraft(value, java.util.UUID.randomUUID().toString())
+                if (value.isBlank()) reminderModeOverride = null
                 onDraftChanged(draftState)
             }
         }
+
+    var quotedMessage by mutableStateOf<QuotedSource?>(null)
+        private set
+    var reminderModeOverride by mutableStateOf<Boolean?>(null)
+        private set
+
+    val reminderIntentDetected: Boolean
+        get() = quotedMessage == null && detectReminderIntent(draft)
+
+    val isReminderSend: Boolean
+        get() = quotedMessage == null && (reminderModeOverride ?: detectReminderIntent(draft))
+
+    fun setQuote(msg: ChatMessage) {
+        require(msg.botId == botId && msg.sessionId == sessionId)
+        val raw = msg.content.replace(Regex("\\s+"), " ").trim()
+        val preview = truncateCodePoints(raw, 80)
+        quotedMessage = QuotedSource(msg.id, preview, msg.materialName)
+        reminderModeOverride = null
+    }
+
+    fun clearQuote() {
+        quotedMessage = null
+    }
+
+    fun setReminderMode(explicit: Boolean?) {
+        reminderModeOverride = explicit
+        if (explicit == true) quotedMessage = null
+    }
+
+    var summaryExpanded by mutableStateOf(false)
+    var summaryText by mutableStateOf<String?>(null)
+        private set
+    var summaryLoaded by mutableStateOf(false)
+        private set
+    var summaryLoading by mutableStateOf(false)
+        private set
+    var summaryError by mutableStateOf<String?>(null)
+        private set
+    private var summaryGeneration = 0L
+
+    fun invalidateSummary() {
+        summaryGeneration++
+        summaryText = null
+        summaryLoaded = false
+        summaryLoading = false
+        summaryError = null
+    }
+
+    suspend fun loadSummary(
+        force: Boolean = false,
+        onUnauthorized: () -> Unit = {},
+        fetch: suspend () -> String,
+    ) {
+        if (summaryLoading) return
+        if (!force && summaryLoaded) return
+        val gen = ++summaryGeneration
+        summaryLoading = true
+        summaryError = null
+        try {
+            val loaded = fetch()
+            currentCoroutineContext().ensureActive()
+            if (gen == summaryGeneration) {
+                summaryText = loaded
+                summaryLoaded = true
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            currentCoroutineContext().ensureActive()
+            if (gen == summaryGeneration) {
+                val apiError = e as? ChatException
+                val unauthorized = apiError?.statusCode == 401 || apiError?.code == "unauthorized"
+                if (unauthorized) {
+                    summaryError = "登录已失效，请重新登录。"
+                    onUnauthorized()
+                } else {
+                    summaryError = apiError?.message?.takeIf { it.isNotBlank() } ?: "读取会话摘要失败，请稍后重试。"
+                }
+            }
+        } finally {
+            if (gen == summaryGeneration) summaryLoading = false
+        }
+    }
 
     var pending by mutableStateOf<PendingSend?>(null)
         private set
@@ -231,7 +323,15 @@ internal class ChatState(
                 error = newChatTextError(draft)
                 return
             }
-            PendingSend(java.util.UUID.randomUUID().toString(), text, draftState.revision).also(::replacePending)
+            val quoteId = quotedMessage?.id.orEmpty()
+            val reminder = isReminderSend
+            PendingSend(
+                id = java.util.UUID.randomUUID().toString(),
+                text = text,
+                draftRevision = draftState.revision,
+                quoteId = quoteId,
+                reminder = reminder,
+            ).also(::replacePending)
         }
         busy = true
         error = null
@@ -241,8 +341,14 @@ internal class ChatState(
                 post(ticket)
             } catch (e: ChatException) {
                 currentCoroutineContext().ensureActive()
-                // Only these command rejections from POST /messages precede message persistence.
+                // Definitive pre-persistence rejections from POST /messages.
                 // A replay still needs its original server receipt; never clear on local validation alone.
+                if (e.code == "source_not_found") {
+                    replacePending(null)
+                    if (quotedMessage?.id == ticket.quoteId) quotedMessage = null
+                    error = "引用的原消息已删除或不属于当前会话，已取消引用，请确认后再发送。"
+                    return
+                }
                 if (memoryCommandBody(ticket.text) == null) throw e
                 val reason = when {
                     e.statusCode == 400 && e.code == "invalid_memory" -> "记忆未保存，请检查冒号后的正文（1–512 个字符）。"
@@ -257,7 +363,14 @@ internal class ChatState(
             require(receipt.id == ticket.id && receipt.content == ticket.text)
             update(receipt)
             acknowledge(listOf(receipt), notify = retryOriginal)
-            if (!retryOriginal && modelConfigured && receipt.replyStatus.isEmpty()) startReply(receipt.id)
+            if (!retryOriginal) {
+                if (quotedMessage?.id == ticket.quoteId) quotedMessage = null
+                reminderModeOverride = null
+            }
+            val isReminderReceipt = ticket.reminder || receipt.reminderPlanId.isNotEmpty()
+            if (!retryOriginal && !isReminderReceipt && modelConfigured && receipt.replyStatus.isEmpty()) {
+                startReply(receipt.id)
+            }
         } finally {
             busy = false
         }
@@ -320,6 +433,11 @@ internal class ChatState(
 
     fun removeMessage(messageId: String) {
         messages = messages.filterNot { it.id == messageId }
+        if (quotedMessage?.id == messageId) {
+            quotedMessage = null
+            receiptNotice = "引用的消息已删除，已自动取消引用。"
+        }
+        invalidateSummary()
     }
 
     // Clears the transcript while keeping the draft the user is still editing.
@@ -328,18 +446,25 @@ internal class ChatState(
         hasMore = false
         nextBefore = null
         error = null
+        quotedMessage = null
+        invalidateSummary()
     }
 
     fun acceptReply(message: ChatMessage) {
         update(message)
+        invalidateSummary()
         if (message.replyStatus == "completed") justCompletedReply = java.util.UUID.randomUUID().toString()
     }
 
     fun update(message: ChatMessage) {
         require(message.botId == botId && message.sessionId == sessionId)
         val index = messages.indexOfFirst { it.id == message.id }
+        val replaced = index >= 0 && messages[index] != message
         messages = if (index < 0) messages + message
         else messages.map { if (it.id == message.id) message else it }
+        if (replaced || index < 0) {
+            invalidateSummary()
+        }
     }
 
     internal suspend fun refreshHistory(

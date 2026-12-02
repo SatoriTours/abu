@@ -17,16 +17,22 @@ import local.abu.notifications.parseNotificationRoute
 import local.abu.ui.AbuApp
 import local.abu.ui.model.AndroidConnectionStorage
 import local.abu.ui.model.ConnectionPreference
+import local.abu.ui.model.IncomingShareRequest
 import local.abu.ui.model.SharedPrefsDraftStorage
+import local.abu.ui.model.parseIncomingShareIntent
 import local.abu.ui.theme.AbuTheme
 import local.abu.ui.theme.ThemePreference
 
 class MainActivity : ComponentActivity() {
     private var pendingNotificationRoute by mutableStateOf<NotificationRoute?>(null)
+    private var pendingIncomingShare by mutableStateOf<IncomingShareRequest?>(null)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        pendingNotificationRoute = parseNotificationRoute(intent)
+        if (savedInstanceState == null) {
+            pendingNotificationRoute = parseNotificationRoute(intent)
+            pendingIncomingShare = parseIncomingShareIntent(intent)
+        }
         window.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
         val prefs = getSharedPreferences("appearance", MODE_PRIVATE)
         val theme = ThemePreference(
@@ -52,6 +58,8 @@ class MainActivity : ComponentActivity() {
                     drafts = drafts,
                     notificationRoute = pendingNotificationRoute,
                     onConsumeNotificationRoute = { pendingNotificationRoute = null },
+                    incomingShare = pendingIncomingShare,
+                    onConsumeIncomingShare = { pendingIncomingShare = null },
                 )
             }
         }
@@ -62,6 +70,9 @@ class MainActivity : ComponentActivity() {
         setIntent(intent)
         parseNotificationRoute(intent)?.let { route ->
             pendingNotificationRoute = route
+        }
+        parseIncomingShareIntent(intent)?.let { share ->
+            pendingIncomingShare = share
         }
     }
 }

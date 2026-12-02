@@ -5,6 +5,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -18,8 +19,9 @@ import (
 )
 
 type Message struct {
-	Role    string `json:"role"`
-	Content string `json:"content"`
+	ImageURL string `json:"-"`
+	Role     string `json:"role"`
+	Content  string `json:"content"`
 }
 
 const DefaultCompletionTimeout = 45 * time.Second
@@ -123,13 +125,16 @@ func FailureOf(err error) (Failure, int) {
 }
 
 type Config struct {
+	Catalog string
 	BaseURL string
 	Model   string
 	APIKey  string
 }
 
 type OpenAI struct {
-	endpoint string
+	previewEpoch string
+	catalog      []catalogEntry
+	endpoint     string
 	// baseURL is the normalized configured service, kept so the one measured draft combination
 	// can be recognized without touching any other path.
 	baseURL string
@@ -176,7 +181,11 @@ func NewOpenAI(cfg Config) (*OpenAI, error) {
 	baseURL := base.Scheme + "://" + base.Host + path
 	base.Path = path + "/chat/completions"
 	base.RawPath = ""
-	return &OpenAI{
+	catalog, e := parseCatalog(cfg.Catalog)
+	if e != nil {
+		return nil, e
+	}
+	return &OpenAI{catalog: catalog, previewEpoch: rand.Text(),
 		endpoint: base.String(), baseURL: baseURL, model: cfg.Model, key: cfg.APIKey,
 		client: &http.Client{Timeout: DefaultCompletionTimeout, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }},
 	}, nil

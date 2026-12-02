@@ -18,6 +18,7 @@ data class ChatMessage(
     val id: String, val content: String, val createdAt: String,
     val reply: String = "", val replyStatus: String = "", val botId: String = DEFAULT_BOT_ID,
     val sessionId: String = DEFAULT_SESSION_ID,
+    val materialName: String = "", val quoteId: String = "", val reminderPlanId: String = "",
 )
 
 data class ChatHistory(
@@ -66,7 +67,7 @@ class ChatClient(
             val hasMore = if ("hasMore" in root) root.booleanFlag("hasMore") else false
             val nextBefore = if ("nextBefore" in root) root.string("nextBefore").ifEmpty { null } else null
             if (hasMore) require(nextBefore != null)
-            ChatHistory(rows.map { parse(it.jsonObject, scope) }, configured.boolean, wired, hasMore, nextBefore)
+            ChatHistory(rows.map { parse(it.jsonObject, scope, sessionScope) }, configured.boolean, wired, hasMore, nextBefore)
         }
     }
 
@@ -132,16 +133,25 @@ class ChatClient(
 
     suspend fun send(
         token: String, id: String, content: String, botId: String? = null, sessionId: String? = null,
+        material: ChatMaterial? = null, quoteId: String? = null, reminder: Boolean = false,
     ): ChatMessage {
         val scope = botId?.let(::validateBotId) ?: DEFAULT_BOT_ID
         val sessionScope = sessionId?.let(::validateSessionId)
         val payload = buildJsonObject {
             put("id", id)
             put("content", content)
+            material?.let { put("material", it.wire()) }
+            quoteId?.let { put("quoteId", validateMessageId(it)) }
+            if (reminder) put("reminder", true)
             if (botId != null) put("botId", scope)
             if (sessionScope != null) put("sessionId", sessionScope)
         }
-        return request(token, HttpMethod.Post, "messages", payload) { parse(it, scope) }
+        return request(token, HttpMethod.Post, "messages", payload) {
+            parse(it, scope, sessionScope, id).also { m ->
+                require(m.materialName == material?.name.orEmpty() && m.quoteId == quoteId.orEmpty())
+                require(m.reminderPlanId.isNotEmpty() == reminder)
+            }
+        }
     }
 
     suspend fun reply(
@@ -151,7 +161,7 @@ class ChatClient(
         val scope = botId?.let(::validateBotId) ?: DEFAULT_BOT_ID
         val payload = replyBody(messageId, retry, botId, scope, runId, regenerate,
             sessionId?.let(::validateSessionId))
-        return request(token, HttpMethod.Post, "replies", payload) { parse(it, scope) }
+        return request(token, HttpMethod.Post, "replies", payload) { parse(it, scope, sessionId, messageId) }
     }
 
     /** Shared request body; `regenerate` asks for a fresh answer instead of the stored one. */
@@ -180,7 +190,7 @@ class ChatClient(
             if (sessionScope != null) put("sessionId", sessionScope)
         }
         return request(token, HttpMethod.Put, "messages/" + messageId.encodeURLPathPart(), payload) {
-            parse(it, scope)
+            parse(it, scope, sessionScope, messageId)
         }
     }
 
@@ -229,7 +239,7 @@ class ChatClient(
                 }
                 streaming = true
                 try {
-                    readEventStream(response.bodyAsChannel(), scope, onDelta)
+                    readEventStream(response.bodyAsChannel(), scope, sessionId, messageId, onDelta)
                 } catch (cancelled: CancellationException) {
                     throw cancelled
                 } catch (failure: ChatException) {
@@ -364,7 +374,7 @@ class ChatClient(
         }
 
     private suspend fun readEventStream(
-        channel: ByteReadChannel, scope: String, onDelta: (String) -> Unit,
+        channel: ByteReadChannel, scope: String, session: String?, id: String, onDelta: (String) -> Unit,
     ): ChatMessage {
         var event = ""
         val data = StringBuilder()
@@ -378,7 +388,7 @@ class ChatClient(
                     val delta = requireProtocol { requireElement(payload).jsonObject.string("delta") }
                     if (delta.isNotEmpty()) onDelta(delta)
                 }
-                "done" -> message = requireProtocol { parse(requireElement(payload).jsonObject, scope) }
+                "done" -> message = requireProtocol { parse(requireElement(payload).jsonObject, scope, session, id) }
                 "error" -> {
                     val code = runCatching { requireElement(payload).jsonObject.string("error") }.getOrNull()
                     fail(if (code == "reply_storage_failed") 500 else 502, code ?: "http_error")
@@ -420,6 +430,7 @@ class ChatClient(
             this.method = method
             expectSuccess = false
             bearerAuth(token)
+            header("Abu-Chat-Workflows","1")
             for ((name, value) in query) parameter(name, value)
             if (body != null) {
                 contentType(ContentType.Application.Json)
@@ -451,12 +462,15 @@ class ChatClient(
         throw ChatException("无法连接聊天服务，请重试", "connection_failed")
     }
 
-    private fun parse(value: JsonObject, scope: String): ChatMessage =
+    private fun parse(value: JsonObject, scope: String, session: String?, id: String? = null): ChatMessage =
         ChatMessage(value.string("id"), value.string("content"), value.string("createdAt"),
             if ("reply" in value) value.string("reply") else "",
             if ("replyStatus" in value) value.string("replyStatus") else "",
             value.responseBotId(scope),
-            if ("sessionId" in value) validateSessionId(value.string("sessionId")) else DEFAULT_SESSION_ID)
+            if ("sessionId" in value) validateSessionId(value.string("sessionId")) else DEFAULT_SESSION_ID,
+            value["materialName"]?.let { value.string("materialName") } ?: "", value["quoteId"]?.let { value.string("quoteId") } ?: "",
+            value["reminderPlanId"]?.let { validateBotId(value.string("reminderPlanId")) } ?: ""
+        ).also { m -> require(m.sessionId == (session ?: DEFAULT_SESSION_ID) && (id == null || m.id == id)) }
 
     private fun JsonObject.booleanFlag(key: String): Boolean =
         getValue(key).jsonPrimitive.let {
@@ -465,6 +479,13 @@ class ChatClient(
         }
 
     private fun fail(status: Int, code: String): Nothing = throw ChatException(when (code) {
+        "material_limit" -> "账号的聊天材料已满，请先删除不再需要的材料消息"
+        "vision_not_supported" -> "该角色的模型不能读取图片"
+        "model_unavailable" -> "角色所选模型已不可用，请重新选择"
+        "material_model_changed" -> "材料的目标模型已改变，请重新预览后发送"
+        "source_not_found" -> "来源消息已失效或不属于当前会话"
+        "invalid_material" -> "材料超出限制、损坏或类型不支持"
+        "invalid_plan" -> "提醒的事项、时间或时区不合法"
         "storage_unavailable", "storage_failed" -> "存储不可用，修改未确认；请刷新核对"
         "revision_conflict", "id_conflict" -> "记录有变化，请刷新核对"
         "collaboration_disabled" -> "此会话未授权角色协作"
@@ -494,7 +515,7 @@ class ChatClient(
         const val MAX_SESSIONS = 50
         const val MAX_TITLE_LENGTH = 60
         val sessionIdPattern = Regex("[A-Za-z0-9_-]{1,128}")
-        val serverErrors = setOf("unauthorized", "invalid_bot_id", "bot_not_found", "invalid_message",
+        val serverErrors = setOf("material_limit","vision_not_supported","model_unavailable","material_model_changed","invalid_material","source_not_found","invalid_plan","unauthorized", "invalid_bot_id", "bot_not_found", "invalid_message",
             "invalid_reply_request", "message_not_found", "id_conflict", "reply_in_progress", "history_limit",
             "invalid_memory", "invalid_request", "memory_not_found", "memory_limit", "storage_unavailable",
             "revision_conflict", "collaboration_disabled", "no_recipient", "collaboration_busy",

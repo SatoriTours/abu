@@ -158,23 +158,35 @@ func (s *chatStore) registerExtras(mux *http.ServeMux) {
 
 // Decode only the fields this user action owns, with exact case, no duplicates, null or tail.
 type extensionInput struct {
-	BotID     string `json:"botId"`
-	SessionID string `json:"sessionId"`
-	ID        string `json:"id"`
-	Text      string `json:"text"`
-	Shared    bool   `json:"shared"`
-	Revision  int64  `json:"revision"`
-	Enabled   bool   `json:"enabled"`
-	Task      string `json:"task"`
+	TargetDestinationID string `json:"targetDestinationId"`
+	TargetModelID       string `json:"targetModelId"`
+	TargetBotID         string `json:"targetBotId"`
+	SourceMessageID     string `json:"sourceMessageId"`
+	TimeZone            string `json:"timeZone"`
+	BotID               string `json:"botId"`
+	SessionID           string `json:"sessionId"`
+	ID                  string `json:"id"`
+	Text                string `json:"text"`
+	Shared              bool   `json:"shared"`
+	Revision            int64  `json:"revision"`
+	Enabled             bool   `json:"enabled"`
+	Task                string `json:"task"`
 }
 
 func extensionBody(w http.ResponseWriter, r *http.Request, fields ...string) (extensionInput, bool) {
+	return extensionVariants(w, r, nil, fields...)
+}
+func extensionVariants(w http.ResponseWriter, r *http.Request, extra []string, fields ...string) (extensionInput, bool) {
 	var in extensionInput
 	if rejectBotQuery(w, r) {
 		return in, false
 	}
 	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 32*1024))
-	if err != nil || !validRoleJSON(raw) || exactTodoObject(raw, fields...) == nil || json.Unmarshal(raw, &in) != nil || !taskIDPattern.MatchString(in.BotID) || (slices.Contains(fields, "sessionId") && !taskIDPattern.MatchString(in.SessionID)) || in.Revision < 0 || in.Revision > maxBotRevision {
+	if err != nil || !validRoleJSON(raw) || (exactTodoObject(raw, fields...) == nil && (len(extra) == 0 || exactTodoObject(raw, append(fields, extra...)...) == nil)) || json.Unmarshal(raw, &in) != nil || !taskIDPattern.MatchString(in.BotID) || (slices.Contains(fields, "sessionId") && !taskIDPattern.MatchString(in.SessionID)) || in.Revision < 0 || in.Revision > maxBotRevision {
+		apiError(w, 400, "invalid_request")
+		return in, false
+	}
+	if len(extra) > 0 && exactTodoObject(raw, append(fields, extra...)...) != nil && (!taskIDPattern.MatchString(in.TargetBotID) || len(in.SourceMessageID) == 0 || len(in.SourceMessageID) > 128) {
 		apiError(w, 400, "invalid_request")
 		return in, false
 	}

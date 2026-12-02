@@ -170,7 +170,7 @@ func (s *chatStore) invalidateAutoMemoryLocked(bot, session, id string) {
 
 // One extraction slot per account; never queue, retry or delay a normal reply for a slot.
 func (s *chatStore) startAutoMemoryLocked(plan *replyPlan, m Message) {
-	provider, ok := s.provider.(limitedMemoryModel)
+	provider, ok := plan.provider.(limitedMemoryModel)
 	if !ok || plan.autoRevision == 0 || s.autoWork != nil || s.closing || plan.ctx.Err() != nil ||
 		!safeMemoryPreference.MatchString(m.Content) {
 		return

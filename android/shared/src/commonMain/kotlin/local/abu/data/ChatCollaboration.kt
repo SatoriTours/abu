@@ -12,6 +12,7 @@ data class CollaborationStep(val fromBotId: String, val toBotId: String, val ins
 data class CollaborationRun(
     val id: String, val botId: String, val sessionId: String, val task: String, val status: String,
     val result: String, val error: String, val steps: List<CollaborationStep>,
+    val targetBotId:String="", val sourceMessageId:String="",
 )
 data class CollaborationState(
     val botId: String, val sessionId: String, val enabled: Boolean, val revision: Long, val runs: List<CollaborationRun>,
@@ -106,7 +107,7 @@ suspend fun ChatClient.setAutoMemory(token: String, botId: String, enabled: Bool
 }
 
 private fun JsonObject.runRecord(bot: String, session: String): CollaborationRun {
-    exact("id","botId","sessionId","task","status","result","error","steps")
+    if ("targetBotId" in this) exact("id","botId","sessionId","task","status","result","error","steps","targetBotId","sourceMessageId") else exact("id","botId","sessionId","task","status","result","error","steps")
     require(string("botId")==bot && string("sessionId")==session && validText(string("task"),1600))
     val steps = getValue("steps").jsonArray
     require(steps.size <= 3)
@@ -129,7 +130,10 @@ private fun JsonObject.runRecord(bot: String, session: String): CollaborationRun
         "running", "interrupted" -> result.isEmpty() && error.isEmpty()
         else -> false
     })
-    return CollaborationRun(validateBotId(string("id")),bot,session,string("task"),status,result,error,chain)
+    val target=this["targetBotId"]?.let { validateBotId(string("targetBotId")) } ?: ""
+    val source=this["sourceMessageId"]?.let { string("sourceMessageId").also { id -> require(id.length in 1..128) } } ?: ""
+    if(target.isNotEmpty()) require(chain.single().toBotId==target)
+    return CollaborationRun(validateBotId(string("id")),bot,session,string("task"),status,result,error,chain,target,source)
 }
 private fun JsonObject.state(bot: String, session: String): CollaborationState {
     exact("botId","sessionId","enabled","revision","runs")
@@ -153,12 +157,23 @@ suspend fun ChatClient.setCollaboration(
     }
 }
 suspend fun ChatClient.startCollaboration(
-    token: String, botId: String, sessionId: String, id: String, task: String, revision: Long,
+    token: String, botId: String, sessionId: String, id: String, task: String, revision: Long, targetBotId:String?=null,sourceMessageId:String?=null,targetModelId:String="",targetDestinationId:String="",
 ): CollaborationRun {
     require(revision in 0..maxVersion && validText(task,1600))
-    val body = payload(botId,sessionId) { put("id",validateBotId(id)); put("task",task); put("revision",revision) }
+    require((targetBotId==null)==(sourceMessageId==null))
+    val body = payload(botId,sessionId) {
+        put("id", validateBotId(id)); put("task", task); put("revision", revision)
+        if (targetBotId != null && sourceMessageId != null) {
+            requirePreviewDestination(targetDestinationId)
+            require(sourceMessageId.length in 1..128)
+            put("targetBotId", validateBotId(targetBotId))
+            put("targetModelId", targetModelId.also { if (it.isNotEmpty()) validateBotId(it) })
+            put("targetDestinationId", targetDestinationId)
+            put("sourceMessageId", sourceMessageId)
+        }
+    }
     return request(token,HttpMethod.Post,"collaboration/runs",body,acceptCreated=true) {
-        it.runRecord(botId,sessionId).also { r -> require(r.id==id && r.task==task) }
+        it.runRecord(botId,sessionId).also { r -> require(r.id==id && r.task==task && r.targetBotId==targetBotId.orEmpty() && r.sourceMessageId==sourceMessageId.orEmpty()) }
     }
 }
 suspend fun ChatClient.cancelCollaboration(token: String, botId: String, sessionId: String, id: String): CollaborationRun =

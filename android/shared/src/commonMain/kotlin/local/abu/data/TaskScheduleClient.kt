@@ -40,6 +40,14 @@ class TaskScheduleClient(
             rows.map { row -> plan(row.jsonObject, botId).also { p -> require(p.status != "finished") } }
         }
 
+    suspend fun get(token:String,botId:String,id:String):TaskPlan? = try {
+        request(token,HttpMethod.Get,"$plans/${validId(id)}",query=mapOf("botId" to validateBotId(botId))) {
+            plan(it.getValue("plan").jsonObject,botId).also { p -> require(p.input.id==id) }
+        }
+    } catch(e:TaskException) {
+        if(e.code=="plan_not_found" && e.statusCode==404) null else throw e
+    }
+
     suspend fun history(token: String, botId: String, before: String? = null): TaskPlanHistory {
         val query = mutableMapOf("botId" to validateBotId(botId), "history" to "true")
         before?.let { require(number(it) > 0); query["before"] = it }
@@ -180,7 +188,7 @@ class TaskScheduleClient(
         val wallTime = Regex("(?:[01][0-9]|2[0-3]):[0-5][0-9]")
         val terminal = setOf("completed","cancelled","failed","interrupted")
         val skipped = setOf("missed","model_not_configured","task_limit","id_conflict")
-        val errors = setOf("unauthorized","invalid_plan","invalid_cursor","invalid_bot_id","plan_not_found","bot_not_found",
+        val errors = setOf("plan_deleted","unauthorized","invalid_plan","invalid_cursor","invalid_bot_id","plan_not_found","bot_not_found",
             "id_conflict","plan_limit","plan_finished","model_not_configured","storage_unavailable","body_too_large","method_not_allowed")
     }
 }

@@ -12,6 +12,12 @@ import kotlin.coroutines.cancellation.CancellationException
 import kotlin.test.*
 
 class ChatClientTest {
+    @Test fun sendRejectsAnotherConversationsReceipt() = runBlocking<Unit> {
+        HttpClient(MockEngine { respond("""{"id":"one","content":"ok","createdAt":"now","sessionId":"other"}""", HttpStatusCode.Created) }).use {
+            val err = assertFailsWith<ChatException> { ChatClient(it).send("token","one","ok",sessionId="here") }
+            assertEquals("invalid_response",err.code)
+        }
+    }
     @Test fun historyUsesAuthorization() = runBlocking {
         HttpClient(MockEngine { request ->
             assertEquals("Bearer dev-token", request.headers[HttpHeaders.Authorization])

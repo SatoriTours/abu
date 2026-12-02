@@ -12,18 +12,27 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import local.abu.BuildConfig
 import local.abu.data.AppsClient
 import local.abu.data.AuthClient
 import local.abu.data.Bot
 import local.abu.data.BotsClient
 import local.abu.data.ChatClient
+import local.abu.data.ChatException
+import local.abu.data.DEFAULT_BOT_ID
+import local.abu.data.DEFAULT_SESSION_ID
 import local.abu.data.GeneratedAppsClient
 import local.abu.data.GmailClient
 import local.abu.data.HealthClient
@@ -43,6 +52,7 @@ import local.abu.notifications.WorkManagerScheduleWorkScheduler
 import local.abu.notifications.notificationOwnerKey
 import local.abu.platform.createHealthHttpClient
 import local.abu.ui.components.*
+import local.abu.ui.model.AndroidMaterialProcessor
 import local.abu.ui.model.AuthController
 import local.abu.ui.model.BotsState
 import local.abu.ui.model.ChatDistillationContext
@@ -55,20 +65,30 @@ import local.abu.ui.model.GeneratedRoute
 import local.abu.ui.model.GeneratedUiState
 import local.abu.ui.model.GenerationAction
 import local.abu.ui.model.GmailState
+import local.abu.ui.model.IncomingShareRequest
 import local.abu.ui.model.InMemoryConnectionStorage
 import local.abu.ui.model.InMemoryDraftStorage
 import local.abu.ui.model.AuthMode
+import local.abu.ui.model.MaterialPrepareResult
+import local.abu.ui.model.MaterialSendSlot
 import local.abu.ui.model.PendingSendStore
+import local.abu.ui.model.RouteBlockReason
 import local.abu.ui.model.SessionPhase
+import local.abu.ui.model.StagedMaterial
 import local.abu.ui.model.TaskSchedulesState
 import local.abu.ui.model.TasksState
+import local.abu.ui.model.evaluateRouteGate
 import local.abu.ui.model.extractChatDistillationContext
+import local.abu.ui.model.freezeRouteTarget
 import local.abu.ui.model.purgeAccountPendingStores
+import local.abu.ui.model.routeBlockUserMessage
 import local.abu.ui.model.serverScopedCacheDir
+import local.abu.ui.model.workflowChatErrorMessage
 import local.abu.ui.navigation.AppNavigationState
 import local.abu.ui.navigation.ChatScreen
 import local.abu.ui.navigation.NavTab
 import local.abu.ui.theme.ThemePreference
+import java.util.UUID
 
 @Composable
 internal fun AbuApp(
@@ -79,6 +99,8 @@ internal fun AbuApp(
     drafts: DraftStorage = remember { InMemoryDraftStorage() },
     notificationRoute: NotificationRoute? = null,
     onConsumeNotificationRoute: () -> Unit = {},
+    incomingShare: IncomingShareRequest? = null,
+    onConsumeIncomingShare: () -> Unit = {},
 ) {
     val navState = remember { AppNavigationState() }
     val scope = rememberCoroutineScope()
@@ -158,10 +180,11 @@ internal fun AbuApp(
         BotsState(
             load = client::list,
             create = { token, bot ->
-                client.create(token, bot.id, bot.name, bot.instructions, bot.avatar)
+                client.create(token, bot.id, bot.name, bot.instructions, bot.avatar, bot.modelId)
             },
             update = client::update,
             delete = client::delete,
+            loadModels = client::models,
             onUnauthorized = handleUnauthorized,
         )
     }
@@ -216,6 +239,17 @@ internal fun AbuApp(
     DisposableEffect(sessionScope) { onDispose { sessionScope.cancel() } }
     var selectedChat by remember { mutableStateOf<String?>(null) }
     var discardBotEditor by remember { mutableStateOf(false) }
+    var materialPreview by remember { mutableStateOf<MaterialPreviewUiState?>(null) }
+    var materialPreviewJob by remember { mutableStateOf<Job?>(null) }
+
+    fun closeMaterialPreview() {
+        materialPreviewJob?.cancel()
+        materialPreviewJob = null
+        materialPreview?.staged?.cleanup()
+        materialPreview = null
+        AndroidMaterialProcessor.cleanupAllStaging(context)
+    }
+    DisposableEffect(Unit) { onDispose { closeMaterialPreview() } }
 
     fun purgeDiskMiniAppCaches(previousUrl: String, previousToken: String) {
         if (previousToken.isBlank()) return
@@ -232,6 +266,7 @@ internal fun AbuApp(
     }
 
     fun clearActiveSessionState(previousUrl: String, previousToken: String) {
+        closeMaterialPreview()
         sessionScope.cancel()
         conversations.cancelAll()
         drafts.clearAll()
@@ -255,6 +290,7 @@ internal fun AbuApp(
     }
 
     fun activateSessionState(nextUrl: String, nextToken: String, clearSavedDrafts: Boolean) {
+        closeMaterialPreview()
         sessionScope.cancel()
         conversations.cancelAll()
         if (clearSavedDrafts) {
@@ -394,25 +430,49 @@ internal fun AbuApp(
                         onBackToRecovery = { recoveryMiniAppsOpen = false },
                     )
                 } else {
-                    AuthGateScreen(
-                        auth = auth,
-                        theme = theme,
-                        onSubmitAuth = { scope.launch { auth.submitAuth() } },
-                        onCheckHealth = { scope.launch { auth.checkServerHealth(auth.serverUrlInput) } },
-                        onApplyDevToken = { auth.applyDevToken() },
-                        onRetryRestore = {
-                            recoveryMiniAppsOpen = false
-                            scope.launch { auth.restoreSession() }
-                        },
-                        onSwitchFromRecovery = {
-                            recoveryMiniAppsOpen = false
-                            auth.switchAccountFromRecovery()
-                        },
-                        canOpenOfflineMiniApps = canOpenOfflineMiniApps,
-                        onOpenOfflineMiniApps = {
-                            if (canOpenOfflineMiniApps) recoveryMiniAppsOpen = true
-                        },
-                    )
+                    Column(Modifier.fillMaxSize()) {
+                        if (incomingShare != null) {
+                            Surface(
+                                color = MaterialTheme.colorScheme.secondaryContainer,
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Row(
+                                    Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
+                                    verticalAlignment = androidx.compose.ui.Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                ) {
+                                    Text(
+                                        "收到系统分享材料，请先登录后选择目标角色确认发送。",
+                                        Modifier.weight(1f),
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                    )
+                                    TextButton(onClick = onConsumeIncomingShare) { Text("取消分享") }
+                                }
+                            }
+                        }
+                        Box(Modifier.weight(1f)) {
+                            AuthGateScreen(
+                                auth = auth,
+                                theme = theme,
+                                onSubmitAuth = { scope.launch { auth.submitAuth() } },
+                                onCheckHealth = { scope.launch { auth.checkServerHealth(auth.serverUrlInput) } },
+                                onApplyDevToken = { auth.applyDevToken() },
+                                onRetryRestore = {
+                                    recoveryMiniAppsOpen = false
+                                    scope.launch { auth.restoreSession() }
+                                },
+                                onSwitchFromRecovery = {
+                                    recoveryMiniAppsOpen = false
+                                    auth.switchAccountFromRecovery()
+                                },
+                                canOpenOfflineMiniApps = canOpenOfflineMiniApps,
+                                onOpenOfflineMiniApps = {
+                                    if (canOpenOfflineMiniApps) recoveryMiniAppsOpen = true
+                                },
+                            )
+                        }
+                    }
                 }
             }
         }
@@ -426,8 +486,10 @@ internal fun AbuApp(
         if (bots.dirty || bots.pendingCreate != null) discardBotEditor = true else bots.discardEditor()
     }
 
-    BackHandler(enabled = bots.editing || navState.canHandleBack() || todoBack) {
-        if (bots.editing) closeEditor()
+    BackHandler(enabled = materialPreview != null || bots.editing || navState.canHandleBack() || todoBack) {
+        if (materialPreview != null) {
+            if (materialPreview?.sending != true) closeMaterialPreview()
+        } else if (bots.editing) closeEditor()
         else if (todoBack) {
             if (todo.viewing) todo.close() else todoDirectory = false
         } else navState.handleBackPressed()
@@ -462,6 +524,301 @@ internal fun AbuApp(
         }
     }
 
+    fun refreshPreviewSessions(botId: String, token: String) {
+        if (token.isBlank() || botId.isBlank()) return
+        val frozen = freezeRouteTarget(botId, bots.bots, bots.models)
+        materialPreview = materialPreview?.copy(
+            targetBotId = botId,
+            targetSessionId = conversations.activeSessionId(botId),
+            sessions = conversations.sessionsForBot(botId),
+            loadingSessions = true,
+            frozenTarget = frozen,
+            pendingSendSlot = null,
+            serverModelChanged = false,
+            sendError = null,
+            showRefreshBotsAction = false,
+        )
+        sessionScope.launch {
+            try {
+                val loaded = chat.listSessions(token, botId)
+                currentCoroutineContext().ensureActive()
+                conversations.setSessions(botId, loaded)
+                val current = materialPreview
+                if (current != null && current.targetBotId == botId) {
+                    val chosenSession = current.targetSessionId.takeIf { id -> loaded.any { it.id == id } }
+                        ?: conversations.activeSessionId(botId)
+                    materialPreview = current.copy(
+                        sessions = loaded,
+                        targetSessionId = chosenSession,
+                        loadingSessions = false,
+                    )
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                if ((e as? ChatException)?.let { it.statusCode == 401 || it.code == "unauthorized" } == true) {
+                    closeMaterialPreview()
+                    handleUnauthorized(token)
+                } else {
+                    materialPreview = materialPreview?.takeIf { it.targetBotId == botId }?.copy(loadingSessions = false)
+                }
+            }
+        }
+    }
+
+    fun startMaterialPreview(
+        sourceLabel: String,
+        prepare: suspend () -> MaterialPrepareResult<StagedMaterial>,
+    ) {
+        val tok = activeToken
+        if (tok.isBlank() || auth.phase != SessionPhase.AUTHENTICATED) return
+        closeMaterialPreview()
+        val initialBot = selectedChat?.takeIf { id -> bots.bots.any { it.id == id } }
+            ?: bots.bots.firstOrNull()?.id
+            ?: DEFAULT_BOT_ID
+        val initialSession = conversations.activeSessionId(initialBot)
+        materialPreview = MaterialPreviewUiState(
+            sourceLabel = sourceLabel,
+            preparing = true,
+            targetBotId = initialBot,
+            targetSessionId = initialSession,
+            sessions = conversations.sessionsForBot(initialBot),
+        )
+        materialPreviewJob = sessionScope.launch {
+            if (!bots.loaded) bots.refresh()
+            if (!bots.modelsLoaded) bots.refreshModels()
+            val prepared = withContext(Dispatchers.IO) { prepare() }
+            currentCoroutineContext().ensureActive()
+            val resolvedBot = materialPreview?.targetBotId?.takeIf { id -> bots.bots.any { it.id == id } }
+                ?: bots.bots.firstOrNull()?.id
+                ?: DEFAULT_BOT_ID
+            val resolvedSession = conversations.activeSessionId(resolvedBot)
+            val frozen = freezeRouteTarget(resolvedBot, bots.bots, bots.models)
+            when (prepared) {
+                is MaterialPrepareResult.Ready -> {
+                    materialPreview = (materialPreview ?: MaterialPreviewUiState()).copy(
+                        preparing = false,
+                        prepareError = null,
+                        staged = prepared.value,
+                        targetBotId = resolvedBot,
+                        targetSessionId = resolvedSession,
+                        sessions = conversations.sessionsForBot(resolvedBot),
+                        frozenTarget = frozen,
+                        pendingSendSlot = null,
+                        serverModelChanged = false,
+                    )
+                    refreshPreviewSessions(resolvedBot, tok)
+                }
+                is MaterialPrepareResult.Error -> {
+                    materialPreview = (materialPreview ?: MaterialPreviewUiState()).copy(
+                        preparing = false,
+                        prepareError = prepared.message,
+                        staged = null,
+                        frozenTarget = null,
+                        pendingSendSlot = null,
+                    )
+                }
+            }
+        }
+    }
+
+    fun switchPreviewPdfPage(pageIndex: Int) {
+        val current = materialPreview ?: return
+        val pdf = current.staged as? StagedMaterial.Pdf ?: return
+        if (current.switchingPdfPage || current.sending || pageIndex == pdf.selectedPageIndex) return
+        materialPreview = current.copy(switchingPdfPage = true, sendError = null)
+        sessionScope.launch {
+            val rendered = withContext(Dispatchers.IO) {
+                AndroidMaterialProcessor.renderPdfPage(pdf.tempFile, pageIndex)
+            }
+            currentCoroutineContext().ensureActive()
+            val live = materialPreview ?: return@launch
+            val livePdf = live.staged as? StagedMaterial.Pdf ?: return@launch
+            when (rendered) {
+                is MaterialPrepareResult.Ready -> {
+                    materialPreview = live.copy(
+                        staged = livePdf.copy(selectedPageIndex = pageIndex, renderedPage = rendered.value),
+                        switchingPdfPage = false,
+                        sendError = null,
+                    )
+                }
+                is MaterialPrepareResult.Error -> {
+                    materialPreview = live.copy(
+                        switchingPdfPage = false,
+                        sendError = rendered.message,
+                    )
+                }
+            }
+        }
+    }
+
+    fun confirmSendMaterial() {
+        val current = materialPreview ?: return
+        val staged = current.staged ?: return
+        val tok = activeToken
+        if (tok.isBlank() || auth.phase != SessionPhase.AUTHENTICATED || current.sending || current.switchingPdfPage) return
+        val frozen = current.frozenTarget
+        val targetBotName = frozen?.botName
+            ?: bots.bots.firstOrNull { it.id == current.targetBotId }?.name
+            ?: current.targetBotId
+        val routeBlock = evaluateRouteGate(
+            frozen = frozen,
+            bots = bots.bots,
+            models = bots.models,
+            requiresVision = staged.isVisual,
+            serverModelChanged = current.serverModelChanged,
+        )
+        if (routeBlock != RouteBlockReason.NONE || frozen == null) {
+            materialPreview = current.copy(
+                pendingSendSlot = null,
+                sendError = routeBlockUserMessage(routeBlock, frozen, targetBotName),
+                showRefreshBotsAction = routeBlock != RouteBlockReason.VISION_UNSUPPORTED,
+            )
+            return
+        }
+        // Preserve the originally confirmed retry slot (messageId + modelId + destinationId);
+        // never overwrite it with live catalog values on click/retry.
+        val slot = current.pendingSendSlot ?: MaterialSendSlot(
+            messageId = UUID.randomUUID().toString(),
+            prompt = current.prompt,
+            botId = frozen.botId,
+            sessionId = current.targetSessionId.ifBlank { DEFAULT_SESSION_ID },
+            modelId = frozen.modelId,
+            destinationId = frozen.destinationId,
+        )
+        if (slot.destinationId.isBlank() || slot.destinationId != frozen.destinationId || slot.modelId != frozen.modelId) {
+            materialPreview = current.copy(
+                pendingSendSlot = null,
+                sendError = routeBlockUserMessage(RouteBlockReason.ROUTE_CHANGED, frozen, targetBotName),
+                showRefreshBotsAction = true,
+            )
+            return
+        }
+        materialPreview = current.copy(
+            pendingSendSlot = slot,
+            sending = true,
+            sendError = null,
+            showRefreshBotsAction = false,
+        )
+        val chatOwner = conversations
+        val ownerEpoch = sessionEpoch
+        sessionScope.launch {
+            try {
+                val chatMaterial = staged.toChatMaterial(slot.modelId, slot.destinationId)
+                val receipt = chat.send(
+                    token = tok,
+                    id = slot.messageId,
+                    content = slot.prompt,
+                    botId = slot.botId,
+                    sessionId = slot.sessionId,
+                    material = chatMaterial,
+                )
+                currentCoroutineContext().ensureActive()
+                if (conversations !== chatOwner || sessionEpoch != ownerEpoch) {
+                    closeMaterialPreview()
+                    return@launch
+                }
+                val targetState = chatOwner.forSession(slot.botId, slot.sessionId)
+                targetState.update(receipt)
+                closeMaterialPreview()
+                chatOwner.selectSession(slot.botId, slot.sessionId)
+                selectedChat = slot.botId
+                authorShortcut = null
+                todoDirectory = false
+                navState.selectTab(NavTab.CHAT)
+                navState.openChatDetail()
+                if (receipt.replyStatus.isEmpty()) {
+                    val runId = targetState.startStreaming(receipt.id)
+                    val replyJob = sessionScope.launch {
+                        try {
+                            val reply = chat.replyStream(
+                                token = tok,
+                                messageId = receipt.id,
+                                retry = false,
+                                botId = slot.botId,
+                                runId = runId,
+                                sessionId = slot.sessionId,
+                            ) { delta ->
+                                targetState.appendDelta(receipt.id, delta, runId)
+                            }
+                            currentCoroutineContext().ensureActive()
+                            targetState.acceptReply(reply)
+                        } catch (cancelled: CancellationException) {
+                            throw cancelled
+                        } catch (e: Exception) {
+                            val unauth = (e as? ChatException)?.let { it.statusCode == 401 || it.code == "unauthorized" } == true
+                            if (unauth) {
+                                handleUnauthorized(tok)
+                            } else {
+                                targetState.error = (e as? ChatException)?.let {
+                                    workflowChatErrorMessage(it, "材料已发送，回复未确认；请刷新历史")
+                                } ?: "材料已发送，回复未确认；请刷新历史"
+                                runCatching { targetState.reload(chat, tok, limit = 50) }
+                            }
+                        } finally {
+                            targetState.finishStreaming(runId)
+                        }
+                    }
+                    targetState.bindReplyJob(runId, replyJob)
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (e: Exception) {
+                currentCoroutineContext().ensureActive()
+                if (conversations !== chatOwner || sessionEpoch != ownerEpoch) {
+                    closeMaterialPreview()
+                    return@launch
+                }
+                val apiError = e as? ChatException
+                val unauth = apiError?.let { it.statusCode == 401 || it.code == "unauthorized" } == true
+                if (unauth) {
+                    closeMaterialPreview()
+                    handleUnauthorized(tok)
+                    return@launch
+                }
+                val code = apiError?.code
+                val isModelChanged = code == "material_model_changed"
+                val definitiveReject = code in setOf(
+                    "material_model_changed",
+                    "model_unavailable",
+                    "vision_not_supported",
+                    "invalid_material",
+                    "source_not_found",
+                    "bot_not_found",
+                    "session_not_found",
+                    "model_not_configured",
+                )
+                val message = if (apiError != null) {
+                    workflowChatErrorMessage(apiError, "发送材料失败，请重试。")
+                } else {
+                    "发送材料未确认（未自动重试）。点击重试将沿用原确认编号与已锁定路由。"
+                }
+                val needsRefresh = code in setOf("material_model_changed", "model_unavailable", "vision_not_supported")
+                materialPreview = materialPreview?.copy(
+                    sending = false,
+                    pendingSendSlot = if (definitiveReject) null else slot,
+                    serverModelChanged = isModelChanged,
+                    sendError = message,
+                    showRefreshBotsAction = needsRefresh,
+                )
+            }
+        }
+    }
+
+    LaunchedEffect(auth.phase, incomingShare?.id) {
+        val req = incomingShare ?: return@LaunchedEffect
+        if (auth.phase != SessionPhase.AUTHENTICATED) return@LaunchedEffect
+        onConsumeIncomingShare()
+        startMaterialPreview("系统分享") {
+            val uri = req.streamUri
+            if (uri != null) {
+                AndroidMaterialProcessor.prepareFromUri(context, uri, req.mimeType)
+            } else {
+                AndroidMaterialProcessor.prepareFromSharedText(req.subject, req.text.orEmpty())
+            }
+        }
+    }
+
     if (discardBotEditor) {
         AlertDialog(
             onDismissRequest = { discardBotEditor = false },
@@ -485,7 +842,47 @@ internal fun AbuApp(
     }
 
     Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
-        Column(Modifier.fillMaxSize().safeDrawingPadding()) {
+        val activePreview = materialPreview
+        if (activePreview != null) {
+            Box(Modifier.fillMaxSize().safeDrawingPadding()) {
+                MaterialPreviewScreen(
+                    ui = activePreview,
+                    botsState = bots,
+                    onSelectBot = { botId -> refreshPreviewSessions(botId, activeToken) },
+                    onSelectSession = { sessId ->
+                        materialPreview = materialPreview?.copy(targetSessionId = sessId, sendError = null)
+                    },
+                    onSelectPdfPage = ::switchPreviewPdfPage,
+                    onPromptChange = { text ->
+                        materialPreview = materialPreview?.copy(prompt = text, sendError = null)
+                    },
+                    onRefreshBots = {
+                        sessionScope.launch {
+                            bots.refresh()
+                            bots.refreshModels()
+                            materialPreview?.let { live ->
+                                val refreshedFrozen = freezeRouteTarget(live.targetBotId, bots.bots, bots.models)
+                                materialPreview = live.copy(
+                                    frozenTarget = refreshedFrozen,
+                                    pendingSendSlot = null,
+                                    serverModelChanged = false,
+                                    sendError = null,
+                                    showRefreshBotsAction = false,
+                                )
+                            }
+                        }
+                    },
+                    onAbandonRetrySlot = {
+                        materialPreview = materialPreview?.copy(
+                            pendingSendSlot = null,
+                            sendError = null,
+                        )
+                    },
+                    onConfirmSend = ::confirmSendMaterial,
+                    onCancel = ::closeMaterialPreview,
+                )
+            }
+        } else Column(Modifier.fillMaxSize().safeDrawingPadding()) {
             Box(Modifier.weight(1f)) {
                 if (generatedVisible) {
                     GeneratedCenter(
@@ -513,6 +910,7 @@ internal fun AbuApp(
                                 onBack = ::closeEditor,
                                 onSave = { sessionScope.launch { bots.save() } },
                                 onRefreshConflict = { sessionScope.launch { bots.refreshConflict() } },
+                                onRefreshModels = { sessionScope.launch { bots.refreshModels() } },
                                 onDelete = {
                                     sessionScope.launch {
                                         val deletedId = bots.deleteEditing()
@@ -549,14 +947,42 @@ internal fun AbuApp(
                                 key(sessionEpoch, conversations, bot.id, activeSessionId) {
                                     ChatDetailScreen(
                                         client = chat,
+                                        scheduleClient = scheduleClient,
                                         token = chatToken,
                                         session = conversations,
                                         state = activeChatState,
                                         navState = navState,
                                         bot = bot,
                                         bots = bots.bots,
+                                        botsState = bots,
                                         scope = sessionScope,
+                                        familyAccountEnabled = auth.canManageFamilyAccount,
+                                        notificationsEnabled = notifications.enabled,
+                                        notificationsSystemAllowed = notifications.systemAllowed,
                                         onEditBot = { bots.startEdit(bot.id) },
+                                        onRefreshBots = {
+                                            bots.refresh()
+                                            bots.refreshModels()
+                                        },
+                                        onOpenTasksForBot = { targetBotId ->
+                                            navState.selectTab(NavTab.TASKS)
+                                            tasks.selectBot(targetBotId)
+                                            schedules.selectBot(targetBotId)
+                                            sessionScope.launch { tasks.refresh() }
+                                            if (schedules.familyAccountEnabled) {
+                                                sessionScope.launch { schedules.refresh() }
+                                            }
+                                        },
+                                        onPlanChanged = {
+                                            if (schedules.familyAccountEnabled && schedules.selectedBotId == bot.id) {
+                                                sessionScope.launch { schedules.refresh() }
+                                            }
+                                        },
+                                        onOpenMaterialUri = { uri, mimeHint ->
+                                            startMaterialPreview("本地附件") {
+                                                AndroidMaterialProcessor.prepareFromUri(context, uri, mimeHint)
+                                            }
+                                        },
                                         onUnauthorized = { if (conversations === chatOwner) handleUnauthorized(chatToken) },
                                         onDistillMiniApp = { focusedMessageId ->
                                             val ctx = currentSessionDistillation()

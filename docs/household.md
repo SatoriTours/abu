@@ -122,7 +122,7 @@ Gmail 是单独的可选家庭功能，不需要模型配置。管理员前置�
 
 ## 模型配置
 
-- 服务端一份模型配置供所有账号共用：`go run ./cmd/abu -model-env "$HOME/.config/abu/model.env"`。文件必须仅当前用户可读写（600），只接受 `ABU_MODEL_BASE_URL`、`ABU_MODEL_NAME`、`ABU_MODEL_API_KEY` 三行已知条目，同名环境变量优先。
+- 服务端一份模型配置供所有账号共用：`go run ./cmd/abu -model-env "$HOME/.config/abu/model.env"`。文件必须仅当前用户可读写（600），接受 `ABU_MODEL_BASE_URL`、`ABU_MODEL_NAME`、`ABU_MODEL_API_KEY` 与可选的 `ABU_MODEL_CATALOG`（见 model-adapter.md），同名环境变量优先。
 - 未配置模型时聊天回复和普通任务返回 503 `model_not_configured`，生成草稿与数据建议接口返回 503 `generation_unavailable`；角色、会话、消息、小程序数据、已安装生成应用的数据读写不受影响。
 - 模型 API Key 不是账号密码，也不是安卓填写的会话令牌，不要把两者互换。
 

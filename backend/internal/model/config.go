@@ -14,6 +14,7 @@ func LoadConfig(path string) (Config, bool, error) {
 		"ABU_MODEL_BASE_URL": "https://magpie.home.jimxl.com/v1",
 		"ABU_MODEL_NAME":     "group/deepseek-flash-4.1",
 		"ABU_MODEL_API_KEY":  "",
+		"ABU_MODEL_CATALOG":  "",
 	}
 	if path != "" {
 		info, err := os.Lstat(path)
@@ -53,7 +54,7 @@ func LoadConfig(path string) (Config, bool, error) {
 			values[key] = value
 		}
 	}
-	cfg := Config{BaseURL: values["ABU_MODEL_BASE_URL"], Model: values["ABU_MODEL_NAME"], APIKey: values["ABU_MODEL_API_KEY"]}
+	cfg := Config{Catalog: values["ABU_MODEL_CATALOG"], BaseURL: values["ABU_MODEL_BASE_URL"], Model: values["ABU_MODEL_NAME"], APIKey: values["ABU_MODEL_API_KEY"]}
 	if strings.TrimSpace(cfg.APIKey) == "" {
 		if path != "" {
 			return Config{}, false, errors.New("model config has no API key")

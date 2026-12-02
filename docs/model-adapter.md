@@ -57,3 +57,19 @@ Android 11 项共享层测试、Debug 构建、Lint 命令通过；已有 Lint �
 已查看发送及恢复截图；测试服务、临时数据和转发已清理，APK 保留。
 独立验收仍未完成；旋转、多屏幕、离线发送恢复、流式输出不在本轮已验证范围。
 真实验证只发送无敏感内容的 OK 请求；首次直接探测21 token，其他调用 usage 未采集，记为未知。
+
+## 可选的角色模型与聊天工作流
+
+服务管理员可以在原来的私有配置文件（或同名环境变量）增加单行 `ABU_MODEL_CATALOG`。例子只说明格式，不代表这些模型已部署：
+
+```ini
+ABU_MODEL_CATALOG=[{"id":"read-image","name":"读图助手","model":"vision-model-on-your-server","vision":true},{"id":"fast","name":"快速文字","model":"text-model-on-your-server","vision":false}]
+```
+
+目录最多 16 项，id 唯一；只允许同一已配置 OpenAI 兼容服务、同一凭据上的模型名，不允许角色自行指定网址/密钥。空 id 表示原默认文字模型。选项被移除时仍保留角色设置；需要手动重选，不自动换模型。能力标记由管理员按照实际服务填写，服务不探测或下载模型。目录只影响聊天与协作（含自动记忆提取），不改计划任务、草稿等后台路由。
+
+- 新客户端发送 `Abu-Chat-Workflows: 1`。角色目录 `GET /api/bots/models` 返回 id、name、vision 与不展示的 destinationId（绑定当前服务配置实例的预览回执，不含上游名称或凭据）；角色 POST/PUT 的 `modelId` 选择目录项。旧客户端继续看到原角色/协作列表形状，旧版的普通角色编辑保留原模型。
+- 对话中保存提醒：`POST /api/chat/messages` 增加 `reminder:true`，原消息持久返回 `reminderPlanId`。保存/预览不会调模型或创建计划。`POST /api/chat/reminder-draft` 的 `botId,sessionId,id,timeZone` 必须指向该消息，日期以原消息创建时间和所给 IANA 时区解释；含糊处不填，由人编辑并确认。确认时以此计划 ID 调原任务计划创建 API（家庭账号）。未知回执用 `GET /api/task-plans/{id}?botId=...` 对账：200 真实计划，404 plan_not_found 未创建，410 plan_deleted 已取消，不换 ID 重建。
+- 消息可附一份 `material:{name,mime,data,modelId,destinationId}`，或 `quoteId` 引用同会话消息。仅在原生预览确认后上传；消息列表只返回材料名称/来源 ID。文本上限 3600 码点；JPEG/PNG 严格内联 base64，解码 ≤512 KiB、边长 ≤4096、总像素 ≤400 万。PDF 在安卓本地预览并发送**明确选择的一页渲染图**（非全本、非 OCR），不接收 PDF 或远程 URL。每账号最多保留 128 份材料，删除源消息、会话、角色时一并删除。在同会话追问使用最近一份材料；显式引用优先取引用消息的材料。材料和明确交接都必须带回**预览时**冻结的目录 destinationId，缺失、变更或服务重启后的旧预览会拒发，需重新预览。已保存材料的私有目标校验独立于预览回执：正常服务重启仍能追问；配置的上游、真实模型或凭据变更时拒绝继续外发，需要重新确认。网关背后未体现在本地配置中的供应商内部变化不在客户端可验证范围内。
+- `GET /api/chat/summary?botId=...&sessionId=...` 返回早于最近 20 条的有界摘录：最早四条和最近四条早期用户消息，各最多 160 码点，重合去重。查看和注入使用同一即时查询，不生成永久记忆、不复制附件，不发起额外模型调用。删除来源立即反映在下次查询；已发送给模型的请求无法撤回。
+- `POST /api/chat/collaboration/runs` 的指定交接额外要求 `targetBotId,targetModelId,targetDestinationId,sourceMessageId`；使用会话授权、revision 与稳定 run id，仅向选定接手者的配置发一笔限时请求。输入是选中来源、任务及接手角色职责，不给工具、不读接手方私聊或记忆。回执带接手者和消息 ID；回执不明可带原 run id 和原参数重取，不能换 id 自动重跑。

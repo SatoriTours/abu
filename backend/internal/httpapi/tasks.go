@@ -155,6 +155,7 @@ func openTaskStore(path, token string, timeout, draftTimeout time.Duration, bots
 	if plans != nil {
 		mux.HandleFunc("GET /api/task-plans", api.listPlans)
 		mux.HandleFunc("POST /api/task-plans", api.createPlan)
+		mux.HandleFunc("GET /api/task-plans/{id}", api.getPlan)
 		mux.HandleFunc("PUT /api/task-plans/{id}", api.updatePlan)
 		mux.HandleFunc("DELETE /api/task-plans/{id}", api.updatePlan)
 	}

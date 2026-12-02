@@ -23,6 +23,7 @@ import local.abu.ui.model.BotsState
 @Composable
 internal fun BotEditorScreen(
     state: BotsState, onBack: () -> Unit, onSave: () -> Unit, onRefreshConflict: () -> Unit,
+    onRefreshModels: () -> Unit = {},
     onDelete: () -> Unit = {},
 ) {
     val colors = MaterialTheme.colorScheme
@@ -30,6 +31,12 @@ internal fun BotEditorScreen(
     val fields = state.fields
     val locked = state.busy || state.pendingCreate != null
     var confirmDelete by remember { mutableStateOf(false) }
+
+    LaunchedEffect(state.editing, state.modelsLoaded) {
+        if (state.editing && !state.modelsLoaded && !state.modelsLoading) {
+            onRefreshModels()
+        }
+    }
 
     if (confirmDelete && state.canDelete) {
         AlertDialog(
@@ -164,6 +171,125 @@ internal fun BotEditorScreen(
                 }
             }
 
+            Surface(
+                shape = RoundedCornerShape(20.dp),
+                color = colors.surface,
+                border = BorderStroke(0.75.dp, colors.outlineVariant),
+            ) {
+                Column(
+                    Modifier.fillMaxWidth().padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Row(
+                        Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Text("角色模型", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+                        TextButton(
+                            enabled = !state.modelsLoading && !locked,
+                            onClick = onRefreshModels,
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                        ) { Text(if (state.modelsLoading) "刷新中…" else "刷新目录") }
+                    }
+                    Text(
+                        "仅展示管理员配置的可选模型名称与能力；不指定则沿用默认配置。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = colors.onSurfaceVariant,
+                    )
+                    if (state.isModelUnavailable(fields.modelId)) {
+                        Surface(
+                            shape = RoundedCornerShape(12.dp),
+                            color = colors.errorContainer,
+                        ) {
+                            Text(
+                                "当前已选模型（${fields.modelId}）已失效或不可用，不会静默切换其他模型。请重新选择或恢复默认配置。",
+                                Modifier.fillMaxWidth().padding(10.dp),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = colors.onErrorContainer,
+                            )
+                        }
+                    }
+                    state.modelsError?.let { err ->
+                        Text(err, color = colors.error, style = MaterialTheme.typography.bodySmall)
+                    }
+                    val hasDefaultEntry = state.models.any { it.id.isEmpty() }
+                    val modelChoices = remember(state.models, hasDefaultEntry) {
+                        if (hasDefaultEntry) {
+                            state.models.sortedBy { if (it.id.isEmpty()) 0 else 1 }
+                        } else {
+                            listOf(local.abu.data.RoleModel("", "跟随默认配置", false)) + state.models
+                        }
+                    }
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        modelChoices.forEach { option ->
+                            val selected = fields.modelId == option.id
+                            val isFallbackDefault = option.id.isEmpty() && !hasDefaultEntry
+                            val capLabel = when {
+                                isFallbackDefault -> "沿用后台默认配置"
+                                option.vision -> "支持文字与图片（视觉）"
+                                else -> "仅支持文字（不支持图片）"
+                            }
+                            Surface(
+                                shape = RoundedCornerShape(14.dp),
+                                color = if (selected) colors.primaryContainer else colors.background,
+                                border = BorderStroke(
+                                    if (selected) 1.5.dp else 0.75.dp,
+                                    if (selected) colors.secondary else colors.outlineVariant,
+                                ),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(14.dp))
+                                    .clickable(enabled = !locked) {
+                                        state.editFields(fields.copy(modelId = option.id))
+                                    },
+                            ) {
+                                Row(
+                                    Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 10.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                ) {
+                                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                        Text(
+                                            option.name,
+                                            style = MaterialTheme.typography.bodyMedium,
+                                            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                                            color = if (selected) colors.onPrimaryContainer else colors.onSurface,
+                                        )
+                                        Text(
+                                            capLabel,
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = if (selected) colors.onPrimaryContainer.copy(alpha = 0.85f) else colors.onSurfaceVariant,
+                                        )
+                                    }
+                                    if (!isFallbackDefault) {
+                                        Text(
+                                            if (option.vision) "视觉" else "纯文",
+                                            modifier = Modifier
+                                                .clip(RoundedCornerShape(99.dp))
+                                                .background(
+                                                    if (selected) colors.surface.copy(alpha = 0.75f)
+                                                    else colors.surfaceVariant,
+                                                )
+                                                .padding(horizontal = 8.dp, vertical = 2.dp),
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = if (option.vision) colors.primary else colors.onSurfaceVariant,
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if (state.modelsLoaded && state.models.isEmpty()) {
+                        Text(
+                            "后台暂未配置额外可选模型，当前将沿用默认配置。",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = colors.onSurfaceVariant,
+                        )
+                    }
+                }
+            }
+
             state.error?.let { Text(it, color = colors.error, style = MaterialTheme.typography.bodySmall) }
             if (state.pendingCreate != null && !state.busy) {
                 Text(
@@ -190,6 +316,7 @@ internal fun BotEditorScreen(
                             Text("后台最新修订 ${latest.revision}", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
                             Text("名称：${latest.name}")
                             Text("头像：${latest.avatar.label}")
+                            Text("模型：${state.modelDisplayName(latest.modelId)}")
                             Text("说明：${latest.instructions.ifBlank { "未设置" }}")
                             Text("核对后可继续使用上方草稿；还需点击保存才会提交。", style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
                             TextButton(onClick = state::acceptReview, enabled = !state.busy) { Text("已核对，保留我的草稿") }

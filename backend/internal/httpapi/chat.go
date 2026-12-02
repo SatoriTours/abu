@@ -40,13 +40,18 @@ const (
 )
 
 type Message struct {
-	ID          string `json:"id"`
-	BotID       string `json:"botId"`
-	SessionID   string `json:"sessionId,omitempty"`
-	Content     string `json:"content"`
-	CreatedAt   string `json:"createdAt"`
-	Reply       string `json:"reply,omitempty"`
-	ReplyStatus string `json:"replyStatus,omitempty"`
+	UsesSource     bool   `json:"usesSource,omitempty"`
+	MaterialName   string `json:"materialName,omitempty"`
+	QuoteID        string `json:"quoteId,omitempty"`
+	QuoteCreated   string `json:"quoteCreated,omitempty"`
+	ReminderPlanID string `json:"reminderPlanId,omitempty"`
+	ID             string `json:"id"`
+	BotID          string `json:"botId"`
+	SessionID      string `json:"sessionId,omitempty"`
+	Content        string `json:"content"`
+	CreatedAt      string `json:"createdAt"`
+	Reply          string `json:"reply,omitempty"`
+	ReplyStatus    string `json:"replyStatus,omitempty"`
 }
 
 // Session is one named conversation of one role. A role's default session is implicit until it
@@ -164,6 +169,7 @@ func NewChatHandlerWithBots(path, token string, provider model.Completer, bots *
 		return nil, err
 	}
 	if bots != nil {
+		bots.provider = provider
 		bots.RegisterDeleteHook(store)
 	}
 	mux := http.NewServeMux()
@@ -179,6 +185,8 @@ func NewChatHandlerWithBots(path, token string, provider model.Completer, bots *
 	mux.HandleFunc("PUT /api/chat/messages/{id}", store.editMessage)
 	mux.HandleFunc("DELETE /api/chat/messages", store.clearMessages)
 	mux.HandleFunc("DELETE /api/chat/messages/{id}", store.deleteMessage)
+	mux.HandleFunc("POST /api/chat/reminder-draft", store.reminderDraft)
+	mux.HandleFunc("GET /api/chat/summary", store.summary)
 	store.registerExtras(mux)
 	return &chatHandler{spaceGuard(token, mux), store}, nil
 }
@@ -490,7 +498,8 @@ func (s *chatStore) history(w http.ResponseWriter, r *http.Request) {
 		apiError(w, status, code)
 		return
 	}
-	if _, ok := s.bots.resolve(w, query.botID); !ok {
+	bot, ok := s.bots.resolve(w, query.botID)
+	if !ok {
 		return
 	}
 	scoped, status, code := s.historyPage(query)
@@ -503,13 +512,14 @@ func (s *chatStore) history(w http.ResponseWriter, r *http.Request) {
 		scoped = scoped[len(scoped)-query.limit:]
 		hasMore, nextBefore = true, scoped[0].ID
 	}
+	provider, _, _ := model.Resolve(s.provider, bot.ModelID)
 	writeJSON(w, 200, struct {
 		Messages        []Message `json:"messages"`
 		ModelConfigured bool      `json:"modelConfigured"`
 		SessionID       string    `json:"sessionId"`
 		HasMore         bool      `json:"hasMore"`
 		NextBefore      string    `json:"nextBefore,omitempty"`
-	}{scoped, s.provider != nil, query.sessionID, hasMore, nextBefore})
+	}{scoped, provider != nil, query.sessionID, hasMore, nextBefore})
 }
 
 // Never hold the write lock while sending a potentially large page to a slow client.
@@ -546,9 +556,13 @@ func (s *chatStore) createMessage(w http.ResponseWriter, r *http.Request) {
 	if rejectBotQuery(w, r) {
 		return
 	}
-	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, taskBodyLimit))
-	fields, ok := scopedBody(raw, []string{"id", "content"}, []string{"sessionId"})
-	var input Message
+	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 768<<10))
+	fields, ok := scopedBody(raw, []string{"id", "content"}, []string{"sessionId", "material", "quoteId", "reminder"})
+	var input struct {
+		Message
+		Material *chatMaterial `json:"material"`
+		Reminder bool          `json:"reminder"`
+	}
 	if err != nil || !ok || json.Unmarshal(raw, &input) != nil ||
 		len(input.ID) == 0 || len(input.ID) > 128 || !validTaskText(input.Content) {
 		apiError(w, 400, "invalid_message")
@@ -557,6 +571,14 @@ func (s *chatStore) createMessage(w http.ResponseWriter, r *http.Request) {
 	sessionID, sessionOK := optionalSessionID(fields)
 	if !sessionOK {
 		apiError(w, 400, "invalid_session_id")
+		return
+	}
+	if input.Material != nil && (exactTodoObject(fields["material"], "name", "mime", "data", "modelId", "destinationId") == nil || !input.Material.valid()) {
+		apiError(w, 400, "invalid_material")
+		return
+	}
+	if fields["quoteId"] != nil && (len(input.QuoteID) == 0 || len(input.QuoteID) > 128) {
+		apiError(w, 400, "invalid_message")
 		return
 	}
 	// The role read lock is held across the child write, so a concurrent role deletion cannot
@@ -570,9 +592,19 @@ func (s *chatStore) createMessage(w http.ResponseWriter, r *http.Request) {
 		}
 		m, e := readOne[Message](s, "kind='message' AND bot=? AND id=?", bot.ID, input.ID)
 		if e == nil {
-			if m.Content != input.Content || m.SessionID != sessionID {
+			if m.Content != input.Content || m.SessionID != sessionID || m.QuoteID != input.QuoteID || (m.ReminderPlanID != "") != input.Reminder || (m.MaterialName != "") != (input.Material != nil) {
 				apiError(w, 409, "id_conflict")
 				return
+			}
+			if input.Material != nil {
+				old, e := s.material(bot.ID, sessionID, m.ID)
+				if sourceError(w, e) {
+					return
+				}
+				if old.chatMaterial != *input.Material {
+					apiError(w, 409, "id_conflict")
+					return
+				}
 			}
 			writeJSON(w, 200, s.visibleMessage(m))
 			return
@@ -587,9 +619,56 @@ func (s *chatStore) createMessage(w http.ResponseWriter, r *http.Request) {
 		}
 		now := nowStamp()
 		message := Message{ID: input.ID, BotID: bot.ID, SessionID: sessionID, Content: input.Content, CreatedAt: now}
+		if input.QuoteID != "" {
+			src, e := s.source(bot.ID, sessionID, input.QuoteID)
+			if sourceError(w, e) {
+				return
+			}
+			message.QuoteID = input.QuoteID
+			message.QuoteCreated = src.CreatedAt
+		}
+		if input.Reminder {
+			message.ReminderPlanID = reminderID(bot.ID, sessionID, input.ID, now)
+		}
+		var stored savedMaterial
+		if m := input.Material; m != nil {
+			if m.ModelID != bot.ModelID {
+				apiError(w, 409, "material_model_changed")
+				return
+			}
+			provider, vision, dest := model.Resolve(s.provider, bot.ModelID)
+			if provider == nil {
+				missingRoleModel(w, bot)
+				return
+			}
+			if m.DestinationID == "" || m.DestinationID != model.PreviewID(provider, dest) {
+				apiError(w, 409, "material_model_changed")
+				return
+			}
+			if !vision && m.Mime != "text/plain" {
+				apiError(w, 409, "vision_not_supported")
+				return
+			}
+			var count int
+			if e := s.QueryRow("SELECT count(*) FROM records WHERE kind='material'").Scan(&count); e != nil {
+				apiError(w, 503, "storage_unavailable")
+				return
+			}
+			if count >= maxAccountMaterials {
+				apiError(w, 409, "material_limit")
+				return
+			}
+			message.MaterialName = m.Name
+			stored = savedMaterial{*m, bot.ID, sessionID, input.ID, dest}
+		}
 		status, code := 500, "storage_failed"
 		if e := s.writeTurn(bot.ID, sessionID, now, func(tx *sql.Tx) error {
-			if text, ok := rememberCommand(message.Content); ok {
+			if input.Material != nil {
+				if e := putRow(tx, "material", stored); e != nil {
+					return e
+				}
+			}
+			if text, ok := rememberCommand(message.Content); ok && input.Material == nil && input.QuoteID == "" && !input.Reminder {
 				_, ms, mc := createMemory(tx, bot.ID, commandMemoryID(message.ID), text)
 				if mc != "" {
 					status, code = ms, mc
@@ -604,7 +683,9 @@ func (s *chatStore) createMessage(w http.ResponseWriter, r *http.Request) {
 			apiError(w, status, code)
 			return
 		}
-		s.armAutoMemoryLocked(message)
+		if input.Material == nil && input.QuoteID == "" && !input.Reminder {
+			s.armAutoMemoryLocked(message)
+		}
 		writeJSON(w, 201, message)
 	}); code != "" {
 		apiError(w, status, code)
@@ -734,7 +815,7 @@ func (s *chatStore) deleteMessage(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if e := s.writeTurn(bot.ID, sessionID, nowStamp(), func(tx *sql.Tx) error {
-			_, e := tx.Exec("DELETE FROM records WHERE kind='message' AND bot=? AND session=? AND id=?", bot.ID, sessionID, id)
+			_, e := tx.Exec("DELETE FROM records WHERE kind IN ('message','material') AND bot=? AND session=? AND id=?", bot.ID, sessionID, id)
 			return e
 		}); e != nil {
 			apiError(w, 500, "storage_failed")
@@ -770,6 +851,9 @@ func (s *chatStore) clearMessages(w http.ResponseWriter, r *http.Request) {
 		var count int64
 		if anyRows {
 			if e := s.writeTurn(bot.ID, sessionID, nowStamp(), func(tx *sql.Tx) error {
+				if _, e := tx.Exec("DELETE FROM records WHERE kind='material' AND bot=? AND session=?", bot.ID, sessionID); e != nil {
+					return e
+				}
 				r, e := tx.Exec("DELETE FROM records WHERE kind='message' AND bot=? AND session=?", bot.ID, sessionID)
 				if e == nil {
 					count, e = r.RowsAffected()

@@ -18,7 +18,8 @@ enum class BotAvatar(val wire: String) {
     ABU("abu"), LEAF("leaf"), FLAME("flame"), WAVE("wave"), FLUFF("fluff");
 }
 
-data class Bot(val id: String, val name: String, val instructions: String, val avatar: BotAvatar, val revision: Long)
+data class Bot(val id: String, val name: String, val instructions: String, val avatar: BotAvatar, val revision: Long, val modelId: String = "")
+data class RoleModel(val id:String, val name:String, val vision:Boolean, val destinationId:String = "")
 class BotsException(val code: String, val statusCode: Int? = null) : Exception(code)
 
 /** Uses the existing redirect-disabled HTTP client; its lifecycle belongs to the caller. */
@@ -40,7 +41,19 @@ class BotsClient(
         }
     }
 
-    suspend fun create(token: String, id: String, name: String, instructions: String, avatar: BotAvatar): Bot {
+    suspend fun models(token:String): List<RoleModel> = request(token,HttpMethod.Get,"/models") { root ->
+        val rows=root.getValue("models").jsonArray
+        require(rows.size <= 17)
+        rows.map { row ->
+            val o=row.jsonObject
+            o.exact("id","name","vision","destinationId")
+            RoleModel(o.string("id").also { if(it.isNotEmpty()) validateBotId(it) },o.string("name").also { require(it.isNotBlank()) },
+                o.getValue("vision").jsonPrimitive.let { require(!it.isString); it.boolean },
+                o.string("destinationId").also { require(it.length <= 128) })
+        }.also { require(it.distinctBy { m -> m.id }.size==it.size) }
+    }
+
+    suspend fun create(token: String, id: String, name: String, instructions: String, avatar: BotAvatar, modelId:String=""): Bot {
         validateBotId(id)
         require(validBotText(name, instructions))
         val body = buildJsonObject {
@@ -48,6 +61,7 @@ class BotsClient(
             put("name", name)
             put("instructions", instructions)
             put("avatar", avatar.wire)
+            if(modelId.isNotEmpty()) put("modelId",validateBotId(modelId))
         }
         return request(token, HttpMethod.Post, "", body) { parseBot(it).also { b -> require(b.id == id) } }
     }
@@ -61,6 +75,7 @@ class BotsClient(
             put("instructions", bot.instructions)
             put("avatar", bot.avatar.wire)
             put("revision", bot.revision)
+            if(bot.modelId.isNotEmpty()) put("modelId",validateBotId(bot.modelId))
         }
         return request(token, HttpMethod.Put, "/${bot.id}", body) {
             parseBot(it).also { b ->
@@ -92,6 +107,7 @@ class BotsClient(
             this.method = method
             expectSuccess = false
             bearerAuth(token)
+            header("Abu-Chat-Workflows","1")
             if (body != null) {
                 contentType(ContentType.Application.Json)
                 setBody(body.toString())
@@ -122,7 +138,7 @@ class BotsClient(
     }
 
     private fun parseBot(value: JsonObject): Bot {
-        value.exact("id", "name", "instructions", "avatar", "revision")
+        if ("modelId" in value) value.exact("id","name","instructions","avatar","revision","modelId") else value.exact("id", "name", "instructions", "avatar", "revision")
         val revision = value.getValue("revision").jsonPrimitive
         require(!revision.isString && revision.content.all { it in '0'..'9' })
         val number = requireNotNull(revision.longOrNull)
@@ -131,12 +147,12 @@ class BotsClient(
         val instructions = value.string("instructions")
         val avatar = BotAvatar.entries.first { it.wire == value.string("avatar") }
         require(number in 1..maxRevision && validBotText(name, instructions))
-        return Bot(id, name, instructions, avatar, number)
+        return Bot(id, name, instructions, avatar, number,value["modelId"]?.let { validateBotId(value.string("modelId")) } ?: "")
     }
 
     private companion object {
         const val maxRevision = (1L shl 53) - 1
-        val serverErrors = setOf("invalid_bot", "unauthorized", "bot_not_found", "id_conflict", "bot_limit",
+        val serverErrors = setOf("model_unavailable","invalid_bot", "unauthorized", "bot_not_found", "id_conflict", "bot_limit",
             "revision_conflict", "body_too_large", "storage_unavailable", "invalid_bot_id",
             "cannot_delete_default_bot", "bot_busy", "bot_in_use")
     }

@@ -338,3 +338,29 @@ func (s *TaskAPI) updatePlan(w http.ResponseWriter, r *http.Request) {
 func isPlanPath(path string) bool {
 	return path == "/api/task-plans" || strings.HasPrefix(path, "/api/task-plans/")
 }
+
+// A deleted receipt remains distinguishable from an unknown create, including after restart.
+func (s *TaskAPI) getPlan(w http.ResponseWriter, r *http.Request) {
+	q, ok := planQuery(r, "botId")
+	id := r.PathValue("id")
+	if !ok || !taskIDPattern.MatchString(id) {
+		apiError(w, 400, "invalid_plan")
+		return
+	}
+	s.withPlanBot(w, q.Get("botId"), func(b Bot, w http.ResponseWriter) {
+		p, e := readOne[taskPlan](s, "kind='plan' AND bot=? AND session='' AND id=?", b.ID, id)
+		if errors.Is(e, sql.ErrNoRows) {
+			apiError(w, 404, "plan_not_found")
+			return
+		}
+		if e != nil {
+			apiError(w, 503, "storage_unavailable")
+			return
+		}
+		if p.Status == "deleted" {
+			apiError(w, 410, "plan_deleted")
+			return
+		}
+		writeJSON(w, 200, map[string]any{"plan": p})
+	})
+}

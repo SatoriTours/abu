@@ -7,9 +7,15 @@ import kotlinx.coroutines.ensureActive
 import local.abu.data.Bot
 import local.abu.data.BotAvatar
 import local.abu.data.BotsException
+import local.abu.data.RoleModel
 import java.util.UUID
 
-internal data class BotFields(val name: String = "", val instructions: String = "", val avatar: BotAvatar = BotAvatar.ABU) {
+internal data class BotFields(
+    val name: String = "",
+    val instructions: String = "",
+    val avatar: BotAvatar = BotAvatar.ABU,
+    val modelId: String = "",
+) {
     val valid get() = name.length <= 80 && instructions.length <= 8000 &&
         name.codePointCount(0, name.length) in 1..40 && instructions.codePointCount(0, instructions.length) <= 4000 &&
         name.codePoints().noneMatch { it in 0xd800..0xdfff } &&
@@ -17,7 +23,7 @@ internal data class BotFields(val name: String = "", val instructions: String = 
         name.codePoints().anyMatch {
             (!Character.isWhitespace(it) && !Character.isSpaceChar(it) && it != 0x85) || it in 0x1c..0x1f
         }
-    fun asBot(id: String, revision: Long) = Bot(id,name,instructions,avatar,revision)
+    fun asBot(id: String, revision: Long) = Bot(id, name, instructions, avatar, revision, modelId)
 }
 
 internal class BotsState(
@@ -26,9 +32,18 @@ internal class BotsState(
     private val update: suspend (String, Bot) -> Bot,
     private val newId: () -> String = { UUID.randomUUID().toString() },
     private val delete: suspend (String, String) -> Unit = { _, _ -> throw BotsException("http_error") },
+    private val loadModels: suspend (String) -> List<RoleModel> = { emptyList() },
     private val onUnauthorized: (String) -> Unit = {},
 ) {
     var bots by mutableStateOf(emptyList<Bot>())
+        private set
+    var models by mutableStateOf(emptyList<RoleModel>())
+        private set
+    var modelsLoaded by mutableStateOf(false)
+        private set
+    var modelsLoading by mutableStateOf(false)
+        private set
+    var modelsError by mutableStateOf<String?>(null)
         private set
     var loaded by mutableStateOf(false)
         private set
@@ -73,14 +88,66 @@ internal class BotsState(
     private fun resetSessionState() {
         generation++
         bots = emptyList()
+        models = emptyList()
+        modelsLoaded = false
+        modelsLoading = false
+        modelsError = null
         loaded = false
         busy = false
         resetEditor()
     }
 
-    suspend fun refresh() = request { token, apply ->
-        val list = load(token)
-        apply { bots = list; loaded = true }
+    fun modelFor(modelId: String): RoleModel? = models.firstOrNull { it.id == modelId }
+
+    fun isModelUnavailable(modelId: String): Boolean =
+        modelsLoaded && modelId.isNotEmpty() && models.none { it.id == modelId }
+
+    fun modelDisplayName(modelId: String): String {
+        val found = modelFor(modelId)
+        if (found != null) return found.name
+        return if (modelId.isEmpty()) "跟随默认配置" else "已不可用（$modelId）"
+    }
+
+    suspend fun refreshModels() {
+        if (!hasToken || modelsLoading) return
+        val session = generation
+        val currentToken = activeToken
+        modelsLoading = true
+        modelsError = null
+        try {
+            val catalog = loadModels(currentToken)
+            currentCoroutineContext().ensureActive()
+            if (session == generation) {
+                models = catalog
+                modelsLoaded = true
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            currentCoroutineContext().ensureActive()
+            if (session == generation) {
+                val apiError = e as? BotsException
+                val unauthorized = apiError?.code == "unauthorized" || apiError?.statusCode == 401
+                if (unauthorized) {
+                    modelsError = "登录已失效，请重新登录。"
+                    onUnauthorized(currentToken)
+                } else {
+                    modelsError = "无法读取可选模型目录，可稍后刷新重试。"
+                }
+            }
+        } finally {
+            if (session == generation) modelsLoading = false
+        }
+    }
+
+    suspend fun refresh() {
+        request { token, apply ->
+            val list = load(token)
+            apply { bots = list; loaded = true }
+        }
+        if (loaded && !modelsLoaded) {
+            refreshModels()
+        }
     }
 
     fun startCreate() {
@@ -200,6 +267,7 @@ internal class BotsState(
                     "bot_busy" -> "该角色正在生成回复或有排队/执行中的任务，请稍后再删除。"
                     "bot_in_use" -> "该角色关联了已生成的小程序记录，暂不能删除。"
                     "bot_not_found" -> "角色已不存在，请刷新列表。"
+                    "model_unavailable" -> "所选模型已不可用，请刷新模型目录后重新选择。"
                     "invalid_bot", "invalid_bot_id", "body_too_large" -> "角色内容不符合限制。"
                     else -> "角色请求未确认，请检查连接后重试。"
                 }
@@ -213,4 +281,4 @@ internal class BotsState(
     }
 }
 
-private fun Bot.toFields() = BotFields(name,instructions,avatar)
+private fun Bot.toFields() = BotFields(name, instructions, avatar, modelId)
