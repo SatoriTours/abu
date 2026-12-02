@@ -26,7 +26,7 @@ data class TaskRecord(
 )
 
 data class TaskDetail(val task: TaskRecord, val modelConfigured: Boolean, val storageAvailable: Boolean)
-data class TaskList(val tasks: List<TaskRecord>, val modelConfigured: Boolean, val storageAvailable: Boolean)
+data class TaskList(val tasks: List<TaskRecord>, val modelConfigured: Boolean, val storageAvailable: Boolean, val nextBefore: String? = null)
 
 class TaskException(val code: String, val statusCode: Int? = null) : Exception(code)
 
@@ -53,13 +53,17 @@ class TaskClient(
         return fetch(token, HttpMethod.Post, "", detailLimit, payload) { parseDetail(it, scope) }
     }
 
-    suspend fun list(token: String, botId: String? = null): TaskList {
+    suspend fun list(token: String, botId: String? = null): TaskList = listPage(token, botId, null)
+
+    suspend fun listPage(token: String, botId: String?, before: String?): TaskList {
         val scope = botId?.let(::validateBotId) ?: DEFAULT_BOT_ID
-        return fetch(token, HttpMethod.Get, "", listLimit, queryBot = botId) { parseList(it, scope) }
+        return fetch(token, HttpMethod.Get, "", listLimit, queryBot = botId, before = before) { parseList(it, scope) }
     }
 
-    suspend fun listAll(token: String): TaskList =
-        fetch(token, HttpMethod.Get, "", listLimit, allBots = true) { parseList(it, null) }
+    suspend fun listAll(token: String): TaskList = listAllPage(token, null)
+
+    suspend fun listAllPage(token: String, before: String?): TaskList =
+        fetch(token, HttpMethod.Get, "", listLimit, allBots = true, before = before) { parseList(it, null) }
 
     suspend fun detail(token: String, id: String, botId: String? = null): TaskDetail {
         val scope = botId?.let(::validateBotId) ?: DEFAULT_BOT_ID
@@ -79,6 +83,7 @@ class TaskClient(
         payload: String? = null,
         queryBot: String? = null,
         allBots: Boolean = false,
+        before: String? = null,
         parse: (JsonObject) -> T,
     ): T = try {
         client.prepareRequest(endpoint() + path) {
@@ -86,6 +91,7 @@ class TaskClient(
             expectSuccess = false
             bearerAuth(token)
             if (queryBot != null) parameter("botId", queryBot)
+            if (before != null) parameter("before", validateCursor(before))
             if (allBots) parameter("allBots", "true")
             accept(ContentType.Application.Json)
             if (payload != null) {
@@ -131,7 +137,8 @@ class TaskClient(
     private fun parseList(root: JsonObject, scope: String?): TaskList {
         val tasks = root.getValue("tasks").jsonArray
         require(tasks.size <= 200)
-        return TaskList(tasks.map { parseRecord(it.jsonObject, scope) }, root.flag("modelConfigured"), root.flag("storageAvailable"))
+        val cursor = root["nextBefore"]?.let { validateCursor(root.text("nextBefore")) }
+        return TaskList(tasks.map { parseRecord(it.jsonObject, scope) }, root.flag("modelConfigured"), root.flag("storageAvailable"), cursor)
     }
 
     private fun parseRecord(task: JsonObject, scope: String?): TaskRecord {
@@ -147,6 +154,8 @@ class TaskClient(
 
     private fun JsonObject.flag(key: String): Boolean =
         getValue(key).jsonPrimitive.let { require(!it.isString); it.boolean }
+
+    private fun validateCursor(value: String) = value.also { require(it.toLongOrNull()?.let { n -> n > 0 && n.toString() == value } == true) }
 
     private fun validateId(id: String): String = id.also { require(idPattern.matches(it)) { "Invalid task id" } }
 

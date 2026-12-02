@@ -114,9 +114,7 @@ func TestStorageFailureDoesNotAppearSaved(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err = os.Mkdir(path, 0700); err != nil {
-		t.Fatal(err)
-	}
+	queryOnly(t, h.(*chatHandler).store.rowStore, true)
 	if w := request(h, "POST", `{"id":"one","content":"hello"}`, testToken); w.Code != 500 {
 		t.Fatalf("status=%d", w.Code)
 	}
@@ -216,12 +214,7 @@ func TestDeleteStorageFailureKeepsMemory(t *testing.T) {
 		t.Fatal(err)
 	}
 	request(h, "POST", `{"id":"one","content":"hello"}`, testToken)
-	if err = os.Remove(path); err != nil {
-		t.Fatal(err)
-	}
-	if err = os.Mkdir(path, 0700); err != nil {
-		t.Fatal(err)
-	}
+	queryOnly(t, h.(*chatHandler).store.rowStore, true)
 	if w := deleteRequest(h, "/api/chat/messages/one", testToken); w.Code != 500 ||
 		!strings.Contains(w.Body.String(), "storage_failed") {
 		t.Fatalf("status=%d body=%s", w.Code, w.Body.String())

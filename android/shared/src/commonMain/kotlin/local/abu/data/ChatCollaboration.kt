@@ -3,7 +3,11 @@ package local.abu.data
 import io.ktor.http.HttpMethod
 import kotlinx.serialization.json.*
 
-data class BotMemory(val id: String, val botId: String, val text: String, val shared: Boolean, val revision: Long)
+data class BotMemory(
+    val id: String, val botId: String, val text: String, val shared: Boolean, val revision: Long,
+    val source: String = "manual",
+)
+data class AutoMemoryState(val botId: String, val enabled: Boolean, val revision: Long, val atCapacity: Boolean)
 data class CollaborationStep(val fromBotId: String, val toBotId: String, val instruction: String)
 data class CollaborationRun(
     val id: String, val botId: String, val sessionId: String, val task: String, val status: String,
@@ -11,7 +15,7 @@ data class CollaborationRun(
 )
 data class CollaborationState(
     val botId: String, val sessionId: String, val enabled: Boolean, val revision: Long, val runs: List<CollaborationRun>,
-)
+) { val nextBefore: String? get() = if (runs.size == 32) runs.first().id else null }
 
 private const val maxVersion = 9007199254740991L
 private fun validText(text: String, limit: Int) = text.isNotBlank() && botCodePoints(text) in 1..limit
@@ -30,9 +34,15 @@ private fun payload(botId: String, sessionId: String, fields: JsonObjectBuilder.
 }
 
 private fun JsonObject.memory(bot: String): BotMemory {
-    exact("id","botId","text","shared","revision")
+    val source = if ("source" in this) {
+        exact("id", "botId", "text", "shared", "revision", "source")
+        string("source").also { require(it == "manual" || it == "automatic") }
+    } else {
+        exact("id", "botId", "text", "shared", "revision")
+        "manual"
+    }
     require(string("botId") == bot && validText(string("text"), 512) && revision() > 0)
-    return BotMemory(validateBotId(string("id")), bot, string("text"), flag("shared"), revision())
+    return BotMemory(validateBotId(string("id")), bot, string("text"), flag("shared"), revision(), source)
 }
 
 suspend fun ChatClient.listMemories(token: String, botId: String): List<BotMemory> =
@@ -47,7 +57,7 @@ suspend fun ChatClient.createMemory(token: String, botId: String, id: String, te
     require(validText(text, 512))
     val body = buildJsonObject { put("botId",validateBotId(botId)); put("id",validateBotId(id)); put("text",text) }
     return request(token,HttpMethod.Post,"memories",body,acceptCreated=true) {
-        it.memory(botId).also { m -> require(m.id == id && (m.revision > 1 || (m.text == text && !m.shared))) }
+        it.memory(botId).also { m -> require(m.id == id && m.source == "manual" && (m.revision > 1 || (m.text == text && !m.shared))) }
     }
 }
 suspend fun ChatClient.updateMemory(token: String, memory: BotMemory): BotMemory {
@@ -66,6 +76,32 @@ suspend fun ChatClient.deleteMemory(token: String, memory: BotMemory) {
     request(token,HttpMethod.Delete,"memories/"+validateBotId(memory.id),body) {
         it.exact("deleted","id")
         require(it.flag("deleted") && it.string("id")==memory.id)
+    }
+}
+
+private fun JsonObject.autoMemoryState(botId: String): AutoMemoryState {
+    exact("botId", "enabled", "revision", "atCapacity")
+    val revision = revision()
+    val enabled = flag("enabled")
+    require(string("botId") == botId && enabled == (revision % 2L == 1L))
+    return AutoMemoryState(botId, enabled, revision, flag("atCapacity"))
+}
+
+suspend fun ChatClient.autoMemory(token: String, botId: String): AutoMemoryState =
+    request(token, HttpMethod.Get, "memory-settings", query = listOf("botId" to validateBotId(botId))) {
+        it.autoMemoryState(botId)
+    }
+
+suspend fun ChatClient.setAutoMemory(token: String, botId: String, enabled: Boolean, revision: Long): AutoMemoryState {
+    require(revision in 0..maxVersion)
+    val body = buildJsonObject {
+        put("botId", validateBotId(botId))
+        put("enabled", enabled)
+        put("revision", revision)
+    }
+    val expected = if (enabled == (revision % 2L == 1L)) revision else revision + 1
+    return request(token, HttpMethod.Put, "memory-settings", body) {
+        it.autoMemoryState(botId).also { state -> require(state.enabled == enabled && state.revision == expected) }
     }
 }
 
@@ -104,8 +140,8 @@ private fun JsonObject.state(bot: String, session: String): CollaborationState {
     require(runs.distinctBy { it.id }.size==runs.size)
     return CollaborationState(bot,session,flag("enabled"),revision(),runs)
 }
-suspend fun ChatClient.collaboration(token: String, botId: String, sessionId: String): CollaborationState =
-    request(token,HttpMethod.Get,"collaboration",query=scope(botId,sessionId),limit=2*1024*1024L) { it.state(botId,sessionId) }
+suspend fun ChatClient.collaboration(token: String, botId: String, sessionId: String, before: String? = null): CollaborationState =
+    request(token,HttpMethod.Get,"collaboration",query=scope(botId,sessionId) + listOfNotNull(before?.let { "before" to validateBotId(it) }),limit=2*1024*1024L) { it.state(botId,sessionId) }
 
 suspend fun ChatClient.setCollaboration(
     token: String, botId: String, sessionId: String, enabled: Boolean, revision: Long,

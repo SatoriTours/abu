@@ -61,6 +61,28 @@ internal class PendingSendStore(root: File, server: String, username: String, to
         if (!File(directory, digest(bot)).deleteRecursively()) throw IOException("Cannot remove pending records")
     }
 
+    fun clearAll() {
+        directory.deleteRecursively()
+    }
+
     private fun digest(value: String) = MessageDigest.getInstance("SHA-256")
         .digest(value.toByteArray(Charsets.UTF_8)).joinToString("") { "%02x".format(it) }
+}
+
+/**
+ * Removes locatable per-identity pending chat, memory, and collaboration directories under
+ * `noBackupFilesDir` without touching any other user's or server's local records.
+ */
+internal fun purgeAccountPendingStores(
+    noBackupFilesDir: File,
+    serverUrl: String,
+    username: String,
+    token: String,
+) {
+    if (serverUrl.isBlank() || (username.isBlank() && token.isBlank())) return
+    listOf("chat-pending", "memory-pending", "collaboration-pending").forEach { dirName ->
+        runCatching {
+            PendingSendStore(noBackupFilesDir.resolve(dirName), serverUrl, username, token).clearAll()
+        }
+    }
 }

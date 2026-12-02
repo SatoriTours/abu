@@ -128,7 +128,7 @@ type Generated struct {
 	mu       sync.Mutex
 	path     string
 	bots     *Bots
-	state    genState
+	db       *rowStore
 	broken   bool
 	worker   *TaskAPI
 	activeID string
@@ -146,11 +146,17 @@ type Generated struct {
 }
 
 func NewGenerated(path, token string, bots *Bots) *Generated {
-	g := &Generated{path: path, bots: bots, tokens: appsAPI{now: time.Now}, state: genState{[]genApp{}, []genJob{}},
+	g := &Generated{path: path, bots: bots, tokens: appsAPI{now: time.Now},
 		watch: make(chan struct{}), phases: map[string]genPhase{},
 		progressLifetime: genProgressLifetime, progressWrite: genProgressWrite}
 	_, err := rand.Read(g.tokens.key[:])
-	if err != nil || !g.load() {
+	if err == nil {
+		err = g.openStore()
+	}
+	if err != nil {
+		if g.db != nil {
+			g.db.Close()
+		}
 		g.fail()
 	}
 	if bots != nil {
@@ -180,87 +186,116 @@ func NewGenerated(path, token string, bots *Bots) *Generated {
 	return g
 }
 
-func (g *Generated) load() bool {
+func (g *Generated) readLegacy() (genState, error) {
 	info, err := os.Lstat(g.path)
 	if errors.Is(err, os.ErrNotExist) {
-		return true
+		return genState{[]genApp{}, []genJob{}}, nil
 	}
 	if err != nil || !info.Mode().IsRegular() || info.Size() > genStoreLimit {
-		return false
+		return genState{}, errors.New("invalid generated snapshot")
 	}
 	f, err := os.Open(g.path)
 	if err != nil {
-		return false
+		return genState{}, errors.New("invalid generated snapshot")
 	}
 	defer f.Close()
 	raw, err := io.ReadAll(io.LimitReader(f, genStoreLimit+1))
 	var s genState
 	if err != nil || len(raw) > genStoreLimit || !validRoleJSON(raw) || json.Unmarshal(raw, &s) != nil {
-		return false
+		return genState{}, errors.New("invalid generated snapshot")
 	}
 	canonical, err := json.Marshal(s)
 	// The snapshot is written by this process only. Reject unknown/duplicate or noncanonical fields.
 	if err != nil || !bytes.Equal(raw, append(canonical, '\n')) || !g.validState(s) {
-		return false
+		return genState{}, errors.New("invalid generated snapshot")
 	}
-	g.state = s
-	changed := false
-	for i, j := range s.Jobs {
-		if j.Status == "running" {
-			s.Jobs[i].Status, s.Jobs[i].Error = "interrupted", "interrupted"
-			changed = true
-		}
-	}
-	return !changed || g.save(s) == ""
+	return s, nil
 }
 
+// Apply the same payload/receipt restrictions during import and when reading
+// one SQLite job, without decoding other jobs or their packages.
+func (j genJob) validRecord() bool {
+	if !taskIDPattern.MatchString(j.BotID) || !taskIDPattern.MatchString(j.ID) || !generatedID.MatchString(j.AppID) ||
+		!validTaskText(j.Request) || !validBotInstructions(j.Instructions) {
+		return false
+	}
+	switch j.Kind {
+	case "draft":
+		if !validGenName(j.Name) || j.BaseVersion < 0 || j.BaseVersion > genMaxVersions ||
+
+			j.InputDocument != nil || j.Proposal != nil {
+			return false
+		}
+	case "proposal":
+		if !validGeneratedDocument(j.InputDocument) || j.BaseRevision < 0 ||
+			j.BaseRevision > todoMaxRevision || j.Bundle != nil || j.Publication != nil {
+			return false
+		}
+	default:
+		return false
+	}
+	switch j.Status {
+	case "queued", "running", "cancelled":
+		if j.Error != "" || j.Bundle != nil || j.Proposal != nil || j.Publication != nil {
+			return false
+		}
+	case "failed", "interrupted":
+		if j.Error == "" || j.Bundle != nil || j.Proposal != nil || j.Publication != nil {
+			return false
+		}
+	case "ready":
+		if j.Error != "" || (j.Kind == "draft" && (j.Bundle == nil || !j.Bundle.valid())) ||
+			(j.Kind == "proposal" && !validGeneratedDocument(j.Proposal)) {
+			return false
+		}
+	default:
+		return false
+	}
+
+	if p := j.Publication; p != nil {
+		if j.Bundle == nil || p.Result.AppID != j.AppID || p.Result.Version < 1 || p.Result.Version > genMaxVersions || p.ExpectedVersion != j.BaseVersion || p.Result.Revision != p.ExpectedRevision+1 || p.Hash != j.Bundle.manifest(j.AppID, 0).Hash {
+			return false
+		}
+	}
+	return true
+}
+
+func (a genApp) validRecord() bool { return a.Data.valid() && a.validMetadata() }
+
+func (a genApp) validMetadata() bool {
+	if !generatedID.MatchString(a.ID) || a.Revision < 1 || a.Revision > todoMaxRevision ||
+		len(a.Versions) > genMaxVersions || a.Active < 1 || a.Active > len(a.Versions) {
+		return false
+	}
+	if a.Activation != nil {
+		r := a.Activation.Result
+		if !taskIDPattern.MatchString(a.Activation.ID) || r.AppID != a.ID || r.Version != a.Activation.Version ||
+			(r.Version < 1 || r.Version > len(a.Versions)) || r.Revision != a.Activation.ExpectedRevision+1 || r.Revision > a.Revision {
+			return false
+		}
+	}
+	return true
+}
 func (g *Generated) validState(s genState) bool {
 	if s.Apps == nil || len(s.Apps) > genMaxApps || s.Jobs == nil || len(s.Jobs) > genMaxJobs {
 		return false
 	}
 	for i, j := range s.Jobs {
-		if s.job(j.ID) != i || !taskIDPattern.MatchString(j.ID) || !generatedID.MatchString(j.AppID) ||
-			!validTaskText(j.Request) || !validBotInstructions(j.Instructions) {
+		if s.job(j.ID) != i || !j.validRecord() {
 			return false
 		}
 		if _, ok := g.bots.lookup(j.BotID); !ok {
 			return false
 		}
-		switch j.Kind {
-		case "draft":
-			if !validGenName(j.Name) || j.BaseVersion < 0 || j.BaseVersion > genMaxVersions ||
-				(j.BaseVersion > 0 && (s.app(j.AppID) < 0 || s.version(s.Apps[s.app(j.AppID)], j.BaseVersion) == nil)) ||
-				j.InputDocument != nil || j.Proposal != nil {
-				return false
-			}
-		case "proposal":
-			if s.app(j.AppID) < 0 || !validGeneratedDocument(j.InputDocument) || j.BaseRevision < 0 ||
-				j.BaseRevision > todoMaxRevision || j.Bundle != nil || j.Publication != nil {
-				return false
-			}
-		default:
+		if j.Kind == "proposal" && s.app(j.AppID) < 0 {
 			return false
 		}
-		switch j.Status {
-		case "queued", "running", "cancelled":
-			if j.Error != "" || j.Bundle != nil || j.Proposal != nil || j.Publication != nil {
-				return false
-			}
-		case "failed", "interrupted":
-			if j.Error == "" || j.Bundle != nil || j.Proposal != nil || j.Publication != nil {
-				return false
-			}
-		case "ready":
-			if j.Error != "" || (j.Kind == "draft" && (j.Bundle == nil || !j.Bundle.valid())) ||
-				(j.Kind == "proposal" && !validGeneratedDocument(j.Proposal)) {
-				return false
-			}
-		default:
+		if j.Kind == "draft" && j.BaseVersion > 0 && (s.app(j.AppID) < 0 || s.version(s.Apps[s.app(j.AppID)], j.BaseVersion) == nil) {
 			return false
 		}
 		if j.Publication != nil {
 			idx := s.app(j.AppID)
-			if idx < 0 || j.Bundle == nil || j.Publication.Hash != j.Bundle.manifest(j.AppID, 0).Hash {
+			if idx < 0 {
 				return false
 			}
 			v := j.Publication.Result.Version
@@ -270,16 +305,8 @@ func (g *Generated) validState(s genState) bool {
 		}
 	}
 	for i, a := range s.Apps {
-		if s.app(a.ID) != i || !generatedID.MatchString(a.ID) || a.Revision < 1 || a.Revision > todoMaxRevision ||
-			len(a.Versions) > genMaxVersions || a.Active < 1 || a.Active > len(a.Versions) || !a.Data.valid() {
+		if s.app(a.ID) != i || !a.validRecord() {
 			return false
-		}
-		if a.Activation != nil {
-			r := a.Activation.Result
-			if !taskIDPattern.MatchString(a.Activation.ID) || r.AppID != a.ID || r.Version != a.Activation.Version ||
-				s.version(a, r.Version) == nil || r.Revision != a.Activation.ExpectedRevision+1 || r.Revision > a.Revision {
-				return false
-			}
 		}
 		for v := range a.Versions {
 			j := s.version(a, v+1)
@@ -294,32 +321,6 @@ func (g *Generated) validState(s genState) bool {
 	return true
 }
 
-func (g *Generated) save(s genState) string {
-	raw, err := json.Marshal(s)
-	if err != nil {
-		g.fail()
-		return "storage_unavailable"
-	}
-	// Reserve the few bytes needed for every queued/running job to reach a terminal state,
-	// even when a generated result does not fit on disk.
-	pending := 0
-	for _, j := range s.Jobs {
-		if j.Status == "queued" || j.Status == "running" {
-			pending++
-		}
-	}
-	if len(raw)+1+pending*128 > genStoreLimit {
-		return "generated_storage_limit"
-	}
-	// Persist the result and ready status together, before exposing either.
-	if saveJSONSnapshot(g.path, ".generated-*", json.RawMessage(raw)) != nil {
-		g.fail()
-		return "storage_unavailable"
-	}
-	g.state = s
-	return ""
-}
-
 func (g *Generated) fail() {
 	if g.broken {
 		return
@@ -332,13 +333,6 @@ func (g *Generated) fail() {
 	log.Print("generated application storage unavailable; existing chat, tasks and built-in apps are unaffected")
 }
 
-func (g *Generated) setJob(index int, j genJob) string {
-	next := g.state
-	next.Jobs = slices.Clone(next.Jobs)
-	next.Jobs[index] = j
-	return g.save(next)
-}
-
 // runNext is called by the existing worker, never by a second worker or an HTTP request.
 func (g *Generated) runNext(parent context.Context, provider model.Completer, timeout, draftTimeout time.Duration) bool {
 	if g == nil || parent.Err() != nil {
@@ -349,14 +343,13 @@ func (g *Generated) runNext(parent context.Context, provider model.Completer, ti
 		g.mu.Unlock()
 		return false
 	}
-	i := slices.IndexFunc(g.state.Jobs, func(j genJob) bool { return j.Status == "queued" })
-	if i < 0 {
+	j, ok := g.readJob("SELECT payload FROM gen_jobs WHERE status='queued' ORDER BY seq LIMIT 1")
+	if !ok {
 		g.mu.Unlock()
 		return false
 	}
-	j := g.state.Jobs[i]
 	j.Status = "running"
-	if g.setJob(i, j) != "" {
+	if g.setJob(j) != "" {
 		g.mu.Unlock()
 		return false
 	}
@@ -364,7 +357,19 @@ func (g *Generated) runNext(parent context.Context, provider model.Completer, ti
 	g.notifyLocked()
 	var base *generatedBundle
 	if j.BaseVersion > 0 {
-		base = g.state.version(g.state.Apps[g.state.app(j.AppID)], j.BaseVersion).Bundle
+		a, ok := g.appByID(j.AppID)
+		if !ok {
+			g.fail()
+			g.mu.Unlock()
+			return false
+		}
+		prior, ok := g.version(a, j.BaseVersion)
+		if !ok {
+			g.fail()
+			g.mu.Unlock()
+			return false
+		}
+		base = prior.Bundle
 	}
 	if j.Kind == "draft" {
 		timeout = draftTimeout
@@ -407,7 +412,7 @@ func (g *Generated) runNext(parent context.Context, provider model.Completer, ti
 	if j.Kind == "draft" && err == nil {
 		// The complete reply is in hand; the same bytes still have to pass the strict parser.
 		g.mu.Lock()
-		if g.state.Jobs[i].Status == "running" {
+		if g.jobStatus(j.ID) == "running" {
 			if phase, ok := g.phases[j.ID]; ok {
 				phase.validating = true
 				g.phases[j.ID] = phase
@@ -449,7 +454,7 @@ func (g *Generated) runNext(parent context.Context, provider model.Completer, ti
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	g.activeID, g.cancel = "", nil
-	if g.broken || g.state.Jobs[i].Status != "running" {
+	if g.broken || g.jobStatus(j.ID) != "running" {
 		delete(g.phases, j.ID)
 		g.notifyLocked()
 		return true
@@ -457,9 +462,9 @@ func (g *Generated) runNext(parent context.Context, provider model.Completer, ti
 	if parent.Err() != nil {
 		j.Status, j.Error, j.Bundle, j.Proposal = "interrupted", "interrupted", nil, nil
 	}
-	if g.setJob(i, j) == "generated_storage_limit" {
+	if g.setJob(j) == "generated_storage_limit" {
 		j.Status, j.Error, j.Bundle, j.Proposal = "failed", "generated_storage_limit", nil, nil
-		if g.setJob(i, j) != "" {
+		if g.setJob(j) != "" {
 			g.fail()
 		}
 	}
@@ -531,13 +536,13 @@ func (g *Generated) progress(w http.ResponseWriter, r *http.Request) {
 		genUnavailable(w)
 		return
 	}
-	index := g.state.job(id)
-	if index < 0 {
+	var kind string
+	if e := g.db.QueryRow("SELECT kind FROM gen_jobs WHERE id=?", id).Scan(&kind); !g.found(e) {
+		g.missing(w)
 		g.mu.Unlock()
-		genMissing(w)
 		return
 	}
-	if g.state.Jobs[index].Kind != "draft" {
+	if kind != "draft" {
 		g.mu.Unlock()
 		apiError(w, 409, "progress_unavailable")
 		return
@@ -580,12 +585,12 @@ func (g *Generated) progress(w http.ResponseWriter, r *http.Request) {
 			g.mu.Unlock()
 			return
 		}
-		index := g.state.job(id)
-		if index < 0 {
+		status := g.jobStatus(id)
+		if status == "" {
 			g.mu.Unlock()
 			return
 		}
-		phase := g.phaseOf(g.state.Jobs[index])
+		phase := g.phaseOf(genJob{ID: id, Kind: "draft", Status: status})
 		changed := g.watch
 		g.mu.Unlock()
 		if phase != sent {
@@ -670,7 +675,12 @@ func (g *Generated) CheckBotDeletable(botID string) (int, string) {
 	if g.broken {
 		return 503, "storage_unavailable"
 	}
-	if slices.ContainsFunc(g.state.Jobs, func(j genJob) bool { return j.BotID == botID }) {
+	var owned bool
+	if e := g.db.QueryRow("SELECT EXISTS(SELECT 1 FROM gen_jobs WHERE bot=?)", botID).Scan(&owned); e != nil {
+		g.fail()
+		return 503, "storage_unavailable"
+	}
+	if owned {
 		return 409, "bot_in_use"
 	}
 	return 0, ""
@@ -696,7 +706,14 @@ func (g *Generated) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 func genBad(w http.ResponseWriter)         { apiError(w, 400, "invalid_generated_request") }
 func genUnavailable(w http.ResponseWriter) { apiError(w, 503, "storage_unavailable") }
-func genMissing(w http.ResponseWriter)     { apiError(w, 404, "generated_not_found") }
+func (g *Generated) missing(w http.ResponseWriter) {
+	if g.broken {
+		genUnavailable(w)
+	} else {
+		genMissing(w)
+	}
+}
+func genMissing(w http.ResponseWriter) { apiError(w, 404, "generated_not_found") }
 func genSaveError(w http.ResponseWriter, code string) {
 	if code == "generated_storage_limit" {
 		apiError(w, 409, code)
@@ -706,6 +723,9 @@ func genSaveError(w http.ResponseWriter, code string) {
 }
 
 func genPathOK(r *http.Request) bool {
+	if r.Method == "GET" && r.URL.EscapedPath() == "/api/app-drafts" && strings.HasPrefix(r.URL.RawQuery, "before=") {
+		return taskIDPattern.MatchString(strings.TrimPrefix(r.URL.RawQuery, "before="))
+	}
 	return canonicalAppRequest(r) && !strings.Contains(r.URL.Path, "//") &&
 		!slices.Contains(strings.Split(r.URL.Path, "/"), ".") && !slices.Contains(strings.Split(r.URL.Path, "/"), "..")
 }

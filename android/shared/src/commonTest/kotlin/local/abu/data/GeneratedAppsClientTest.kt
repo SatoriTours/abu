@@ -9,6 +9,40 @@ import kotlinx.serialization.json.jsonObject
 import kotlin.test.*
 
 class GeneratedAppsClientTest {
+    @Test fun olderJobsUseOneExplicitGetWithTheFirstIdOfAFullPage() = runBlocking {
+        var requests = 0
+        HttpClient(MockEngine { req ->
+            assertEquals(HttpMethod.Get, req.method)
+            assertEquals("Bearer account", req.headers[HttpHeaders.Authorization])
+            assertEquals("/api/app-drafts", req.url.encodedPath)
+            val rows = when (requests++) {
+                0 -> {
+                    assertTrue(req.url.parameters.isEmpty())
+                    (1..300).joinToString(",") {
+                        """{"id":"j$it","botId":"abu","appId":"gen-reader","kind":"draft","name":"n","status":"failed"}"""
+                    }
+                }
+                1 -> {
+                    assertEquals(listOf("j1"), req.url.parameters.getAll("before"))
+                    ""
+                }
+                else -> error("implicit request")
+            }
+            respond("""{"modelConfigured":false,"jobs":[$rows]}""")
+        }) { followRedirects = false }.use {
+            val client = GeneratedAppsClient(it)
+            val latest = client.jobs("account")
+            assertEquals(1, requests)
+            assertEquals("j1", latest.nextBefore)
+            assertEquals("j300", latest.jobs.last().id)
+            assertFailsWith<IllegalArgumentException> { client.jobsPage("account", "bad&scope=other") }
+            val last = client.jobsPage("account", latest.nextBefore)
+            assertTrue(last.jobs.isEmpty())
+            assertNull(last.nextBefore)
+            assertEquals(2, requests)
+        }
+    }
+
     @Test fun scopesPublicDataToNativeSessionAndClassifiesConflict() = runBlocking<Unit> {
         val root = "/api/generated-apps/gen-counter"
         HttpClient(MockEngine { req ->

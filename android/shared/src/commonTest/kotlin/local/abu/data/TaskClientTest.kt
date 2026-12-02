@@ -16,6 +16,28 @@ class TaskClientTest {
     private val task = """{"id":"stable_id","content":"hello","status":"queued","createdAt":"2026-11-21T00:00:00Z","updatedAt":"2026-11-21T00:00:00Z"}"""
     private fun response(record: String) = """{"task":$record,"modelConfigured":true,"storageAvailable":true}"""
 
+    @Test fun pagedHistoryKeepsScopeAndOnlyLoadsOnRequest() = runTest {
+        var requests = 0
+        HttpClient(MockEngine { req ->
+            assertEquals(HttpMethod.Get, req.method)
+            assertEquals("true", req.url.parameters["allBots"])
+            val extra = if (requests++ == 0) {
+                assertNull(req.url.parameters["before"])
+                ""","nextBefore":"2" """
+            } else {
+                assertEquals("2", req.url.parameters["before"])
+                ""
+            }
+            respond("""{"tasks":[$task],"modelConfigured":true,"storageAvailable":true$extra}""", headers=headers)
+        }) { followRedirects = false }.use { http ->
+            val c = TaskClient(http)
+            val page = c.listAll("token")
+            assertEquals(1, requests)
+            assertEquals("2",page.nextBefore)
+            assertNull(c.listAllPage("token",page.nextBefore).nextBefore)
+        }
+    }
+
     @Test fun usesFixedRoutesAndCallerAssignedIdForUnconfirmedSubmissions() = runTest {
         val methods = mutableListOf<Pair<HttpMethod, String>>()
         var submits = 0

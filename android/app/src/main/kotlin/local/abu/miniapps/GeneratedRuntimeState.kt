@@ -2,12 +2,14 @@ package local.abu.miniapps
 
 import java.io.File
 import java.io.IOException
+import java.util.UUID
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonObject
 import local.abu.data.*
 
@@ -24,9 +26,45 @@ internal data class GeneratedPageState(
     val online: Boolean,
     val pending: GeneratedPending?,
     val approval: GeneratedPortGate.Ticket?,
+    val offlineDraft: GeneratedOfflineDraft? = null,
 ) {
+    val workingDocument: JsonObject
+        get() = offlineDraft?.document ?: confirmed?.snapshot?.document ?: buildJsonObject {}
+
+    val hasOfflineConflict: Boolean
+        get() = offlineDraft != null && confirmed != null &&
+            (confirmed.snapshot.revision != offlineDraft.baseSnapshot.revision ||
+                confirmed.snapshot.document != offlineDraft.baseSnapshot.document)
+
+    val hasPendingConflict: Boolean
+        get() = pending?.conflict == true
+
+    val conflictBaseSnapshot: GeneratedSnapshot?
+        get() = offlineDraft?.baseSnapshot ?: pending?.takeIf { it.conflict }?.offlineOrigin?.baseSnapshot
+
+    val conflictCandidateDocument: JsonObject?
+        get() = offlineDraft?.document ?: pending?.takeIf { it.conflict }?.update?.document
+
+    val conflictEditCount: Int?
+        get() = offlineDraft?.editCount ?: pending?.takeIf { it.conflict }?.offlineOrigin?.editCount
+
+    val canResolveConflict: Boolean
+        get() = !page.ticket.preview &&
+            online &&
+            confirmed != null &&
+            approval == null &&
+            (hasOfflineConflict || hasPendingConflict)
+
+    val canEditOffline: Boolean
+        get() = !page.ticket.preview &&
+            !online &&
+            confirmed != null &&
+            pending == null &&
+            approval == null &&
+            confirmed.snapshot.revision < GENERATED_MAX_REVISION
+
     fun webState(error: String? = null): String = encodeGeneratedPageState(
-        confirmed?.snapshot ?: GeneratedSnapshot(0, buildJsonObject {}),
+        GeneratedSnapshot(confirmed?.snapshot?.revision ?: 0L, workingDocument),
         when {
             page.ticket.preview -> "preview"
             confirmed == null -> "unavailable"
@@ -36,6 +74,7 @@ internal data class GeneratedPageState(
         },
         confirmed?.millis,
         error,
+        localDraft = offlineDraft != null,
     )
 }
 
@@ -169,7 +208,7 @@ internal class GeneratedRuntimeState(
             verify(mark)
             val page = GeneratedOpenPage(bundle, GeneratedOrigin.published(appId, bundle.manifest.version), gate.attach(appId, preview = false), pageReads = online)
             // Start read-only. Network access is enabled only after reading a scoped live snapshot.
-            expose(GeneratedPageState(page, journal.timed, false, journal.pending, null))
+            expose(GeneratedPageState(page, journal.timed, false, journal.pending, null, journal.offlineDraft))
             if (online) {
                 try { refreshLocked(page, mark) }
                 catch (e: GeneratedAppsException) {
@@ -314,7 +353,14 @@ internal class GeneratedRuntimeState(
         val old = requirePage(page)
         if (old.pending != null || old.approval != null) return null
         val confirmed = old.confirmed?.snapshot ?: return null
-        return gate.propose(page.ticket, proposal, confirmed, old.online)?.also { expose(old.copy(approval = it)) }
+        if (old.online) {
+            if (old.offlineDraft != null) return null
+            return gate.propose(page.ticket, proposal, confirmed, online = true, allowOffline = false)
+                ?.also { expose(old.copy(approval = it)) }
+        }
+        val working = GeneratedSnapshot(confirmed.revision, old.offlineDraft?.document ?: confirmed.document)
+        return gate.propose(page.ticket, proposal, working, online = false, allowOffline = true)
+            ?.also { expose(old.copy(approval = it)) }
     }
 
     fun dismiss(page: GeneratedOpenPage, approval: GeneratedPortGate.Ticket) {
@@ -328,7 +374,30 @@ internal class GeneratedRuntimeState(
         val mark = epoch
         val old = requirePage(page)
         val snapshot = old.confirmed?.snapshot ?: throw GeneratedAppsException("snapshot_unavailable")
-        val update = gate.confirm(page.ticket, approval, snapshot, old.online)
+        if (approval.offline) {
+            val working = GeneratedSnapshot(snapshot.revision, old.offlineDraft?.document ?: snapshot.document)
+            val update = gate.confirm(page.ticket, approval, working, old.online, allowOffline = true)
+            if (update == null) {
+                if (old.approval === approval) expose(old.copy(approval = null))
+                throw GeneratedAppsException("approval_not_current")
+            }
+            val nextDraft = GeneratedOfflineDraft(
+                baseSnapshot = old.offlineDraft?.baseSnapshot ?: snapshot,
+                document = update.document,
+                updatedMillis = wallMillis(),
+                editCount = (old.offlineDraft?.editCount ?: 0) + 1,
+            )
+            val next = old.copy(approval = null, offlineDraft = nextDraft)
+            try {
+                persist(next, mark)
+            } catch (e: IOException) {
+                if (alive(mark)) expose(old.copy(approval = null))
+                throw e
+            }
+            expose(next)
+            return@withLock
+        }
+        val update = gate.confirm(page.ticket, approval, snapshot, old.online, allowOffline = false)
         if (update == null) {
             if (old.approval === approval) expose(old.copy(approval = null))
             throw GeneratedAppsException("approval_not_current")
@@ -341,6 +410,112 @@ internal class GeneratedRuntimeState(
             throw e
         }
         send(pending, mark)
+    }
+
+    /**
+     * Native compatible offline draft save for any installed published generated app.
+     * Merges consecutive offline edits onto the original confirmed `baseSnapshot`, strictly validates
+     * document structure/limits, never touches the network, and never overwrites an already-sent pending write.
+     */
+    suspend fun saveOfflineDraft(page: GeneratedOpenPage, nextDocument: JsonObject) = serial.withLock {
+        val mark = epoch
+        val old = requirePage(page)
+        if (page.ticket.preview || old.online || old.pending != null || old.confirmed == null) {
+            throw GeneratedAppsException("offline_edit_unavailable")
+        }
+        val confirmed = old.confirmed.snapshot
+        if (confirmed.revision >= GENERATED_MAX_REVISION) {
+            throw GeneratedAppsException("revision_limit")
+        }
+        val validated = try {
+            parseGeneratedDocument(nextDocument.toString())
+        } catch (_: IllegalArgumentException) {
+            throw GeneratedAppsException("invalid_data")
+        }
+        gate.discard()
+        val nextDraft = GeneratedOfflineDraft(
+            baseSnapshot = old.offlineDraft?.baseSnapshot ?: confirmed,
+            document = validated,
+            updatedMillis = wallMillis(),
+            editCount = (old.offlineDraft?.editCount ?: 0) + 1,
+        )
+        val next = old.copy(approval = null, offlineDraft = nextDraft)
+        persist(next, mark)
+        expose(next)
+    }
+
+    /**
+     * Explicitly confirms syncing a non-conflicting offline draft after an authorized online refresh.
+     * Promotes `offlineDraft` atomically to `pending` before sending so a lost receipt stays idempotent.
+     */
+    suspend fun syncOfflineDraft(page: GeneratedOpenPage) = serial.withLock {
+        val mark = epoch
+        val old = requirePage(page)
+        val confirmed = old.confirmed?.snapshot ?: throw GeneratedAppsException("snapshot_unavailable")
+        val draft = old.offlineDraft ?: throw GeneratedAppsException("retry_unavailable")
+        if (!old.online || old.pending != null) throw GeneratedAppsException("retry_unavailable")
+        if (confirmed.revision != draft.baseSnapshot.revision || confirmed.document != draft.baseSnapshot.document) {
+            throw GeneratedAppsException("revision_conflict", 409)
+        }
+        if (confirmed.revision >= GENERATED_MAX_REVISION) {
+            throw GeneratedAppsException("revision_limit")
+        }
+        gate.discard()
+        val update = GeneratedUpdate(UUID.randomUUID().toString(), confirmed.revision, draft.document)
+        val origin = GeneratedOfflineOrigin(draft.baseSnapshot, draft.editCount)
+        val next = old.copy(
+            approval = null,
+            pending = GeneratedPending(update, conflict = false, offlineOrigin = origin),
+            offlineDraft = null,
+        )
+        persist(next, mark)
+        send(next, mark)
+    }
+
+    /** Explicitly keeps remote confirmed data and discards local offline draft / conflicted pending write (0 writes). */
+    suspend fun resolveConflictKeepRemote(page: GeneratedOpenPage) = serial.withLock {
+        val mark = epoch
+        val old = requirePage(page)
+        if (!old.canResolveConflict) {
+            throw GeneratedAppsException("retry_unavailable")
+        }
+        gate.discard()
+        val next = old.copy(approval = null, pending = null, offlineDraft = null)
+        persist(next, mark)
+        expose(next)
+    }
+
+    /**
+     * Explicitly submits a conflict resolution (Keep Local or Merged document) with a NEW `mutationId`
+     * against the latest confirmed remote `revision`. Preserves the original offline `baseSnapshot`
+     * across repeated 409 conflicts without forging a base for ordinary online writes.
+     */
+    suspend fun resolveConflictSubmit(page: GeneratedOpenPage, resolvedDocument: JsonObject) = serial.withLock {
+        val mark = epoch
+        val old = requirePage(page)
+        val confirmed = old.confirmed?.snapshot ?: throw GeneratedAppsException("snapshot_unavailable")
+        if (!old.canResolveConflict) {
+            throw GeneratedAppsException("retry_unavailable")
+        }
+        if (confirmed.revision >= GENERATED_MAX_REVISION) {
+            throw GeneratedAppsException("revision_limit")
+        }
+        val validated = try {
+            parseGeneratedDocument(resolvedDocument.toString())
+        } catch (_: IllegalArgumentException) {
+            throw GeneratedAppsException("invalid_data")
+        }
+        gate.discard()
+        val preservedOrigin = old.offlineDraft?.let { GeneratedOfflineOrigin(it.baseSnapshot, it.editCount) }
+            ?: old.pending?.offlineOrigin
+        val update = GeneratedUpdate(UUID.randomUUID().toString(), confirmed.revision, validated)
+        val next = old.copy(
+            approval = null,
+            pending = GeneratedPending(update, conflict = false, offlineOrigin = preservedOrigin),
+            offlineDraft = null,
+        )
+        persist(next, mark)
+        send(next, mark)
     }
 
     suspend fun retry(page: GeneratedOpenPage) = serial.withLock {
@@ -387,7 +562,11 @@ internal class GeneratedRuntimeState(
     private suspend fun persist(next: GeneratedPageState, mark: Long) {
         verify(mark)
         withContext(Dispatchers.IO) {
-            cache.storeJournal(identity, next.page.ticket.appId, GeneratedJournal(next.confirmed, next.pending))
+            cache.storeJournal(
+                identity,
+                next.page.ticket.appId,
+                GeneratedJournal(next.confirmed, next.pending, next.offlineDraft),
+            )
         }
         verify(mark)
     }

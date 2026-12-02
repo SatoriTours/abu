@@ -29,7 +29,7 @@ internal fun SessionCollaboration(
     LaunchedEffect(state, token, foreground, show) {
         if (foreground && token.isNotBlank()) {
             state.restorePending()
-            state.refresh(onUnauthorized = onUnauthorized, load = load)
+            state.refresh(preserveOlder = true, onUnauthorized = onUnauthorized, load = load)
         }
     }
     // Only observe while inspecting this conversation in the foreground. No POST in either effect.
@@ -38,9 +38,9 @@ internal fun SessionCollaboration(
             repeat(MAX_COLLAB_POLL_ATTEMPTS) {
                 delay(COLLAB_POLL_INTERVAL_MS)
                 if (!state.hasRunning) return@LaunchedEffect
-                if (!state.busy && !state.refresh(silent = true, onUnauthorized = onUnauthorized, load = load)) {
-                    state.markPollExhausted()
-                    return@LaunchedEffect
+                if (!state.busy) {
+                    state.refresh(silent = true, onUnauthorized = onUnauthorized, load = load)
+                    if (state.pollExhausted) return@LaunchedEffect
                 }
             }
             state.markPollExhausted()
@@ -125,6 +125,23 @@ internal fun SessionCollaboration(
                     if (run.status == "running") ExtraAction("取消任务", !state.busy) {
                         confirmation = ChatConfirmation("取消协作任务？", run.task, "确认取消") {
                             scope.launch { state.cancelRun(run.id, onUnauthorized, { client.cancelCollaboration(token, bot, session, it) }, load) }
+                        }
+                    }
+                }
+            }
+        }
+        if (state.hasMore) {
+            item(key = "__load_older_collaboration__") {
+                Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    state.loadOlderError?.let { Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall) }
+                    ExtraAction(
+                        label = if (state.loadingOlder) "正在加载更早…" else "加载更早",
+                        enabled = state.canLoadOlder,
+                    ) {
+                        scope.launch {
+                            state.loadOlder(onUnauthorized = onUnauthorized) { before ->
+                                client.collaboration(token, bot, session, before = before)
+                            }
                         }
                     }
                 }

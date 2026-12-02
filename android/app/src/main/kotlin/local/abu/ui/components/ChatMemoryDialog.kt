@@ -29,8 +29,15 @@ internal fun ChatMemoryDialog(
     var draft by remember(page) { mutableStateOf((page as? MemoryPage.Compose)?.source?.text.orEmpty()) }
     var confirmation by remember { mutableStateOf<ChatConfirmation?>(null) }
     val load = suspend { client.listMemories(token, bot.id) }
+    val loadAuto = suspend { client.autoMemory(token, bot.id) }
     val put: suspend (BotMemory) -> BotMemory = { client.updateMemory(token, it) }
-    fun refresh() { scope.launch { state.restorePending(); state.refresh(onUnauthorized, load) } }
+    val putAuto: suspend (Boolean, Long) -> AutoMemoryState = { nextEnabled, rev ->
+        client.setAutoMemory(token, bot.id, nextEnabled, rev)
+    }
+    fun refresh() {
+        scope.launch { state.restorePending(); state.refresh(onUnauthorized, load) }
+        scope.launch { state.refreshAutoMemory(onUnauthorized, loadAuto) }
+    }
     fun save(retry: Boolean) {
         scope.launch {
             if (state.create(draft, retry, onUnauthorized) { client.createMemory(token, bot.id, it.id, it.text) }) {
@@ -40,12 +47,15 @@ internal fun ChatMemoryDialog(
         }
     }
     fun back() {
-        if (state.busy) return
+        if (state.busy || state.autoMemoryBusy) return
         if (page == MemoryPage.Library || page == initial) close()
         else { state.dismissEdit(); page = MemoryPage.Library }
     }
     DisposableEffect(state) { onDispose { state.invalidate() } }
-    LaunchedEffect(state) { state.refresh(onUnauthorized, load) }
+    LaunchedEffect(state) {
+        launch { state.refresh(onUnauthorized, load) }
+        launch { state.refreshAutoMemory(onUnauthorized, loadAuto) }
+    }
     val candidates = remember(messages, bot.name, page == MemoryPage.Choose) {
         if (page == MemoryPage.Choose) extractRememberCandidates(messages, bot.name) else emptyList()
     }
@@ -78,16 +88,88 @@ internal fun ChatMemoryDialog(
         when (val current = page) {
             MemoryPage.Library -> {
                 item {
+                    OutlinedCard(Modifier.fillMaxWidth()) {
+                        Column(Modifier.fillMaxWidth().padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            val auto = state.autoMemory
+                            Text(
+                                text = when {
+                                    auto == null && state.autoMemoryBusy -> "自动长期记忆 · 正在读取…"
+                                    auto == null -> "自动长期记忆 · 未读取"
+                                    !state.autoMemoryLoaded -> "自动长期记忆 · 状态未核实（请先重读）"
+                                    auto.enabled -> "自动长期记忆 · 已开启（当前角色全部普通会话生效）"
+                                    else -> "自动长期记忆 · 已关闭（默认关闭）"
+                                },
+                                style = MaterialTheme.typography.titleSmall,
+                            )
+                            if (state.autoMemoryBusy) LinearProgressIndicator(Modifier.fillMaxWidth())
+                            Text(
+                                text = "只尝试明确且低敏感的常见偏好（如「我喜欢列表式回复」「我喜欢使用摄氏度」、回复简洁/详细、24 小时时间等），不等于每条消息都存，也不会主动从人名、健康、财务、密码等内容学习；其他内容请手动「记住」。默认私有，不回溯历史，可随时查看、编辑或删除。",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                            if (auto?.atCapacity == true) {
+                                Text(
+                                    text = "当前角色长期记忆已达容量上限，自动提炼已暂停；删除部分记忆并刷新后可恢复。",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.error,
+                                )
+                            }
+                            ExtraNotice(state.autoMemoryError, state.autoMemoryNotice)
+                            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                if (auto != null) {
+                                    val nextEnabled = !auto.enabled
+                                    ExtraAction(
+                                        label = if (nextEnabled) "开启自动记忆" else "关闭自动记忆",
+                                        enabled = !state.autoMemoryBusy && state.autoMemoryLoaded,
+                                    ) {
+                                        confirmation = if (nextEnabled) {
+                                            ChatConfirmation(
+                                                title = "开启自动长期记忆？",
+                                                message = "新发送的普通聊天成功回复后，可能额外调用模型提炼一条低敏感稳定偏好（如「我喜欢列表式回复」「我喜欢使用摄氏度」、回复简洁/详细、24 小时时间等）；不回溯历史，不等于每条消息都存，也不会主动从人名、健康、财务、密码等内容学习。自动保存默认私有，可在此查看/编辑/删除。",
+                                                verb = "确认开启",
+                                            ) {
+                                                scope.launch {
+                                                    state.setAutoMemory(true, onUnauthorized, putAuto, loadAuto)
+                                                }
+                                            }
+                                        } else {
+                                            ChatConfirmation(
+                                                title = "关闭自动长期记忆？",
+                                                message = "关闭不会撤回已产生的模型提炼请求，但后续不会再自动落库；已自动保存的记录仍保留，可在此查看、编辑或删除。",
+                                                verb = "确认关闭",
+                                            ) {
+                                                scope.launch {
+                                                    state.setAutoMemory(false, onUnauthorized, putAuto, loadAuto)
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                if (state.autoMemoryError != null || !state.autoMemoryLoaded) {
+                                    ExtraAction("重读开关状态", !state.autoMemoryBusy) {
+                                        scope.launch { state.refreshAutoMemory(onUnauthorized, loadAuto) }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                item {
                     Text("新记忆仅供本角色使用。显式共享后，同账号所有角色都可在普通回复中使用。")
                     ExtraAction("新建私有记忆", ready) { page = MemoryPage.Compose() }
                     ExtraAction("从聊天选择原文", ready) { page = MemoryPage.Choose }
-                    ExtraAction("刷新列表", !state.busy, ::refresh)
+                    ExtraAction("刷新列表", !state.busy && !state.autoMemoryBusy, ::refresh)
                 }
                 if (state.loaded && state.memories.isEmpty()) item { Text("这个角色还没有长期记忆。") }
                 items(state.memories.asReversed(), key = { it.id }) { m ->
                     HorizontalDivider()
-                    Text(if (m.shared) "已共享 · 同账号所有角色" else "私有 · 仅${bot.name}",
-                        style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary)
+                    val sourceLabel = if (m.source == "automatic") "自动提炼" else "手动保存"
+                    val scopeLabel = if (m.shared) "已共享 · 同账号所有角色" else "私有 · 仅${bot.name}"
+                    Text(
+                        "$sourceLabel · $scopeLabel",
+                        style = MaterialTheme.typography.labelLarge,
+                        color = MaterialTheme.colorScheme.primary,
+                    )
                     SelectionContainer { Text(m.text) }
                     FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         ExtraAction("编辑", !state.busy) { state.startEdit(m); page = MemoryPage.Edit }
@@ -101,7 +183,11 @@ internal fun ChatMemoryDialog(
                         }
                         ExtraAction("删除", !state.busy) {
                             confirmation = ChatConfirmation("删除这条长期记忆？", "删除后不可恢复。\n\n${m.text}", "确认删除") {
-                                scope.launch { state.delete(m, onUnauthorized, { client.deleteMemory(token, it) }, load) }
+                                scope.launch {
+                                    if (state.delete(m, onUnauthorized, { client.deleteMemory(token, it) }, load)) {
+                                        state.refreshAutoMemory(onUnauthorized, loadAuto)
+                                    }
+                                }
                             }
                         }
                     }

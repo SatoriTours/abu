@@ -57,7 +57,11 @@ data class GeneratedApp(
 data class DraftRequest(val id: String, val botId: String, val appId: String, val name: String, val request: String, val baseVersion: Int)
 data class ProposalRequest(val id: String, val botId: String, val request: String, val baseRevision: Long)
 data class GeneratedJobSummary(val id: String, val botId: String, val appId: String, val kind: String, val status: String, val name: String?)
-data class GeneratedJobs(val jobs: List<GeneratedJobSummary>, val modelConfigured: Boolean)
+internal const val GENERATED_JOBS_PAGE_SIZE = 300
+data class GeneratedJobs(val jobs: List<GeneratedJobSummary>, val modelConfigured: Boolean) {
+    // Cursors are local to this page, not to an accumulated UI list.
+    val nextBefore: String? get() = if (jobs.size == GENERATED_JOBS_PAGE_SIZE) jobs.first().id else null
+}
 data class GeneratedProposal(val baseRevision: Long, val document: JsonObject)
 data class GeneratedJob(
     val summary: GeneratedJobSummary, val request: String, val baseVersion: Int,

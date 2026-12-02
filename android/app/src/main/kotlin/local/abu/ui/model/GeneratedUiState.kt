@@ -13,6 +13,7 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.JsonObject
 import local.abu.data.*
 import local.abu.miniapps.*
 
@@ -37,12 +38,18 @@ internal sealed interface GeneratedRoute {
 }
 
 internal class GeneratedUiState(
-    private val client: GeneratedAppsClient,
+    private val client: GeneratedAppsClient?,
     val token: String,
     root: File,
     private val offlineEntries: GeneratedOfflineEntries,
     private val onUnauthorized: (String) -> Unit = {},
+    val offlineOnly: Boolean = false,
 ) {
+    init {
+        require(offlineOnly || client != null) { "GeneratedAppsClient is required unless offlineOnly=true" }
+    }
+    private val networkClient: GeneratedAppsClient
+        get() = requireNotNull(client) { "Network client unavailable in offline-only mode" }
     private var alive = true
     private val cache = GeneratedCache(root)
     private val identity = todoIdentity(token)
@@ -56,6 +63,13 @@ internal class GeneratedUiState(
         private set
     var jobs by mutableStateOf(emptyList<GeneratedJobSummary>())
         private set
+    var jobsNextBefore by mutableStateOf<String?>(null)
+        private set
+    var loadingOlderJobs by mutableStateOf(false)
+        private set
+    var loadOlderJobsError by mutableStateOf<String?>(null)
+        private set
+    private val visitedJobCursors = mutableSetOf<String>()
     var job by mutableStateOf<GeneratedJob?>(null)
         private set
     var modelConfigured by mutableStateOf<Boolean?>(null)
@@ -88,18 +102,30 @@ internal class GeneratedUiState(
                 (form.request.isNotEmpty() || form.action == GenerationAction.NEW && form.name.isNotEmpty())
         }
     val hasToken get() = token.isNotBlank()
-    val runtime = GeneratedRuntimeState(GeneratedRuntimeNetwork(client, token), root, token,
-        identityStillActive = { alive }, changed = { page = it })
+    val hasMoreJobs get() = jobsNextBefore != null
+    val canLoadOlderJobs get() = alive && hasToken && !busy && hasMoreJobs
+
+    fun visibleJobs(authorBotId: String?): List<GeneratedJobSummary> =
+        jobs.asReversed().filter { authorBotId == null || it.botId == authorBotId }
+    val runtime = GeneratedRuntimeState(
+        if (offlineOnly) OfflineOnlyGeneratedRuntimeSource else GeneratedRuntimeNetwork(networkClient, token),
+        root,
+        token,
+        identityStillActive = { alive },
+        changed = { page = it },
+    )
     val generation = GeneratedRequests { request ->
+        if (offlineOnly) throw GeneratedAppsException("offline_recovery_only")
         when (request) {
-            is GenerationRequest.Draft -> client.createDraft(token, request.input)
-            is GenerationRequest.Proposal -> client.propose(token, request.appId, request.input)
+            is GenerationRequest.Draft -> networkClient.createDraft(token, request.input)
+            is GenerationRequest.Proposal -> networkClient.propose(token, request.appId, request.input)
         }.also { current() }.summary
     }
     val publication = GeneratedPublications { request ->
+        if (offlineOnly) throw GeneratedAppsException("offline_recovery_only")
         when (request) {
-            is PublicationIntent.Publish -> client.publish(token, request.jobId, request.hash, request.version, request.revision)
-            is PublicationIntent.Activate -> client.activate(token, request.appId, request.id, request.version, request.revision)
+            is PublicationIntent.Publish -> networkClient.publish(token, request.jobId, request.hash, request.version, request.revision)
+            is PublicationIntent.Activate -> networkClient.activate(token, request.appId, request.id, request.version, request.revision)
         }.also { current(); require(it.appId == request.appId) }
     }
 
@@ -352,73 +378,129 @@ internal class GeneratedUiState(
         validText(form.request, GENERATED_REQUEST_MAX_CODE_POINTS) &&
         (form.action == GenerationAction.NEW && validText(form.name, GENERATED_NAME_MAX_CODE_POINTS) || form.target != null)
 
-    suspend fun refreshCenter() = operation {
-        try {
-            val list = client.catalog(token)
-            current()
-            denial = false
-            apps = list
-            val previous = withContext(Dispatchers.IO) { offlineEntries.load(identity) }
-            current()
-            cached = previous.filter { old -> list.any { it.id == old.id } }
-        } catch (e: GeneratedAppsException) {
-            current()
-            if (e.code != "unauthorized" && e.statusCode != 401) {
-                cached = withContext(Dispatchers.IO) { offlineEntries.load(identity) }
-            }
-            throw e
-        }
-        val saved = client.jobs(token)
-        current()
-        jobs = saved.jobs
-        modelConfigured = saved.modelConfigured
-    }
-
-    suspend fun submit(form: GenerationForm) = operation {
-        if (generation.pending != null || pendingFormReplace != null || !inputsValid(form)) return@operation
-        val bot = requireNotNull(form.botId)
-        val app = form.target
-        val id = uuid()
-        val request = when (form.action) {
-            GenerationAction.NEW -> GenerationRequest.Draft(DraftRequest(id, bot, "gen-${uuid()}", form.name, form.request, 0))
-            GenerationAction.UPDATE -> {
-                requireNotNull(app)
-                checkVersionChange(app.id)
-                GenerationRequest.Draft(DraftRequest(id, bot, app.id, app.name, form.request, app.currentVersion))
-            }
-            GenerationAction.SUGGEST -> {
-                requireNotNull(app)
-                checkVersionChange(app.id)
-                val data = client.data(client.openSession(token, app.id))
+    suspend fun refreshCenter() {
+        if (offlineOnly) return
+        operation {
+            try {
+                val list = networkClient.catalog(token)
                 current()
-                GenerationRequest.Proposal(app.id, ProposalRequest(id, bot, form.request, data.revision))
+                denial = false
+                apps = list
+                val previous = withContext(Dispatchers.IO) { offlineEntries.load(identity) }
+                current()
+                cached = previous.filter { old -> list.any { it.id == old.id } }
+            } catch (e: GeneratedAppsException) {
+                current()
+                if (e.code != "unauthorized" && e.statusCode != 401) {
+                    cached = withContext(Dispatchers.IO) { offlineEntries.load(identity) }
+                }
+                throw e
             }
+            val saved = networkClient.jobsPage(token, null)
+            current()
+            jobs = saved.jobs
+            jobsNextBefore = saved.nextBefore
+            visitedJobCursors.clear()
+            modelConfigured = saved.modelConfigured
         }
-        generation.send(request)?.let { jumpToJob(it) }
     }
 
-    suspend fun retryGeneration() = operation { generation.retry()?.let { jumpToJob(it) } }
+    suspend fun loadOlderJobs(): Int {
+        if (offlineOnly) return 0
+        return operation {
+            val cursor = jobsNextBefore ?: return@operation 0
+            loadingOlderJobs = true
+            loadOlderJobsError = null
+            try {
+                val page = networkClient.jobsPage(token, cursor)
+                current()
+                visitedJobCursors.add(cursor)
+                val existingIds = jobs.mapTo(HashSet()) { it.id }
+                val fresh = page.jobs.filter { it.id !in existingIds }.distinctBy { it.id }
+                if (fresh.isNotEmpty()) {
+                    jobs = fresh + jobs
+                }
+                modelConfigured = page.modelConfigured
+                val candidateNext = page.nextBefore
+                jobsNextBefore = if (fresh.isEmpty() || candidateNext == null || candidateNext == cursor || candidateNext in visitedJobCursors) {
+                    null
+                } else {
+                    candidateNext
+                }
+                fresh.size
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                current()
+                val api = e as? GeneratedAppsException
+                val unauthorized = api?.code == "unauthorized" || api?.statusCode == 401 && api.code != "invalid_app_token"
+                if (!unauthorized) {
+                    loadOlderJobsError = generatedError(e)
+                }
+                throw e
+            } finally {
+                loadingOlderJobs = false
+            }
+        } ?: 0
+    }
+
+    suspend fun submit(form: GenerationForm) {
+        if (offlineOnly) return
+        operation {
+            if (generation.pending != null || pendingFormReplace != null || !inputsValid(form)) return@operation
+            val bot = requireNotNull(form.botId)
+            val app = form.target
+            val id = uuid()
+            val request = when (form.action) {
+                GenerationAction.NEW -> GenerationRequest.Draft(DraftRequest(id, bot, "gen-${uuid()}", form.name, form.request, 0))
+                GenerationAction.UPDATE -> {
+                    requireNotNull(app)
+                    checkVersionChange(app.id)
+                    GenerationRequest.Draft(DraftRequest(id, bot, app.id, app.name, form.request, app.currentVersion))
+                }
+                GenerationAction.SUGGEST -> {
+                    requireNotNull(app)
+                    checkVersionChange(app.id)
+                    val data = networkClient.data(networkClient.openSession(token, app.id))
+                    current()
+                    GenerationRequest.Proposal(app.id, ProposalRequest(id, bot, form.request, data.revision))
+                }
+            }
+            generation.send(request)?.let { jumpToJob(it) }
+        }
+    }
+
+    suspend fun retryGeneration() {
+        if (offlineOnly) return
+        operation { generation.retry()?.let { jumpToJob(it) } }
+    }
 
     private fun inputsValid(form: GenerationForm) = modelConfigured != false && form.botId != null &&
         validText(form.request,4000) && (form.action != GenerationAction.NEW || validText(form.name,80))
 
-    suspend fun seeJob(id: String) = operation {
-        stopDraftProgress(keepJobId = id)
-        leavePage()
-        route = GeneratedRoute.Job(id)
-        if (job?.summary?.id != id) job = null
-        loadJob(id)
-        if (job?.summary?.id == id && job?.summary?.status in TERMINAL_JOB_STATUSES) {
-            stopDraftProgress(onlyJobId = id)
+    suspend fun seeJob(id: String) {
+        if (offlineOnly) return
+        operation {
+            stopDraftProgress(keepJobId = id)
+            leavePage()
+            route = GeneratedRoute.Job(id)
+            if (job?.summary?.id != id) job = null
+            loadJob(id)
+            if (job?.summary?.id == id && job?.summary?.status in TERMINAL_JOB_STATUSES) {
+                stopDraftProgress(onlyJobId = id)
+            }
         }
     }
 
-    suspend fun cancel(id: String) = operation {
-        val result = client.cancel(token, id)
-        current()
-        updateJob(result)
-        if (result.summary.status in TERMINAL_JOB_STATUSES) {
-            stopDraftProgress(onlyJobId = id)
+    suspend fun cancel(id: String) {
+        if (offlineOnly) return
+        operation {
+            val result = networkClient.cancel(token, id)
+            current()
+            updateJob(result)
+            if (result.summary.status in TERMINAL_JOB_STATUSES) {
+                stopDraftProgress(onlyJobId = id)
+            }
         }
     }
 
@@ -447,7 +529,7 @@ internal class GeneratedUiState(
      * via one GET detail read on terminal events before preview can be enabled.
      */
     suspend fun observeDraftProgress(id: String) {
-        if (!alive || !hasToken) return
+        if (offlineOnly || !alive || !hasToken) return
         if ((route as? GeneratedRoute.Job)?.id != id) return
         val summary = job?.takeIf { it.summary.id == id }?.summary ?: jobs.firstOrNull { it.id == id }
         if (summary?.kind != "draft") return
@@ -460,7 +542,7 @@ internal class GeneratedUiState(
         coroutineScope {
             val watch = launch(start = CoroutineStart.LAZY) {
                 try {
-                    val outcome = client.watchDraftProgress(token, id) { phase ->
+                    val outcome = networkClient.watchDraftProgress(token, id) { phase ->
                         current()
                         if ((route as? GeneratedRoute.Job)?.id != id) {
                             throw CancellationException("Left draft job detail")
@@ -481,7 +563,7 @@ internal class GeneratedUiState(
                                 verifyingTerminal = true,
                             )
                             try {
-                                val verified = client.job(token, id)
+                                val verified = networkClient.job(token, id)
                                 current()
                                 if ((route as? GeneratedRoute.Job)?.id != id) return@launch
                                 updateJob(verified)
@@ -558,7 +640,7 @@ internal class GeneratedUiState(
     }
 
     private suspend fun loadJob(id: String) {
-        val result = client.job(token, id)
+        val result = networkClient.job(token, id)
         current()
         updateJob(result)
     }
@@ -570,7 +652,7 @@ internal class GeneratedUiState(
 
     private fun replaceSummary(value: GeneratedJobSummary) {
         jobs = if (jobs.any { it.id == value.id }) jobs.map { if (it.id == value.id) value else it }
-            else (jobs + value).takeLast(300)
+            else jobs + value
     }
 
     fun manage(app: GeneratedApp) {
@@ -581,42 +663,51 @@ internal class GeneratedUiState(
         notice = null
     }
 
-    suspend fun preview(job: GeneratedJob) = operation {
-        if (job.summary.status != "ready" || job.summary.kind != "draft" || job.manifest == null) {
-            throw GeneratedAppsException("draft_not_ready")
+    suspend fun preview(job: GeneratedJob) {
+        if (offlineOnly) return
+        operation {
+            if (job.summary.status != "ready" || job.summary.kind != "draft" || job.manifest == null) {
+                throw GeneratedAppsException("draft_not_ready")
+            }
+            stopDraftProgress()
+            previewSeen = false
+            renderingFailed = false
+            runtime.openPreview(job.summary.id)
+            current()
+            route = GeneratedRoute.View(job.summary.appId, job.summary.name ?: "生成应用", previewJob = job.summary.id)
         }
-        stopDraftProgress()
-        previewSeen = false
-        renderingFailed = false
-        runtime.openPreview(job.summary.id)
-        current()
-        route = GeneratedRoute.View(job.summary.appId, job.summary.name ?: "生成应用", previewJob = job.summary.id)
     }
 
     fun acceptPreview(page: GeneratedOpenPage) {
         if (runtime.active(page) && (route as? GeneratedRoute.View)?.previewJob != null) previewSeen = true
     }
 
-    suspend fun open(app: GeneratedApp, offline: Boolean = false) = operation { openApp(app, offline) }
+    suspend fun open(app: GeneratedApp, offline: Boolean = false) = operation { openApp(app, offline = offline || offlineOnly) }
 
     private suspend fun openApp(app: GeneratedApp, offline: Boolean = false, expected: Int? = null) {
+        val effectiveOffline = offline || offlineOnly
         retryGate.lock()
         renderingFailed = false
+        val journal = withContext(Dispatchers.IO) { cache.journal(identity, app.id) }
+        current()
+        if (offlineOnly && journal.timed == null) {
+            throw GeneratedAppsException("snapshot_unavailable")
+        }
         val lockedVersion = withContext(Dispatchers.IO) {
-            if (cache.journal(identity,app.id).pending != null) {
-                cache.selected(identity,app.id) ?: throw GeneratedAppsException("no_offline_bundle")
+            if (journal.pending != null) {
+                cache.selected(identity, app.id) ?: throw GeneratedAppsException("no_offline_bundle")
             } else null
         }
         current()
         if (lockedVersion != null && expected != null && lockedVersion != expected) {
             throw GeneratedAppsException("pending_blocks_version")
         }
-        val opened = runtime.openPublished(app.id, version = lockedVersion ?: expected, online = !offline)
+        val opened = runtime.openPublished(app.id, version = lockedVersion ?: expected, online = !effectiveOffline)
         current()
         val actual = opened.bundle.manifest.version
-        route = GeneratedRoute.View(app.id, app.name, cached = offline)
-        if (actual != app.currentVersion) notice = "目前使用已验证的资源 v$actual；并未替换为后台版本。"
-        rememberOffline(app)
+        route = GeneratedRoute.View(app.id, app.name, cached = effectiveOffline)
+        if (!offlineOnly && actual != app.currentVersion) notice = "目前使用已验证的资源 v$actual；并未替换为后台版本。"
+        if (!offlineOnly) rememberOffline(app)
     }
 
     private suspend fun rememberOffline(app: GeneratedApp) {
@@ -628,50 +719,62 @@ internal class GeneratedUiState(
         cached = entries
     }
 
-    suspend fun preparePublication(job: GeneratedJob): PublicationIntent.Publish? = operation {
-        val view = route as? GeneratedRoute.View ?: return@operation null
-        val id = job.summary.appId
-        require(view.previewJob == job.summary.id && previewSeen && runtime.active(requireNotNull(page).page))
-        checkVersionChange(id)
-        val top = client.catalog(token).singleOrNull { it.id == id }
-        current()
-        val base = top?.currentVersion ?: 0
-        if (base != job.baseVersion || job.publishedVersion != null) {
-            throw GeneratedAppsException("version_conflict")
+    suspend fun preparePublication(job: GeneratedJob): PublicationIntent.Publish? {
+        if (offlineOnly) return null
+        return operation {
+            val view = route as? GeneratedRoute.View ?: return@operation null
+            val id = job.summary.appId
+            require(view.previewJob == job.summary.id && previewSeen && runtime.active(requireNotNull(page).page))
+            checkVersionChange(id)
+            val top = networkClient.catalog(token).singleOrNull { it.id == id }
+            current()
+            val base = top?.currentVersion ?: 0
+            if (base != job.baseVersion || job.publishedVersion != null) {
+                throw GeneratedAppsException("version_conflict")
+            }
+            PublicationIntent.Publish(id, job.summary.id, requireNotNull(job.manifest).hash, base, top?.revision ?: 0)
         }
-        PublicationIntent.Publish(id, job.summary.id, requireNotNull(job.manifest).hash, base, top?.revision ?: 0)
     }
 
-    suspend fun switchVersion(app: GeneratedApp, version: Int) = operation {
-        checkVersionChange(app.id)
-        val manifest = client.manifest(token, app.id, version)
-        val bytes = GENERATED_FILES.associateWith { client.asset(token,manifest,it) }
-        val bundle = GeneratedBundle(manifest,bytes)
-        current()
-        // Preflight a complete bundle before changing the remote active version or local selection.
-        withContext(Dispatchers.IO) { cache.store(identity,bundle) }
-        current()
-        val request = PublicationIntent.Activate(app.id,uuid(),version,app.revision)
-        publication.send(request)?.let { applyReceipt(it) }
+    suspend fun switchVersion(app: GeneratedApp, version: Int) {
+        if (offlineOnly) return
+        operation {
+            checkVersionChange(app.id)
+            val manifest = networkClient.manifest(token, app.id, version)
+            val bytes = GENERATED_FILES.associateWith { networkClient.asset(token, manifest, it) }
+            val bundle = GeneratedBundle(manifest, bytes)
+            current()
+            // Preflight a complete bundle before changing the remote active version or local selection.
+            withContext(Dispatchers.IO) { cache.store(identity, bundle) }
+            current()
+            val request = PublicationIntent.Activate(app.id, uuid(), version, app.revision)
+            publication.send(request)?.let { applyReceipt(it) }
+        }
     }
 
-    suspend fun publish(intent: PublicationIntent.Publish) = operation {
-        checkVersionChange(intent.appId)
-        val live = page
-        if (!previewSeen || live == null || !runtime.active(live.page) ||
-            (route as? GeneratedRoute.View)?.previewJob != intent.jobId ||
-            live.page.bundle.manifest.hash != intent.hash) throw GeneratedAppsException("approval_not_current")
-        publication.send(intent)?.let { applyReceipt(it) }
+    suspend fun publish(intent: PublicationIntent.Publish) {
+        if (offlineOnly) return
+        operation {
+            checkVersionChange(intent.appId)
+            val live = page
+            if (!previewSeen || live == null || !runtime.active(live.page) ||
+                (route as? GeneratedRoute.View)?.previewJob != intent.jobId ||
+                live.page.bundle.manifest.hash != intent.hash) throw GeneratedAppsException("approval_not_current")
+            publication.send(intent)?.let { applyReceipt(it) }
+        }
     }
 
-    suspend fun retryPublication() = operation {
-        val pending = publication.pending ?: return@operation
-        checkVersionChange(pending.appId)
-        publication.retry()?.let { applyReceipt(it) }
+    suspend fun retryPublication() {
+        if (offlineOnly) return
+        operation {
+            val pending = publication.pending ?: return@operation
+            checkVersionChange(pending.appId)
+            publication.retry()?.let { applyReceipt(it) }
+        }
     }
 
     private suspend fun applyReceipt(receipt: GeneratedPublication) {
-        val catalog = client.catalog(token)
+        val catalog = networkClient.catalog(token)
         current()
         apps = catalog
         val app = catalog.single { it.id == receipt.appId }
@@ -693,34 +796,40 @@ internal class GeneratedUiState(
         }
     }
 
-    suspend fun reviewProposal(job: GeneratedJob) = operation {
-        val app = client.catalog(token).singleOrNull { it.id == job.summary.appId }
-            ?: throw GeneratedAppsException("generated_not_found")
-        current()
-        openApp(app)
-        val current = requireNotNull(page)
-        if (current.pending != null) throw GeneratedAppsException("retry_unavailable")
-        if (runtime.reviewModelProposal(current.page,job.summary.id) == null) {
-            notice = "建议已过期、当前不可写或修订不一致，请刷新后重新发起建议。"
+    suspend fun reviewProposal(job: GeneratedJob) {
+        if (offlineOnly) return
+        operation {
+            val app = networkClient.catalog(token).singleOrNull { it.id == job.summary.appId }
+                ?: throw GeneratedAppsException("generated_not_found")
+            current()
+            openApp(app)
+            val current = requireNotNull(page)
+            if (current.pending != null) throw GeneratedAppsException("retry_unavailable")
+            if (runtime.reviewModelProposal(current.page, job.summary.id) == null) {
+                notice = "建议已过期、当前不可写或修订不一致，请刷新后重新发起建议。"
+            }
         }
     }
 
-    suspend fun refreshData() = operation {
-        val visible = route as? GeneratedRoute.View ?: return@operation
-        if (visible.previewJob != null) return@operation
-        val old = page ?: return@operation
-        if (visible.cached) {
-            val app = client.catalog(token).singleOrNull { it.id == visible.appId }
-                ?: throw GeneratedAppsException("generated_not_found")
+    suspend fun refreshData() {
+        if (offlineOnly) return
+        operation {
+            val visible = route as? GeneratedRoute.View ?: return@operation
+            if (visible.previewJob != null) return@operation
+            val old = page ?: return@operation
+            if (visible.cached) {
+                val app = networkClient.catalog(token).singleOrNull { it.id == visible.appId }
+                    ?: throw GeneratedAppsException("generated_not_found")
+                current()
+                // An explicit online refresh reopens the same verified resource, not the latest version.
+                openApp(app, expected = old.page.bundle.manifest.version)
+            }
+            val fresh = requireNotNull(page)
+            retryGate.lock()
+            runtime.refresh(fresh.page)
             current()
-            // An explicit online refresh reopens the same verified resource, not the latest version.
-            openApp(app, expected = old.page.bundle.manifest.version)
+            retryGate.unlock(fresh.page)
         }
-        val fresh = requireNotNull(page)
-        retryGate.lock()
-        runtime.refresh(fresh.page)
-        current()
-        retryGate.unlock(fresh.page)
     }
 
     fun requestTheme(
@@ -740,39 +849,83 @@ internal class GeneratedUiState(
 
     private suspend fun remountForTheme(expected: GeneratedRoute.View, prior: GeneratedOpenPage) {
         if (expected.previewJob != null) {
+            if (offlineOnly) return
             previewSeen = false
             runtime.openPreview(expected.previewJob)
         } else {
             val version = prior.bundle.manifest.version
-            runtime.openPublished(expected.appId, version, online = !expected.cached)
+            runtime.openPublished(expected.appId, version, online = !expected.cached && !offlineOnly)
         }
         current()
         retryGate.lock()
     }
 
     suspend fun confirm(page: GeneratedOpenPage, approval: GeneratedPortGate.Ticket) = operation {
+        if (offlineOnly && !approval.offline) throw GeneratedAppsException("offline_recovery_only")
         retryGate.lock()
-        runtime.confirm(page,approval)
+        runtime.confirm(page, approval)
         current()
-        notice = "数据已保存。"
+        notice = if (approval.offline) "已保存到本机离线草稿（未同步到后台）。" else "数据已保存。"
     }
     fun dismiss(page: GeneratedOpenPage, approval: GeneratedPortGate.Ticket) { runtime.dismiss(page,approval) }
 
-    suspend fun retryData(page: GeneratedOpenPage) = operation {
-        if (!retryGate.allows(page)) return@operation
-        retryGate.lock()
-        runtime.retry(page)
+    suspend fun saveOfflineDraft(page: GeneratedOpenPage, document: JsonObject) = operation {
+        runtime.saveOfflineDraft(page, document)
         current()
-        notice = "已确认原数据变更。"
+        notice = "已保存到本机离线草稿（未同步到后台）。"
     }
 
-    suspend fun discard(page: GeneratedOpenPage) = operation {
-        if (!retryGate.allows(page) || this.page?.pending?.conflict != true) return@operation
-        val previous = runtime.discardPending(page)
-        current()
-        discardedDocument = previous?.document?.toString()
-        retryGate.lock()
-        notice = "已放弃原提交，草稿可供查看。请刷新后重新提交变更。"
+    suspend fun syncOfflineDraft(page: GeneratedOpenPage) {
+        if (offlineOnly) return
+        operation {
+            retryGate.lock()
+            runtime.syncOfflineDraft(page)
+            current()
+            notice = "本机草稿已同步到后台。"
+        }
+    }
+
+    suspend fun resolveConflictKeepRemote(page: GeneratedOpenPage) {
+        if (offlineOnly) return
+        operation {
+            retryGate.lock()
+            runtime.resolveConflictKeepRemote(page)
+            current()
+            notice = "已保留服务端最新数据，本机草稿已丢弃。"
+        }
+    }
+
+    suspend fun resolveConflictSubmit(page: GeneratedOpenPage, document: JsonObject) {
+        if (offlineOnly) return
+        operation {
+            retryGate.lock()
+            runtime.resolveConflictSubmit(page, document)
+            current()
+            notice = "冲突解决方案已保存到后台。"
+        }
+    }
+
+    suspend fun retryData(page: GeneratedOpenPage) {
+        if (offlineOnly) return
+        operation {
+            if (!retryGate.allows(page)) return@operation
+            retryGate.lock()
+            runtime.retry(page)
+            current()
+            notice = "已确认原数据变更。"
+        }
+    }
+
+    suspend fun discard(page: GeneratedOpenPage) {
+        if (offlineOnly) return
+        operation {
+            if (!retryGate.allows(page) || this.page?.pending?.conflict != true) return@operation
+            val previous = runtime.discardPending(page)
+            current()
+            discardedDocument = previous?.document?.toString()
+            retryGate.lock()
+            notice = "已放弃原提交，草稿可供查看。请刷新后重新提交变更。"
+        }
     }
 
     fun rendererFailed(expected: GeneratedRoute.View) {
@@ -807,6 +960,7 @@ internal class GeneratedUiState(
         if (!alive || !hasToken || busy) return null
         busy = true
         notice = null
+        loadOlderJobsError = null
         return try {
             block()
         } catch (e: CancellationException) {
@@ -835,6 +989,10 @@ internal class GeneratedUiState(
         apps = emptyList()
         cached = emptyList()
         jobs = emptyList()
+        jobsNextBefore = null
+        visitedJobCursors.clear()
+        loadingOlderJobs = false
+        loadOlderJobsError = null
         job = null
         notice = generatedError(error)
         onUnauthorized(token)

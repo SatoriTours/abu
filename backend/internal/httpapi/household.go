@@ -7,9 +7,11 @@ import (
 	"errors"
 	"log"
 	"net/http"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
+	"time"
 
 	"abu.local/backend/internal/auth"
 	"abu.local/backend/internal/model"
@@ -17,6 +19,8 @@ import (
 
 // HouseholdConfig describes how the account spaces of one data root are routed.
 type HouseholdConfig struct {
+	Gmail *GmailConfig
+	Now   func() time.Time // test clock for plan deadlines; production uses time.Now
 	// Dir is the data root. The account snapshot lives in Dir/household and the private stores of
 	// one account in Dir/household/<username>.
 	Dir string
@@ -28,6 +32,9 @@ type HouseholdConfig struct {
 	// Legacy is the pre-account development space. It is only reachable with DevToken, so old
 	// data is never claimed by an account and a member never reaches it.
 	Legacy http.Handler
+	// LegacyRecoveryBlocked allows an authenticated but unavailable development entry.
+	// With no handler there is also no signer to probe for application data tokens.
+	LegacyRecoveryBlocked bool
 	// DevToken is the development token. Empty disables the legacy space entirely.
 	DevToken string
 }
@@ -36,7 +43,9 @@ type HouseholdConfig struct {
 // built once, on first use, from its own directory, so two accounts can share a resource id such
 // as the default role "abu" or the session "default" without sharing one record.
 type Household struct {
+	gmail    *gmailService
 	mu       sync.Mutex
+	retire   sync.RWMutex // serializes retirement with server shutdown; never held by unrelated requests
 	dir      string
 	accounts *auth.Store
 	provider model.Completer
@@ -44,11 +53,16 @@ type Household struct {
 	devToken string
 	spaces   map[string]*spaceEntry
 	closed   bool
+	now      func() time.Time
 }
 
 type spaceEntry struct {
-	space *Space
-	err   error
+	ctx      context.Context
+	cancel   context.CancelFunc
+	requests int
+	drained  chan struct{}
+	space    *Space
+	err      error
 }
 
 var errSpaceClosed = errors.New("household is shutting down")
@@ -65,7 +79,7 @@ func NewHousehold(cfg HouseholdConfig) (*Household, http.Handler, error) {
 		if len(cfg.DevToken) < 32 {
 			return nil, nil, errors.New("ABU_DEV_TOKEN must contain at least 32 bytes")
 		}
-		if cfg.Legacy == nil {
+		if cfg.Legacy == nil && !cfg.LegacyRecoveryBlocked {
 			return nil, nil, errors.New("development token requires the legacy space")
 		}
 	} else {
@@ -76,6 +90,26 @@ func NewHousehold(cfg HouseholdConfig) (*Household, http.Handler, error) {
 	h := &Household{
 		dir: cfg.Dir, accounts: cfg.Accounts, provider: cfg.Provider,
 		legacy: cfg.Legacy, devToken: cfg.DevToken, spaces: map[string]*spaceEntry{},
+	}
+	h.gmail = newGmail(h, cfg.Gmail)
+	for _, name := range h.accounts.PendingDeletions() {
+		if _, err := h.completeDeletion(name); err != nil {
+			log.Print("pending household account deletion: cleanup requires recovery")
+		}
+	}
+	h.now = cfg.Now
+	if h.now == nil {
+		h.now = time.Now
+	}
+	for _, name := range h.accounts.ActiveUsernames() {
+		needed, e := hasBackgroundWork(filepath.Join(h.dir, "household", name))
+		if e != nil {
+			log.Printf("household %q background tasks unavailable", name)
+			continue
+		}
+		if needed {
+			h.openMemberLocked(name, false)
+		}
 	}
 	return h, h.privateHandler(), nil
 }
@@ -91,6 +125,14 @@ func (h *Household) privateHandler() http.Handler {
 			return
 		}
 		if h.devToken != "" && subtle.ConstantTimeCompare([]byte(token), []byte(h.devToken)) == 1 {
+			if strings.HasPrefix(r.URL.Path, "/api/gmail/") || isPlanPath(r.URL.Path) || r.URL.Path == "/api/task-events" {
+				apiError(w, 401, "unauthorized")
+				return
+			}
+			if h.legacy == nil {
+				apiError(w, 503, "storage_unavailable")
+				return
+			}
 			h.legacy.ServeHTTP(w, r)
 			return
 		}
@@ -105,12 +147,22 @@ func (h *Household) privateHandler() http.Handler {
 			apiError(w, 401, "unauthorized")
 			return
 		}
-		space, err := h.space(username)
-		if err != nil || space == nil {
+		if strings.HasPrefix(r.URL.Path, "/api/gmail/") {
+			h.gmail.serve(w, r, username)
+			return
+		}
+		if r.URL.Path == "/api/task-events" {
+			h.taskEvents(w, r, username)
+			return
+		}
+		served, err := h.serveMember(username, w, r, false)
+		if err != nil {
 			apiError(w, 503, "storage_unavailable")
 			return
 		}
-		space.Handler.ServeHTTP(w, r)
+		if !served {
+			apiError(w, 401, "unauthorized")
+		}
 	})
 }
 
@@ -132,29 +184,35 @@ func appDataPath(path string) bool {
 // an application token is useless outside its own data route.
 func (h *Household) serveAppData(w http.ResponseWriter, r *http.Request) bool {
 	h.mu.Lock()
-	spaces := make([]*Space, 0, len(h.spaces)+1)
-	for _, entry := range h.spaces {
+	names := make([]string, 0, len(h.spaces))
+	for name, entry := range h.spaces {
 		if entry.space != nil {
-			spaces = append(spaces, entry.space)
+			names = append(names, name)
 		}
 	}
 	legacy := h.legacy
 	h.mu.Unlock()
-	if legacy != nil {
-		spaces = append(spaces, &Space{Handler: legacy})
-	}
-	for _, space := range spaces {
+	for _, name := range names {
 		buffered := &bufferedResponse{header: http.Header{}}
-		space.Handler.ServeHTTP(buffered, r)
-		// A space that did not sign the token refuses before reading the body, so the next
-		// candidate still sees the original request.
-		if buffered.status == 401 && strings.Contains(buffered.body.String(), "invalid_app_token") {
-			continue
+		served, _ := h.serveMember(name, buffered, r, true)
+		if served && !buffered.invalidAppToken() {
+			buffered.flush(w)
+			return true
 		}
-		buffered.flush(w)
-		return true
+	}
+	if legacy != nil {
+		buffered := &bufferedResponse{header: http.Header{}}
+		legacy.ServeHTTP(buffered, r)
+		if !buffered.invalidAppToken() {
+			buffered.flush(w)
+			return true
+		}
 	}
 	return false
+}
+
+func (b *bufferedResponse) invalidAppToken() bool {
+	return b.status == 401 && strings.Contains(b.body.String(), "invalid_app_token")
 }
 
 // bufferedResponse lets the application data route be answered by the first space that accepts its
@@ -197,44 +255,150 @@ func (b *bufferedResponse) flush(w http.ResponseWriter) {
 	_, _ = w.Write(b.body.Bytes())
 }
 
-// space returns one account's space, building it on first use. The build happens under the
-// household lock so two simultaneous requests of a new account cannot open the same files twice.
-func (h *Household) space(username string) (*Space, error) {
+// Admit requests under the same lock that retires the opened space. No stale copy of a
+// page signer or a previously authenticated username can re-open a deleted member's directory.
+func (h *Household) serveMember(name string, w http.ResponseWriter, r *http.Request, page bool) (bool, error) {
 	h.mu.Lock()
-	defer h.mu.Unlock()
 	if h.closed {
-		return nil, errSpaceClosed
+		h.mu.Unlock()
+		return false, errSpaceClosed
 	}
-	if entry, ok := h.spaces[username]; ok {
-		return entry.space, entry.err
+	if !h.accounts.ActiveAccount(name) {
+		h.mu.Unlock()
+		return false, nil
 	}
-	entry := &spaceEntry{}
-	space, err := NewSpace(filepath.Join(h.dir, "household", username), "", h.provider)
-	if err != nil {
-		// The reason stays in the server log; the member only sees storage_unavailable.
-		log.Printf("household space %q unavailable: %v", username, err)
-		entry.err = err
-	} else {
-		entry.space = space
+	entry := h.spaces[name]
+	if entry == nil {
+		if page {
+			h.mu.Unlock()
+			return false, nil
+		}
+		entry = h.openMemberLocked(name, !isPlanPath(r.URL.Path))
+	} else if !page && !isPlanPath(r.URL.Path) && entry.space != nil && entry.space.Tasks != nil {
+		if !entry.space.Tasks.plans.foreground.Swap(true) {
+			entry.space.Tasks.notify()
+		}
 	}
-	h.spaces[username] = entry
-	return entry.space, entry.err
+	if entry.err != nil || entry.ctx.Err() != nil {
+		h.mu.Unlock()
+		return false, entry.err
+	}
+	entry.requests++
+	h.mu.Unlock()
+	ctx, cancel := context.WithCancel(r.Context())
+	stop := context.AfterFunc(entry.ctx, cancel)
+	defer func() {
+		stop()
+		cancel()
+		h.mu.Lock()
+		entry.requests--
+		if entry.requests == 0 && entry.ctx.Err() != nil {
+			close(entry.drained)
+		}
+		h.mu.Unlock()
+	}()
+	entry.space.Handler.ServeHTTP(w, r.WithContext(ctx))
+	return true, nil
 }
 
-// Shutdown stops the task workers of every opened space and refuses to open new ones.
-func (h *Household) Shutdown(ctx context.Context) error {
+// Called before publication on boot, or under h.mu for a user request.
+func (h *Household) openMemberLocked(name string, foreground bool) *spaceEntry {
+	entry := &spaceEntry{drained: make(chan struct{})}
+	entry.ctx, entry.cancel = context.WithCancel(context.Background())
+	runtime := &planRuntime{now: h.now, active: func() bool { return h.accounts.ActiveAccount(name) }}
+	runtime.foreground.Store(foreground)
+	dir := filepath.Join(h.dir, "household", name)
+	if info, e := os.Lstat(dir); e == nil && !info.IsDir() || e != nil && !os.IsNotExist(e) {
+		entry.err = errors.New("invalid account directory")
+	} else {
+		entry.space, entry.err = newSpace(dir, "", h.provider, runtime)
+	}
+	if entry.err != nil {
+		log.Printf("household space %q unavailable: %v", name, entry.err)
+	}
+	h.spaces[name] = entry
+	return entry
+}
+
+// stopSpace is called with retire held. Request cancellation and worker cancellation are
+// separate: collaboration and queued tasks can outlive the HTTP request that started them.
+func (h *Household) stopSpace(ctx context.Context, name string) error {
 	h.mu.Lock()
-	h.closed = true
-	spaces := make([]*Space, 0, len(h.spaces))
-	for _, entry := range h.spaces {
-		if entry.space != nil {
-			spaces = append(spaces, entry.space)
+	entry := h.spaces[name]
+	if entry == nil {
+		h.mu.Unlock()
+		return nil
+	}
+	if entry.ctx.Err() == nil {
+		entry.cancel()
+		if entry.requests == 0 {
+			close(entry.drained)
 		}
 	}
 	h.mu.Unlock()
-	var errs []error
-	for _, space := range spaces {
-		errs = append(errs, space.Shutdown(ctx))
+	if entry.space != nil {
+		if entry.space.Tasks != nil {
+			entry.space.Tasks.stop()
+		}
+		if entry.space.chat != nil {
+			entry.space.chat.cancelWorkers()
+		}
+	}
+	select {
+	case <-entry.drained:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	if entry.space != nil {
+		if err := entry.space.Shutdown(ctx); err != nil {
+			return err
+		}
+	}
+	h.mu.Lock()
+	delete(h.spaces, name)
+	h.mu.Unlock()
+	return nil
+}
+
+// completeDeletion returns accepted only once the intent is durable. A 202 leaves it in the
+// snapshot for the next start, without holding up other accounts or starting a polling worker.
+func (h *Household) completeDeletion(name string) (accepted bool, err error) {
+	gmailDone := h.gmail.cancelMember(name)
+	h.retire.Lock()
+	defer h.retire.Unlock()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	stopErr := h.stopSpace(ctx, name)
+	if err := h.accounts.SyncDeletionIntent(); err != nil {
+		return false, err
+	}
+	if stopErr != nil {
+		return true, stopErr
+	}
+	if err := waitGmail(ctx, gmailDone); err != nil {
+		return true, err
+	}
+	h.gmail.retire(name)
+	if err := removePrivateDirectory(h.dir, name); err != nil {
+		return true, err
+	}
+	return true, h.accounts.FinishDeletion(name)
+}
+
+func (h *Household) Shutdown(ctx context.Context) error {
+	gmailErr := h.gmail.shutdown(ctx)
+	h.retire.Lock()
+	defer h.retire.Unlock()
+	h.mu.Lock()
+	h.closed = true
+	names := make([]string, 0, len(h.spaces))
+	for name := range h.spaces {
+		names = append(names, name)
+	}
+	h.mu.Unlock()
+	errs := []error{gmailErr}
+	for _, name := range names {
+		errs = append(errs, h.stopSpace(ctx, name))
 	}
 	return errors.Join(errs...)
 }

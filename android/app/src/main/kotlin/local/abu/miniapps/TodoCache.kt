@@ -16,8 +16,27 @@ import java.nio.file.StandardCopyOption.ATOMIC_MOVE
 import java.nio.file.StandardCopyOption.REPLACE_EXISTING
 
 internal data class TimedTodo(val snapshot: TodoSnapshot, val timeMillis: Long)
-internal data class PendingTodo(val update: TodoUpdate, val command: TodoCommand.Change, val conflict: Boolean = false)
-internal data class TodoJournal(val timed: TimedTodo? = null, val pending: PendingTodo? = null)
+internal data class TodoOfflineOrigin(
+    val baseSnapshot: TodoSnapshot,
+    val editCount: Int = 1,
+)
+internal data class PendingTodo(
+    val update: TodoUpdate,
+    val command: TodoCommand.Change,
+    val conflict: Boolean = false,
+    val offlineOrigin: TodoOfflineOrigin? = null,
+)
+internal data class TodoOfflineDraft(
+    val baseSnapshot: TodoSnapshot,
+    val items: List<TodoItem>,
+    val updatedMillis: Long,
+    val editCount: Int = 1,
+)
+internal data class TodoJournal(
+    val timed: TimedTodo? = null,
+    val pending: PendingTodo? = null,
+    val offlineDraft: TodoOfflineDraft? = null,
+)
 
 // Private per-identity directory, fixed filenames. A journal replaces the snapshot and pending marker together.
 internal class TodoCache(private val root: File) {
@@ -88,7 +107,7 @@ internal class TodoCache(private val root: File) {
     fun data(identity: String): TodoJournal {
         val journal = file(identity, "journal")
         if (journal != null && journal.exists()) {
-            return read(journal, 512 * 1024) {
+            return readVersioned(journal, 512 * 1024, setOf(1, 2, 3)) { formatVersion ->
                 val timed = if (readBoolean()) {
                     val time = readLong()
                     require(time > 0)
@@ -100,30 +119,91 @@ internal class TodoCache(private val root: File) {
                     val update = TodoUpdate(readUTF(), readLong(), readItems())
                     val command = parseTodoCommand(readUTF()) as? TodoCommand.Change ?: error("Invalid pending command")
                     require(validTodoId(update.mutationId) && update.baseRevision in 0 until MaxTodoRevision && timed != null)
-                    PendingTodo(update, command, readBoolean())
+                    val conflict = readBoolean()
+                    val origin = if (formatVersion >= 3 && readBoolean()) {
+                        val base = TodoSnapshot(readLong(), readItems())
+                        val editCount = readInt()
+                        require(validTodoSnapshot(base) && editCount >= 1)
+                        TodoOfflineOrigin(base, editCount)
+                    } else null
+                    PendingTodo(update, command, conflict, origin)
                 } else null
-                TodoJournal(timed, pending)
+                val offlineDraft = if (formatVersion >= 2 && readBoolean()) {
+                    val base = TodoSnapshot(readLong(), readItems())
+                    val items = readItems()
+                    val updatedMillis = readLong()
+                    val editCount = readInt()
+                    require(
+                        timed != null &&
+                            pending == null &&
+                            validTodoSnapshot(base) &&
+                            validTodoItems(items) &&
+                            updatedMillis > 0 &&
+                            editCount >= 1,
+                    )
+                    TodoOfflineDraft(base, items, updatedMillis, editCount)
+                } else null
+                TodoJournal(timed, pending, offlineDraft)
             } ?: throw IOException("Invalid todo journal")
         }
         return TodoJournal()
     }
 
-    fun saveData(identity: String, journal: TodoJournal) = write(identity, "journal") {
-        writeBoolean(journal.timed != null)
-        journal.timed?.let { (snapshot, time) ->
-            require(validTodoSnapshot(snapshot) && time > 0)
-            writeLong(time)
-            writeLong(snapshot.revision)
-            writeItems(snapshot.items)
+    fun saveData(identity: String, journal: TodoJournal) {
+        val formatVersion = when {
+            journal.pending?.offlineOrigin != null -> 3
+            journal.offlineDraft != null -> 2
+            else -> 1
         }
-        writeBoolean(journal.pending != null)
-        journal.pending?.let { (update, command, conflict) ->
-            require(journal.timed != null && validTodoId(update.mutationId) && update.baseRevision in 0 until MaxTodoRevision)
-            writeUTF(update.mutationId)
-            writeLong(update.baseRevision)
-            writeItems(update.items)
-            writeUTF(commandJson(command))
-            writeBoolean(conflict)
+        write(
+            identity = identity,
+            name = "journal",
+            formatVersion = formatVersion,
+        ) {
+            writeBoolean(journal.timed != null)
+            journal.timed?.let { (snapshot, time) ->
+                require(validTodoSnapshot(snapshot) && time > 0)
+                writeLong(time)
+                writeLong(snapshot.revision)
+                writeItems(snapshot.items)
+            }
+            writeBoolean(journal.pending != null)
+            journal.pending?.let { (update, command, conflict, offlineOrigin) ->
+                require(journal.timed != null && validTodoId(update.mutationId) && update.baseRevision in 0 until MaxTodoRevision)
+                writeUTF(update.mutationId)
+                writeLong(update.baseRevision)
+                writeItems(update.items)
+                writeUTF(commandJson(command))
+                writeBoolean(conflict)
+                if (formatVersion >= 3) {
+                    writeBoolean(offlineOrigin != null)
+                    offlineOrigin?.let { origin ->
+                        require(validTodoSnapshot(origin.baseSnapshot) && origin.editCount >= 1)
+                        writeLong(origin.baseSnapshot.revision)
+                        writeItems(origin.baseSnapshot.items)
+                        writeInt(origin.editCount)
+                    }
+                }
+            }
+            if (formatVersion >= 2) {
+                val draft = journal.offlineDraft
+                writeBoolean(draft != null)
+                if (draft != null) {
+                    require(
+                        journal.timed != null &&
+                            journal.pending == null &&
+                            validTodoSnapshot(draft.baseSnapshot) &&
+                            validTodoItems(draft.items) &&
+                            draft.updatedMillis > 0 &&
+                            draft.editCount >= 1,
+                    )
+                    writeLong(draft.baseSnapshot.revision)
+                    writeItems(draft.baseSnapshot.items)
+                    writeItems(draft.items)
+                    writeLong(draft.updatedMillis)
+                    writeInt(draft.editCount)
+                }
+            }
         }
     }
 
@@ -156,7 +236,7 @@ internal class TodoCache(private val root: File) {
         return if (dir.isDirectory) File(dir, name) else null
     }
 
-    private fun write(identity: String, name: String, body: DataOutputStream.() -> Unit) {
+    private fun write(identity: String, name: String, formatVersion: Int = 1, body: DataOutputStream.() -> Unit) {
         val target = file(identity, name) ?: run {
             if (!root.isDirectory && !root.mkdirs()) throw IOException("Cannot create cache")
             val dirs = root.list() ?: throw IOException("Cannot list cache")
@@ -170,7 +250,7 @@ internal class TodoCache(private val root: File) {
         try {
             FileOutputStream(stage).use { stream ->
                 val data = DataOutputStream(stream.buffered())
-                data.writeInt(1)
+                data.writeInt(formatVersion)
                 data.body()
                 data.flush()
                 stream.fd.sync()
@@ -181,12 +261,21 @@ internal class TodoCache(private val root: File) {
         }
     }
 
-    private fun <T> read(path: File?, max: Int, body: DataInputStream.() -> T): T? {
+    private fun <T> read(path: File?, max: Int, body: DataInputStream.() -> T): T? =
+        readVersioned(path, max, setOf(1)) { body() }
+
+    private fun <T> readVersioned(
+        path: File?,
+        max: Int,
+        allowedVersions: Set<Int>,
+        body: DataInputStream.(Int) -> T,
+    ): T? {
         if (path == null || !path.isFile || path.length() !in 1..max.toLong()) return null
         return try {
             DataInputStream(path.inputStream().buffered()).use {
-                require(it.readInt() == 1)
-                val decoded = it.body()
+                val version = it.readInt()
+                require(version in allowedVersions)
+                val decoded = it.body(version)
                 require(it.read() == -1)
                 decoded
             }

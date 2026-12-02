@@ -7,15 +7,36 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withTimeoutOrNull
+import local.abu.data.AccountDeletionResult
 import local.abu.data.AuthClient
 import local.abu.data.AuthException
 import local.abu.data.AuthIdentity
+import local.abu.data.AuthSessionInfo
 import local.abu.data.AuthSessionResult
 import local.abu.data.HealthResult
 import local.abu.data.isValidAuthPassword
 import local.abu.data.normalizeAuthUsername
 import local.abu.data.normalizeInviteCode
 import local.abu.data.normalizeServerBaseUrl
+import java.time.Instant
+import java.time.OffsetDateTime
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
+
+private val SessionTimeFormatter = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm")
+
+internal fun parseRfc3339OrNull(value: String?): Instant? {
+    if (value.isNullOrBlank()) return null
+    return runCatching { OffsetDateTime.parse(value.trim()).toInstant() }.getOrNull()
+}
+
+internal fun formatSessionTimestamp(
+    rfc3339: String,
+    zone: ZoneId = ZoneId.systemDefault(),
+): String {
+    val instant = parseRfc3339OrNull(rfc3339) ?: return rfc3339
+    return SessionTimeFormatter.withZone(zone).format(instant)
+}
 
 internal enum class AuthTab(val label: String) {
     LOGIN("登录"),
@@ -27,6 +48,20 @@ internal enum class SessionPhase {
     RESTORING,
     OFFLINE_RECOVERY,
     AUTHENTICATED,
+}
+
+/**
+ * Strictly bounded local scope for viewing/editing already-cached MiniApps while in
+ * [SessionPhase.OFFLINE_RECOVERY]. Never grants authenticated API access or downgrades [SessionPhase].
+ */
+internal data class OfflineRecoveryScope(
+    val serverUrl: String,
+    val username: String,
+    val token: String,
+    val authGeneration: Long,
+) {
+    override fun toString(): String =
+        "OfflineRecoveryScope(serverUrl=$serverUrl, username=$username, authGeneration=$authGeneration)"
 }
 
 internal sealed interface HealthCheckState {
@@ -41,6 +76,26 @@ internal interface AuthService {
     suspend fun login(username: String, password: String, baseUrl: String): AuthSessionResult
     suspend fun me(token: String, baseUrl: String): AuthIdentity
     suspend fun logout(token: String, baseUrl: String)
+    suspend fun changePassword(token: String, currentPassword: String, newPassword: String, baseUrl: String) {
+        throw AuthException("当前服务器未启用修改密码接口", "auth_unavailable", 404)
+    }
+
+    suspend fun listSessions(token: String, baseUrl: String): List<AuthSessionInfo> {
+        throw AuthException("当前服务器未启用账号会话接口", "auth_unavailable", 404)
+    }
+
+    suspend fun revokeSession(token: String, sessionId: String, baseUrl: String) {
+        throw AuthException("当前服务器未启用账号会话接口", "auth_unavailable", 404)
+    }
+
+    suspend fun deleteAccount(
+        token: String,
+        currentPassword: String,
+        confirmUsername: String,
+        baseUrl: String,
+    ): AccountDeletionResult {
+        throw AuthException("当前服务器未启用账号注销接口", "auth_unavailable", 404)
+    }
 }
 
 internal class ClientAuthService(private val client: AuthClient) : AuthService {
@@ -63,12 +118,38 @@ internal class ClientAuthService(private val client: AuthClient) : AuthService {
     override suspend fun logout(token: String, baseUrl: String) {
         client.logout(token, overrideBaseUrl = baseUrl)
     }
+
+    override suspend fun changePassword(
+        token: String,
+        currentPassword: String,
+        newPassword: String,
+        baseUrl: String,
+    ) {
+        client.changePassword(token, currentPassword, newPassword, overrideBaseUrl = baseUrl)
+    }
+
+    override suspend fun listSessions(token: String, baseUrl: String): List<AuthSessionInfo> =
+        client.listSessions(token, overrideBaseUrl = baseUrl)
+
+    override suspend fun revokeSession(token: String, sessionId: String, baseUrl: String) {
+        client.revokeSession(token, sessionId, overrideBaseUrl = baseUrl)
+    }
+
+    override suspend fun deleteAccount(
+        token: String,
+        currentPassword: String,
+        confirmUsername: String,
+        baseUrl: String,
+    ): AccountDeletionResult =
+        client.deleteAccount(token, currentPassword, confirmUsername, overrideBaseUrl = baseUrl)
 }
 
 /**
  * Coordinates family-account authentication, startup session restoration (`/api/auth/me`),
- * offline recovery, logout/account switching, and 401 expiry without persisting passwords or
- * invite codes. Every transition increments `generation` so late async results cannot backfill.
+ * offline recovery, logout/account switching, account security (password rotation, session
+ * inspection/revocation, account deletion), and 401 expiry without persisting passwords or
+ * invite codes. Every session transition increments `generation` so late async results cannot
+ * backfill, display another user's sessions, or clear a newer identity.
  */
 internal class AuthController(
     private val connection: ConnectionPreference,
@@ -76,6 +157,7 @@ internal class AuthController(
     private val checkHealth: suspend (String) -> HealthResult,
     private val onActivateSession: (serverUrl: String, token: String, clearSavedDrafts: Boolean) -> Unit = { _, _, _ -> },
     private val onClearSession: (previousServerUrl: String, previousToken: String) -> Unit = { _, _ -> },
+    private val onPurgeAccountLocalData: (serverUrl: String, username: String, token: String) -> Unit = { _, _, _ -> },
 ) {
     val allowCleartext: Boolean get() = connection.allowCleartext
 
@@ -116,10 +198,84 @@ internal class AuthController(
         private set
     var restoreError by mutableStateOf<String?>(null)
         private set
+    private var offlineRecoveryAllowed by mutableStateOf(false)
     var healthState by mutableStateOf<HealthCheckState>(HealthCheckState.Idle)
         private set
 
+    // Family-account security state (strictly in memory; passwords/confirmations never persisted).
+    var currentPasswordInput by mutableStateOf("")
+        private set
+    var newPasswordInput by mutableStateOf("")
+        private set
+    var confirmNewPasswordInput by mutableStateOf("")
+        private set
+    var passwordChangeBusy by mutableStateOf(false)
+        private set
+    var passwordChangeError by mutableStateOf<String?>(null)
+        private set
+    var passwordChangeConfirmPending by mutableStateOf(false)
+        private set
+
+    var sessions by mutableStateOf<List<AuthSessionInfo>>(emptyList())
+        private set
+    var sessionsLoaded by mutableStateOf(false)
+        private set
+    var sessionsLoading by mutableStateOf(false)
+        private set
+    var sessionsError by mutableStateOf<String?>(null)
+        private set
+    var sessionsNotice by mutableStateOf<String?>(null)
+        private set
+    var revokingSessionId by mutableStateOf<String?>(null)
+        private set
+
+    var deleteConfirmUsernameInput by mutableStateOf("")
+        private set
+    var deletePasswordInput by mutableStateOf("")
+        private set
+    var deleteAccountBusy by mutableStateOf(false)
+        private set
+    var deleteAccountError by mutableStateOf<String?>(null)
+        private set
+
+    val canManageFamilyAccount: Boolean
+        get() = phase == SessionPhase.AUTHENTICATED &&
+            authMode == AuthMode.ACCOUNT &&
+            token.isNotBlank() &&
+            username.isNotBlank() &&
+            serverUrl.isNotBlank()
+
+    /**
+     * Non-null ONLY in [SessionPhase.OFFLINE_RECOVERY] after a connectivity or 5xx outage
+     * (never on 401/403/404/4xx or dev-token mode) when the same verified family account
+     * session is persisted in encrypted storage.
+     */
+    val offlineRecoveryScope: OfflineRecoveryScope?
+        get() {
+            if (phase != SessionPhase.OFFLINE_RECOVERY || !offlineRecoveryAllowed || busy) return null
+            if (authMode != AuthMode.ACCOUNT || !tokenPersisted) return null
+            val savedUrl = connection.serverUrl
+            val savedUser = connection.username
+            val savedToken = connection.token
+            if (savedUrl.isBlank() || savedUser.isBlank() || savedToken.isBlank()) return null
+            if (savedUrl != serverUrl || savedUser != username) return null
+            return OfflineRecoveryScope(savedUrl, savedUser, savedToken, generation)
+        }
+
+    val accountSecurityBusy: Boolean
+        get() = busy || passwordChangeBusy || revokingSessionId != null || deleteAccountBusy
+
+    val canConfirmDeleteAccount: Boolean
+        get() {
+            if (!canManageFamilyAccount || accountSecurityBusy) return false
+            val expected = normalizeAuthUsername(username) ?: return false
+            return username == expected &&
+                deleteConfirmUsernameInput == expected &&
+                deletePasswordInput.isNotEmpty()
+        }
+
     private var generation = 0L
+    private var sessionsRequestSeq = 0L
 
     private fun initialPhase(): SessionPhase = when {
         connection.token.isBlank() || connection.serverUrl.isBlank() -> SessionPhase.UNAUTHENTICATED
@@ -183,6 +339,7 @@ internal class AuthController(
         val ticket = ++generation
         busy = true
         restoreError = null
+        offlineRecoveryAllowed = false
         phase = SessionPhase.RESTORING
         try {
             val identity = service.me(savedToken, savedUrl)
@@ -196,6 +353,7 @@ internal class AuthController(
             usernameInput = identity.username
             authMode = AuthMode.ACCOUNT
             tokenPersisted = connection.persisted
+            resetAccountSecurityState()
             restoreError = null
             sessionNotice = null
             phase = SessionPhase.AUTHENTICATED
@@ -206,6 +364,7 @@ internal class AuthController(
             currentCoroutineContext().ensureActive()
             if (ticket != generation) return
             if (failure.statusCode == 401 || failure.code == "unauthorized") {
+                offlineRecoveryAllowed = false
                 expireSessionInternal(
                     previousUrl = savedUrl,
                     previousToken = savedToken,
@@ -213,12 +372,26 @@ internal class AuthController(
                     notice = "登录已失效，请重新登录",
                 )
             } else {
+                // Explicit 4xx rejections (including 403/404) are NOT valid authorization for offline recovery.
+                val status = failure.statusCode
+                val transientOutage = status == null || status >= 500
+                offlineRecoveryAllowed = transientOutage &&
+                    connection.authMode == AuthMode.ACCOUNT &&
+                    connection.persisted &&
+                    savedUrl.isNotBlank() &&
+                    savedToken.isNotBlank() &&
+                    connection.username.isNotBlank()
                 restoreError = failure.message ?: "无法连接服务器，请检查网络后重试"
                 phase = SessionPhase.OFFLINE_RECOVERY
             }
         } catch (_: Exception) {
             currentCoroutineContext().ensureActive()
             if (ticket != generation) return
+            offlineRecoveryAllowed = connection.authMode == AuthMode.ACCOUNT &&
+                connection.persisted &&
+                savedUrl.isNotBlank() &&
+                savedToken.isNotBlank() &&
+                connection.username.isNotBlank()
             restoreError = "无法连接服务器，请检查网络或服务地址后重试"
             phase = SessionPhase.OFFLINE_RECOVERY
         } finally {
@@ -348,6 +521,7 @@ internal class AuthController(
                 username = ""
                 authMode = AuthMode.DEV_TOKEN
                 tokenPersisted = applied.persisted
+                resetAccountSecurityState()
                 clearSecretsInMemory()
                 authError = null
                 sessionNotice = null
@@ -388,6 +562,7 @@ internal class AuthController(
                 authMode = AuthMode.NONE
                 tokenPersisted = false
                 usernameInput = ""
+                resetAccountSecurityState()
                 clearSecretsInMemory()
                 authError = null
                 restoreError = null
@@ -411,6 +586,7 @@ internal class AuthController(
         authMode = AuthMode.NONE
         tokenPersisted = false
         usernameInput = ""
+        resetAccountSecurityState()
         clearSecretsInMemory()
         authError = null
         restoreError = null
@@ -425,15 +601,416 @@ internal class AuthController(
      * built-in apps, or generated apps). Ignores stale 401s belonging to an already-replaced token.
      */
     fun handleApiUnauthorized(failedToken: String) {
+        handleSessionExpired(failedToken, customNotice = null)
+    }
+
+    private fun handleSessionExpired(failedToken: String, customNotice: String?) {
         if (failedToken.isBlank() || failedToken != token || phase != SessionPhase.AUTHENTICATED) return
         val preservedUser = if (authMode == AuthMode.ACCOUNT) username else ""
-        val notice = if (authMode == AuthMode.ACCOUNT) "登录已失效，请重新登录" else "访问凭证已失效，请重新登录"
+        val notice = customNotice
+            ?: if (authMode == AuthMode.ACCOUNT) "登录已失效，请重新登录" else "访问凭证已失效，请重新登录"
         generation++
         busy = false
         expireSessionInternal(
             previousUrl = serverUrl,
             previousToken = failedToken,
             preservedUsername = preservedUser,
+            notice = notice,
+        )
+    }
+
+    fun updateCurrentPasswordInput(value: String) {
+        currentPasswordInput = value
+        passwordChangeError = null
+    }
+
+    fun updateNewPasswordInput(value: String) {
+        newPasswordInput = value
+        passwordChangeError = null
+    }
+
+    fun updateConfirmNewPasswordInput(value: String) {
+        confirmNewPasswordInput = value
+        passwordChangeError = null
+    }
+
+    fun dismissPasswordChangeConfirmation() {
+        passwordChangeConfirmPending = false
+    }
+
+    fun clearPasswordChangeForm() {
+        currentPasswordInput = ""
+        newPasswordInput = ""
+        confirmNewPasswordInput = ""
+        passwordChangeError = null
+        passwordChangeConfirmPending = false
+    }
+
+    fun updateDeleteConfirmUsernameInput(value: String) {
+        deleteConfirmUsernameInput = value
+        deleteAccountError = null
+    }
+
+    fun updateDeletePasswordInput(value: String) {
+        deletePasswordInput = value
+        deleteAccountError = null
+    }
+
+    fun clearDeleteAccountForm() {
+        deleteConfirmUsernameInput = ""
+        deletePasswordInput = ""
+        deleteAccountError = null
+    }
+
+    fun clearAccountSecurityForms() {
+        clearPasswordChangeForm()
+        clearDeleteAccountForm()
+    }
+
+    fun requestPasswordChangeConfirmation(): Boolean {
+        if (!canManageFamilyAccount || accountSecurityBusy) return false
+        val validationError = validatePasswordChangeInputs()
+        if (validationError != null) {
+            passwordChangeError = validationError
+            passwordChangeConfirmPending = false
+            return false
+        }
+        passwordChangeError = null
+        passwordChangeConfirmPending = true
+        return true
+    }
+
+    /**
+     * Rotates the current family account's password via `POST /api/auth/password`.
+     * Never auto-replays on network uncertainty or 429/404, never trims passwords, and clears
+     * local session without calling `POST /api/auth/logout` when the server confirms rotation.
+     */
+    suspend fun submitChangePassword(): Boolean {
+        if (!canManageFamilyAccount || accountSecurityBusy) return false
+        val validationError = validatePasswordChangeInputs()
+        if (validationError != null) {
+            passwordChangeError = validationError
+            passwordChangeConfirmPending = false
+            return false
+        }
+        val capturedGen = generation
+        val capturedUrl = serverUrl
+        val capturedToken = token
+        val capturedUser = username
+        val curPwd = currentPasswordInput
+        val newPwd = newPasswordInput
+        passwordChangeConfirmPending = false
+        passwordChangeBusy = true
+        passwordChangeError = null
+        return try {
+            service.changePassword(capturedToken, curPwd, newPwd, capturedUrl)
+            currentCoroutineContext().ensureActive()
+            if (!isSameActiveAccount(capturedGen, capturedUrl, capturedToken, capturedUser)) return false
+            completeInvalidatedAccountSession(
+                previousUrl = capturedUrl,
+                previousToken = capturedToken,
+                preservedUsername = capturedUser,
+                notice = "密码已修改，本机及其他设备登录均已退出，请使用新密码重新登录",
+            )
+            true
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (failure: AuthException) {
+            currentCoroutineContext().ensureActive()
+            if (!isSameActiveAccount(capturedGen, capturedUrl, capturedToken, capturedUser)) return false
+            when {
+                failure.code == "invalid_credentials" -> {
+                    passwordChangeError = "当前密码不正确，请重新输入（本次登录未受影响）"
+                }
+                failure.statusCode == 401 || failure.code == "unauthorized" -> {
+                    handleSessionExpired(capturedToken, customNotice = "登录已失效，请重新登录")
+                }
+                failure.statusCode == 429 || failure.code == "rate_limited" -> {
+                    passwordChangeError = "修改密码尝试过于频繁，请稍后再试（未自动重试）"
+                }
+                failure.statusCode == 404 || failure.code == "auth_unavailable" -> {
+                    passwordChangeError = "当前服务器暂不支持修改密码"
+                }
+                failure.code == "connection_failed" -> {
+                    passwordChangeError = "网络连接异常，无法确认密码是否已修改。请勿自动重试；如登录已失效请使用新密码重新登录。"
+                }
+                else -> {
+                    passwordChangeError = failure.message ?: "修改密码失败，请确认后重试"
+                }
+            }
+            false
+        } catch (_: Exception) {
+            currentCoroutineContext().ensureActive()
+            if (!isSameActiveAccount(capturedGen, capturedUrl, capturedToken, capturedUser)) return false
+            passwordChangeError = "网络连接异常，无法确认密码是否已修改。请勿自动重试；如登录已失效请使用新密码重新登录。"
+            false
+        } finally {
+            if (capturedGen == generation) {
+                passwordChangeBusy = false
+            }
+        }
+    }
+
+    /** Loads the current family account's active sessions (`GET /api/auth/sessions`). */
+    suspend fun loadSessions() {
+        if (!canManageFamilyAccount) return
+        val capturedGen = generation
+        val capturedUrl = serverUrl
+        val capturedToken = token
+        val capturedUser = username
+        val seq = ++sessionsRequestSeq
+        sessionsLoading = true
+        sessionsError = null
+        sessionsNotice = null
+        try {
+            val loaded = service.listSessions(capturedToken, capturedUrl)
+            currentCoroutineContext().ensureActive()
+            if (!isSameActiveAccount(capturedGen, capturedUrl, capturedToken, capturedUser) || seq != sessionsRequestSeq) {
+                return
+            }
+            sessions = loaded.sortedWith(
+                compareByDescending<AuthSessionInfo> { it.current }
+                    .thenByDescending { parseRfc3339OrNull(it.createdAt) ?: Instant.EPOCH },
+            )
+            sessionsLoaded = true
+            sessionsError = null
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (failure: AuthException) {
+            currentCoroutineContext().ensureActive()
+            if (!isSameActiveAccount(capturedGen, capturedUrl, capturedToken, capturedUser) || seq != sessionsRequestSeq) {
+                return
+            }
+            when {
+                failure.statusCode == 401 || failure.code == "unauthorized" -> {
+                    handleSessionExpired(capturedToken, customNotice = "登录已失效，请重新登录")
+                }
+                failure.statusCode == 429 || failure.code == "rate_limited" -> {
+                    sessionsError = "查询登录列表过于频繁，请稍后再试"
+                }
+                failure.statusCode == 404 || failure.code == "auth_unavailable" -> {
+                    sessionsError = "当前服务器暂不支持查看有效登录列表"
+                }
+                failure.code == "connection_failed" -> {
+                    sessionsError = "无法连接服务器，未能获取有效登录列表，请检查网络后手动刷新"
+                }
+                else -> {
+                    sessionsError = failure.message ?: "获取有效登录列表失败，请稍后刷新"
+                }
+            }
+        } catch (_: Exception) {
+            currentCoroutineContext().ensureActive()
+            if (!isSameActiveAccount(capturedGen, capturedUrl, capturedToken, capturedUser) || seq != sessionsRequestSeq) {
+                return
+            }
+            sessionsError = "无法连接服务器，未能获取有效登录列表，请检查网络后手动刷新"
+        } finally {
+            if (capturedGen == generation && seq == sessionsRequestSeq) {
+                sessionsLoading = false
+            }
+        }
+    }
+
+    /**
+     * Revokes one active session (`DELETE /api/auth/sessions/{id}`).
+     * Revoking the current session clears local credentials without posting `/api/auth/logout`;
+     * revoking another session keeps local login active and removes that entry from the list.
+     */
+    suspend fun revokeSession(session: AuthSessionInfo): Boolean {
+        if (!canManageFamilyAccount || accountSecurityBusy) return false
+        val capturedGen = generation
+        val capturedUrl = serverUrl
+        val capturedToken = token
+        val capturedUser = username
+        revokingSessionId = session.id
+        sessionsError = null
+        sessionsNotice = null
+        return try {
+            service.revokeSession(capturedToken, session.id, capturedUrl)
+            currentCoroutineContext().ensureActive()
+            if (!isSameActiveAccount(capturedGen, capturedUrl, capturedToken, capturedUser)) return false
+            if (session.current) {
+                completeInvalidatedAccountSession(
+                    previousUrl = capturedUrl,
+                    previousToken = capturedToken,
+                    preservedUsername = capturedUser,
+                    notice = "已撤销当前登录，请重新登录",
+                )
+            } else {
+                sessions = sessions.filterNot { it.id == session.id }
+                sessionsNotice = "已撤销该登录会话，本机登录保持有效"
+            }
+            true
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (failure: AuthException) {
+            currentCoroutineContext().ensureActive()
+            if (!isSameActiveAccount(capturedGen, capturedUrl, capturedToken, capturedUser)) return false
+            when {
+                failure.statusCode == 401 || failure.code == "unauthorized" -> {
+                    handleSessionExpired(capturedToken, customNotice = "登录已失效，请重新登录")
+                }
+                failure.statusCode == 404 && failure.code == "session_not_found" -> {
+                    sessionsError = "该会话不存在或已失效，请刷新列表核对"
+                }
+                failure.statusCode == 404 || failure.code == "auth_unavailable" -> {
+                    sessionsError = "当前服务器暂不支持撤销登录会话"
+                }
+                failure.statusCode == 429 || failure.code == "rate_limited" -> {
+                    sessionsError = "操作过于频繁，请稍后再试（未自动重试）"
+                }
+                failure.code == "connection_failed" -> {
+                    sessionsError = "网络连接异常，无法确认该会话是否已撤销，请稍后刷新列表确认"
+                }
+                else -> {
+                    sessionsError = failure.message ?: "撤销会话失败，请稍后刷新确认"
+                }
+            }
+            false
+        } catch (_: Exception) {
+            currentCoroutineContext().ensureActive()
+            if (!isSameActiveAccount(capturedGen, capturedUrl, capturedToken, capturedUser)) return false
+            sessionsError = "网络连接异常，无法确认该会话是否已撤销，请稍后刷新列表确认"
+            false
+        } finally {
+            if (capturedGen == generation && revokingSessionId == session.id) {
+                revokingSessionId = null
+            }
+        }
+    }
+
+    /**
+     * Permanently deletes the current family account (`POST /api/auth/delete-account`).
+     * Requires exact character-for-character manual entry of the verified canonical username
+     * (never trimmed, normalized, or case-folded) and current password, never auto-retries,
+     * distinguishes `DELETED` (204) vs `PENDING` (202), never claims deletion on error/401 unauthorized,
+     * and never purges or logs out a newer identity if the response arrives late.
+     */
+    suspend fun submitDeleteAccount(): AccountDeletionResult? {
+        if (!canManageFamilyAccount || accountSecurityBusy) return null
+        val capturedGen = generation
+        val capturedUrl = serverUrl
+        val capturedToken = token
+        val capturedUser = username
+        val expectedCanonicalUser = normalizeAuthUsername(capturedUser)
+        val rawConfirmUsername = deleteConfirmUsernameInput
+        val rawPassword = deletePasswordInput
+        if (expectedCanonicalUser == null ||
+            capturedUser != expectedCanonicalUser ||
+            rawConfirmUsername != expectedCanonicalUser
+        ) {
+            deleteAccountError = "请逐字精确输入当前账号名（$capturedUser），区分大小写且不含多余空格"
+            return null
+        }
+        if (rawPassword.isEmpty()) {
+            deleteAccountError = "请输入当前密码以确认注销"
+            return null
+        }
+        if (!isValidAuthPassword(rawPassword)) {
+            deleteAccountError = "当前密码不正确，未执行注销，本机登录保持不变"
+            return null
+        }
+        deleteAccountBusy = true
+        deleteAccountError = null
+        return try {
+            val result = service.deleteAccount(capturedToken, rawPassword, rawConfirmUsername, capturedUrl)
+            currentCoroutineContext().ensureActive()
+            if (!isSameActiveAccount(capturedGen, capturedUrl, capturedToken, capturedUser)) return null
+            onPurgeAccountLocalData(capturedUrl, capturedUser, capturedToken)
+            val notice = when (result) {
+                AccountDeletionResult.DELETED ->
+                    "账号 @$capturedUser 已删除，本机登录与可定位私有残留已清理。"
+                AccountDeletionResult.PENDING ->
+                    "账号 @$capturedUser 注销请求已受理，服务器仍在清理；本机登录与可定位私有残留已清理。"
+            }
+            completeInvalidatedAccountSession(
+                previousUrl = capturedUrl,
+                previousToken = capturedToken,
+                preservedUsername = "",
+                notice = notice,
+            )
+            result
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (failure: AuthException) {
+            currentCoroutineContext().ensureActive()
+            if (!isSameActiveAccount(capturedGen, capturedUrl, capturedToken, capturedUser)) return null
+            when {
+                failure.code == "invalid_credentials" -> {
+                    deleteAccountError = "当前密码不正确，未执行注销，本机登录保持不变"
+                }
+                failure.statusCode == 401 || failure.code == "unauthorized" -> {
+                    handleSessionExpired(
+                        failedToken = capturedToken,
+                        customNotice = "当前会话已失效，请重新登录；无法仅凭此结果确认账号是否已注销",
+                    )
+                }
+                failure.code == "confirmation_mismatch" -> {
+                    deleteAccountError = "确认账号名不匹配，请完整输入当前账号名后再试（未执行注销）"
+                }
+                failure.statusCode == 429 || failure.code == "rate_limited" -> {
+                    deleteAccountError = "注销尝试过于频繁，请稍后再试（未执行注销，未自动重试）"
+                }
+                failure.statusCode == 503 || failure.code == "service_unavailable" -> {
+                    deleteAccountError = "服务器当前忙或暂不可用（503），注销未能完成，请稍后手动重试"
+                }
+                failure.statusCode == 404 || failure.code == "auth_unavailable" -> {
+                    deleteAccountError = "当前服务器暂不支持账号注销"
+                }
+                failure.code == "connection_failed" -> {
+                    deleteAccountError = "网络回执不明，无法确认服务器是否已受理注销。请勿自动重试；请检查网络后确认登录状态。"
+                }
+                else -> {
+                    val detail = failure.message?.takeIf { it.isNotBlank() } ?: "服务器响应异常"
+                    deleteAccountError = "$detail（未能确认注销完成）"
+                }
+            }
+            null
+        } catch (_: Exception) {
+            currentCoroutineContext().ensureActive()
+            if (!isSameActiveAccount(capturedGen, capturedUrl, capturedToken, capturedUser)) return null
+            deleteAccountError = "网络回执不明，无法确认服务器是否已受理注销。请勿自动重试；请检查网络后确认登录状态。"
+            null
+        } finally {
+            if (capturedGen == generation) {
+                deleteAccountBusy = false
+            }
+        }
+    }
+
+    private fun validatePasswordChangeInputs(): String? {
+        if (currentPasswordInput.isEmpty()) return "请输入当前密码"
+        if (!isValidAuthPassword(currentPasswordInput)) return "当前密码不正确（密码长度需为 8–128 字节）"
+        if (!isValidAuthPassword(newPasswordInput)) return "新密码长度需为 8–128 字节"
+        if (newPasswordInput != confirmNewPasswordInput) return "两次输入的新密码不一致"
+        if (newPasswordInput == currentPasswordInput) return "新密码不能与当前密码相同"
+        return null
+    }
+
+    private fun isSameActiveAccount(
+        expectedGeneration: Long,
+        expectedUrl: String,
+        expectedToken: String,
+        expectedUsername: String,
+    ): Boolean = expectedGeneration == generation &&
+        phase == SessionPhase.AUTHENTICATED &&
+        authMode == AuthMode.ACCOUNT &&
+        serverUrl == expectedUrl &&
+        token == expectedToken &&
+        username == expectedUsername
+
+    private fun completeInvalidatedAccountSession(
+        previousUrl: String,
+        previousToken: String,
+        preservedUsername: String,
+        notice: String,
+    ) {
+        generation++
+        busy = false
+        expireSessionInternal(
+            previousUrl = previousUrl,
+            previousToken = previousToken,
+            preservedUsername = preservedUsername,
             notice = notice,
         )
     }
@@ -484,6 +1061,7 @@ internal class AuthController(
                 usernameInput = applied.username
                 authMode = AuthMode.ACCOUNT
                 tokenPersisted = applied.persisted
+                resetAccountSecurityState()
                 clearSecretsInMemory()
                 authError = null
                 sessionNotice = null
@@ -509,6 +1087,7 @@ internal class AuthController(
         tokenPersisted = false
         serverUrlInput = previousUrl.ifBlank { connection.serverUrl }
         usernameInput = preservedUsername
+        resetAccountSecurityState()
         clearSecretsInMemory()
         authTab = AuthTab.LOGIN
         authError = null
@@ -518,9 +1097,24 @@ internal class AuthController(
         phase = SessionPhase.UNAUTHENTICATED
     }
 
+    private fun resetAccountSecurityState() {
+        offlineRecoveryAllowed = false
+        sessionsRequestSeq++
+        sessions = emptyList()
+        sessionsLoaded = false
+        sessionsLoading = false
+        sessionsError = null
+        sessionsNotice = null
+        revokingSessionId = null
+        passwordChangeBusy = false
+        deleteAccountBusy = false
+        clearAccountSecurityForms()
+    }
+
     private fun clearSecretsInMemory() {
         passwordInput = ""
         inviteCodeInput = ""
         devTokenInput = ""
+        clearAccountSecurityForms()
     }
 }

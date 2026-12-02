@@ -48,10 +48,13 @@ class GeneratedAppsClient(
             }
         }
 
-    suspend fun jobs(dev: String): GeneratedJobs = json(dev, HttpMethod.Get, drafts, max = 384 * 1024) {
+    suspend fun jobs(dev: String): GeneratedJobs = jobsPage(dev, null)
+
+    suspend fun jobsPage(dev: String, before: String?): GeneratedJobs = json(dev, HttpMethod.Get,
+        before?.let { "$drafts?before=${validateBotId(it)}" } ?: drafts, max = 384 * 1024) {
         it.exact("jobs", "modelConfigured")
         val list = it.getValue("jobs").jsonArray
-        require(list.size <= 300)
+        require(list.size <= GENERATED_JOBS_PAGE_SIZE)
         val jobs = list.map { node -> summary(node.jsonObject, false) }
         require(jobs.distinctBy { j -> j.id }.size == jobs.size)
         val configured = it.getValue("modelConfigured").jsonPrimitive

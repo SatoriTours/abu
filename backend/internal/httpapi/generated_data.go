@@ -1,9 +1,9 @@
 package httpapi
 
 import (
+	"database/sql"
 	"encoding/json"
 	"net/http"
-	"slices"
 )
 
 type genData struct {
@@ -93,35 +93,44 @@ func (g *Generated) dataRoute(w http.ResponseWriter, r *http.Request, app string
 		genUnavailable(w)
 		return
 	}
-	i := g.state.app(app)
-	if i < 0 {
-		genMissing(w)
+	var d genData
+	var raw []byte
+	if e := g.db.QueryRow("SELECT doc FROM gen_apps WHERE id=?", app).Scan(&raw); !g.found(e) {
+		g.missing(w)
 		return
 	}
-	a := g.state.Apps[i]
+	if json.Unmarshal(raw, &d) != nil || !d.valid() {
+		g.fail()
+		genUnavailable(w)
+		return
+	}
 	if r.Method == "GET" {
-		a.Data.respond(w)
+		d.respond(w)
 		return
 	}
-	if a.Data.MutationID == in.MutationID {
-		if a.Data.Fingerprint == fingerprint {
-			a.Data.respond(w)
+	if d.MutationID == in.MutationID {
+		if d.Fingerprint == fingerprint {
+			d.respond(w)
 		} else {
 			apiError(w, 409, "mutation_conflict")
 		}
 		return
 	}
-	if a.Data.Revision != in.BaseRevision {
+	if d.Revision != in.BaseRevision {
 		apiError(w, 409, "revision_conflict")
 		return
 	}
-	a.Data = genData{a.Data.Revision + 1, in.Document, in.MutationID, fingerprint}
-	next := g.state
-	next.Apps = slices.Clone(next.Apps)
-	next.Apps[i] = a
-	if code := g.save(next); code != "" {
+	d = genData{d.Revision + 1, in.Document, in.MutationID, fingerprint}
+	if code := g.write(func(tx *sql.Tx) error {
+		b, e := json.Marshal(d)
+		if e != nil {
+			return e
+		}
+		_, e = tx.Exec("UPDATE gen_apps SET doc=? WHERE id=?", string(b), app)
+		return e
+	}); code != "" {
 		genSaveError(w, code)
 		return
 	}
-	a.Data.respond(w)
+	d.respond(w)
 }

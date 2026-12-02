@@ -14,17 +14,6 @@ type chatExtras struct {
 	Runs     []CollaborationRun `json:"runs,omitempty"`
 }
 
-func (x *chatExtras) empty() bool { return len(x.Memories)+len(x.Grants)+len(x.Runs) == 0 }
-func (x *chatExtras) dropSession(bot, session string) {
-	x.Grants = slices.DeleteFunc(slices.Clone(x.Grants), func(g collabGrant) bool { return g.BotID == bot && (session == "" || g.SessionID == session) })
-	x.Runs = slices.DeleteFunc(slices.Clone(x.Runs), func(r CollaborationRun) bool { return r.BotID == bot && (session == "" || r.SessionID == session) })
-}
-func (x *chatExtras) dropOwner(bot string) bool {
-	n := len(x.Memories) + len(x.Grants) + len(x.Runs)
-	x.dropSession(bot, "")
-	x.Memories = slices.DeleteFunc(slices.Clone(x.Memories), func(m savedMemory) bool { return m.BotID == bot })
-	return n != len(x.Memories)+len(x.Grants)+len(x.Runs)
-}
 func (x *chatExtras) load(raw []byte, bots *Bots, sessions map[[2]string]bool) bool {
 	// This private subdocument is only written by the Go store. Reject missing, duplicate,
 	// null, unknown or mis-cased fields rather than decoding damaged grants as authorization.

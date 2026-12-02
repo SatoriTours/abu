@@ -141,7 +141,7 @@ func TestHistoryPagesBeyondOneDefaultPage(t *testing.T) {
 	}
 }
 
-func TestSessionMessageLimitIsEnforced(t *testing.T) {
+func TestFullLegacySessionCanKeepGrowing(t *testing.T) {
 	var rows []string
 	for i := 0; i < maxSessionMessages; i++ {
 		rows = append(rows, messageJSON(fmt.Sprintf("full-%d", i), defaultBotID, defaultSessionID, "内容"))
@@ -155,8 +155,7 @@ func TestSessionMessageLimitIsEnforced(t *testing.T) {
 	if err != nil {
 		t.Fatalf("full snapshot rejected: %v", err)
 	}
-	if w := request(h, "POST", `{"id":"overflow","content":"再来一条"}`, testToken); w.Code != 409 ||
-		!strings.Contains(w.Body.String(), "history_limit") {
+	if w := request(h, "POST", `{"id":"overflow","content":"再来一条"}`, testToken); w.Code != 201 {
 		t.Fatalf("session limit status=%d body=%s", w.Code, w.Body.String())
 	}
 	if w := chatRequest(h, "POST", "/api/chat/sessions", `{"id":"work"}`); w.Code != 201 {

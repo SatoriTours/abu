@@ -182,6 +182,81 @@ class AuthClientTest {
     }
 
     @Test
+    fun sessionManagementUsesBearerAndDoesNotReplayFailedPasswordChange() = runBlocking {
+        var writes = 0
+        val id = "s_" + "x".repeat(43)
+        HttpClient(MockEngine { request ->
+            assertEquals("Bearer account-token", request.headers[HttpHeaders.Authorization])
+            when (request.method) {
+                HttpMethod.Get -> {
+                    assertEquals("/api/auth/sessions", request.url.encodedPath)
+                    respond("""{"sessions":[{"id":"$id","current":true,"createdAt":"2026-01-01T00:00:00Z","expiresAt":"2026-02-01T00:00:00Z"}]}""", HttpStatusCode.OK, jsonHeaders)
+                }
+                HttpMethod.Delete -> {
+                    assertEquals("/api/auth/sessions/$id", request.url.encodedPath)
+                    respond("", HttpStatusCode.NoContent)
+                }
+                HttpMethod.Post -> {
+                    writes++
+                    assertEquals("/api/auth/password", request.url.encodedPath)
+                    val payload = Json.parseToJsonElement(request.body.toByteArray().decodeToString()).jsonObject
+                    assertEquals(" oldpass ", payload.getValue("currentPassword").jsonPrimitive.content)
+                    assertEquals(" newpass ", payload.getValue("newPassword").jsonPrimitive.content)
+                    respond("""{"error":"invalid_credentials"}""", HttpStatusCode.Unauthorized, jsonHeaders)
+                }
+                else -> error("unexpected request")
+            }
+        }) { followRedirects = false }.use { http ->
+            val auth = AuthClient(http)
+            val session = auth.listSessions("account-token").single()
+            assertTrue(session.current)
+            assertEquals(id, session.id)
+            auth.revokeSession("account-token", session.id)
+            assertFailsWith<AuthException> { auth.revokeSession("account-token", "../logout") }
+            val error = assertFailsWith<AuthException> { auth.changePassword("account-token", " oldpass ", " newpass ") }
+            assertEquals("invalid_credentials", error.code)
+            assertEquals(1, writes)
+        }
+    }
+
+    @Test
+    fun deletionAcceptsOnlyExplicitCompletedOrPendingReceipts() = runBlocking {
+        for ((status, expected) in listOf(
+            HttpStatusCode.NoContent to AccountDeletionResult.DELETED,
+            HttpStatusCode.Accepted to AccountDeletionResult.PENDING,
+            HttpStatusCode.OK to null,
+            HttpStatusCode.ServiceUnavailable to null,
+        )) {
+            var calls = 0
+            HttpClient(MockEngine { request ->
+                calls++
+                assertEquals(HttpMethod.Post, request.method)
+                assertEquals("/api/auth/delete-account", request.url.encodedPath)
+                assertEquals("Bearer member", request.headers[HttpHeaders.Authorization])
+                val payload = Json.parseToJsonElement(request.body.toByteArray().decodeToString()).jsonObject
+                assertEquals(" oldpass ", payload.getValue("currentPassword").jsonPrimitive.content)
+                assertEquals("alice", payload.getValue("confirmUsername").jsonPrimitive.content)
+                respond("", status)
+            }) { followRedirects = false }.use { http ->
+                val auth = AuthClient(http)
+                if (expected == null) assertFailsWith<AuthException> { auth.deleteAccount("member", " oldpass ", "alice") }
+                else assertEquals(expected, auth.deleteAccount("member", " oldpass ", "alice"))
+                assertEquals(1, calls)
+            }
+        }
+    }
+
+    @Test
+    fun unexpectedBodyIsNotAnAccountDeletionReceipt() = runBlocking {
+        HttpClient(MockEngine { respond("<html>proxy</html>", HttpStatusCode.Accepted) }) {
+            followRedirects = false
+        }.use { http ->
+            val failure = assertFailsWith<AuthException> { AuthClient(http).deleteAccount("member", "password", "alice") }
+            assertEquals("invalid_response", failure.code)
+        }
+    }
+
+    @Test
     fun cancellationIsRethrownAndNetworkErrorsMapToConnectionFailed() = runBlocking {
         HttpClient(MockEngine { throw CancellationException("cancelled") }) {
             followRedirects = false

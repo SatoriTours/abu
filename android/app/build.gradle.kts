@@ -32,4 +32,5 @@ dependencies {
     implementation(libs.compose.material3)
     implementation(libs.coroutines.android)
     implementation(libs.serialization.json)
+    implementation(libs.work.runtime.ktx)
 }

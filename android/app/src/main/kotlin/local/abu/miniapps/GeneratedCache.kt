@@ -8,11 +8,30 @@ import java.io.IOException
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption.ATOMIC_MOVE
 import java.nio.file.StandardCopyOption.REPLACE_EXISTING
+import kotlinx.serialization.json.JsonObject
 import local.abu.data.*
 
 internal data class GeneratedTimed(val snapshot: GeneratedSnapshot, val millis: Long)
-internal data class GeneratedPending(val update: GeneratedUpdate, val conflict: Boolean = false)
-internal data class GeneratedJournal(val timed: GeneratedTimed? = null, val pending: GeneratedPending? = null)
+internal data class GeneratedOfflineOrigin(
+    val baseSnapshot: GeneratedSnapshot,
+    val editCount: Int = 1,
+)
+internal data class GeneratedPending(
+    val update: GeneratedUpdate,
+    val conflict: Boolean = false,
+    val offlineOrigin: GeneratedOfflineOrigin? = null,
+)
+internal data class GeneratedOfflineDraft(
+    val baseSnapshot: GeneratedSnapshot,
+    val document: JsonObject,
+    val updatedMillis: Long,
+    val editCount: Int = 1,
+)
+internal data class GeneratedJournal(
+    val timed: GeneratedTimed? = null,
+    val pending: GeneratedPending? = null,
+    val offlineDraft: GeneratedOfflineDraft? = null,
+)
 
 internal class GeneratedCache(private val root: File) {
     @Synchronized fun bundle(identity: String, app: String, version: Int): GeneratedBundle? {
@@ -51,8 +70,9 @@ internal class GeneratedCache(private val root: File) {
     @Synchronized fun journal(identity: String, app: String): GeneratedJournal {
         val path = file(identity, app, "journal")
         if (!path.exists()) return GeneratedJournal()
-        return read(path, 2 * GENERATED_FILE_LIMIT + 1024) {
-            require(readInt() == 1)
+        return read(path, 4 * GENERATED_FILE_LIMIT + 4096) {
+            val formatVersion = readInt()
+            require(formatVersion in 1..3)
             val timed = if (readBoolean()) {
                 val millis = readLong().also { require(it > 0) }
                 val revision = readLong().also { require(it in 0..GENERATED_MAX_REVISION) }
@@ -63,15 +83,36 @@ internal class GeneratedCache(private val root: File) {
                 val revision = readLong().also { require(it in 0 until GENERATED_MAX_REVISION) }
                 val conflict = readBoolean()
                 require(timed != null && (conflict || revision == timed.snapshot.revision))
-                GeneratedPending(GeneratedUpdate(id, revision, parseGeneratedDocument(readText())), conflict)
+                val doc = parseGeneratedDocument(readText())
+                val origin = if (formatVersion >= 3 && readBoolean()) {
+                    val baseRev = readLong().also { require(it in 0..GENERATED_MAX_REVISION) }
+                    val baseDoc = parseGeneratedDocument(readText())
+                    val editCount = readInt().also { require(it >= 1) }
+                    GeneratedOfflineOrigin(GeneratedSnapshot(baseRev, baseDoc), editCount)
+                } else null
+                GeneratedPending(GeneratedUpdate(id, revision, doc), conflict, origin)
             } else null
-            GeneratedJournal(timed, pending)
+            val offlineDraft = if (formatVersion >= 2 && readBoolean()) {
+                val baseRev = readLong().also { require(it in 0..GENERATED_MAX_REVISION) }
+                val baseDoc = parseGeneratedDocument(readText())
+                val draftDoc = parseGeneratedDocument(readText())
+                val updatedMillis = readLong().also { require(it > 0) }
+                val editCount = readInt().also { require(it >= 1) }
+                require(timed != null && pending == null)
+                GeneratedOfflineDraft(GeneratedSnapshot(baseRev, baseDoc), draftDoc, updatedMillis, editCount)
+            } else null
+            GeneratedJournal(timed, pending, offlineDraft)
         } ?: throw IOException("Invalid generated-app journal")
     }
 
     @Synchronized fun storeJournal(identity: String, app: String, journal: GeneratedJournal) {
+        val formatVersion = when {
+            journal.pending?.offlineOrigin != null -> 3
+            journal.offlineDraft != null -> 2
+            else -> 1
+        }
         write(file(identity, app, "journal")) {
-            writeInt(1)
+            writeInt(formatVersion)
             writeBoolean(journal.timed != null)
             journal.timed?.let {
                 require(it.millis > 0 && it.snapshot.revision in 0..GENERATED_MAX_REVISION)
@@ -84,6 +125,34 @@ internal class GeneratedCache(private val root: File) {
                 require(journal.timed != null && (pending.conflict || journal.timed.snapshot.revision == update.baseRevision))
                 writeUTF(update.mutationId); writeLong(update.baseRevision); writeBoolean(pending.conflict)
                 writeText(update.document.toString())
+                if (formatVersion >= 3) {
+                    val origin = pending.offlineOrigin
+                    writeBoolean(origin != null)
+                    if (origin != null) {
+                        require(origin.baseSnapshot.revision in 0..GENERATED_MAX_REVISION && origin.editCount >= 1)
+                        writeLong(origin.baseSnapshot.revision)
+                        writeText(origin.baseSnapshot.document.toString())
+                        writeInt(origin.editCount)
+                    }
+                }
+            }
+            if (formatVersion >= 2) {
+                val draft = journal.offlineDraft
+                writeBoolean(draft != null)
+                if (draft != null) {
+                    require(
+                        journal.timed != null &&
+                            journal.pending == null &&
+                            draft.baseSnapshot.revision in 0..GENERATED_MAX_REVISION &&
+                            draft.updatedMillis > 0 &&
+                            draft.editCount >= 1,
+                    )
+                    writeLong(draft.baseSnapshot.revision)
+                    writeText(draft.baseSnapshot.document.toString())
+                    writeText(draft.document.toString())
+                    writeLong(draft.updatedMillis)
+                    writeInt(draft.editCount)
+                }
             }
         }
     }

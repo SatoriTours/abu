@@ -2,10 +2,12 @@ package httpapi
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
+	"net/url"
 	"regexp"
 	"slices"
 	"strconv"
@@ -37,6 +39,7 @@ type task struct {
 }
 
 type storedTask struct {
+	PlanID string `json:"planId,omitempty"`
 	task
 	Instructions string `json:"instructionsSnapshot"`
 }
@@ -51,25 +54,31 @@ type taskResponse struct {
 	Task task `json:"task"`
 }
 
+// One physical model call can outlive its cancelled row (and even a recreated
+// role with the same IDs). seq identifies the original durable generation.
+type taskFlight struct {
+	seq               int64
+	bot, id           string
+	cancel            context.CancelFunc
+	cancelled, purged bool
+}
+
 // TaskAPI owns the dev-only local task store and its single model worker.
 type TaskAPI struct {
-	mu           sync.Mutex
-	path         string
-	tasks        []storedTask
-	bots         *Bots
-	provider     model.Completer
-	timeout      time.Duration
-	draftTimeout time.Duration
-	handler      http.Handler
-	wake         chan struct{}
-	done         chan struct{}
-	workerCtx    context.Context
-	stop         context.CancelFunc
-	activeCancel context.CancelFunc
-	// The running task is tracked by identity, never by slice index: a role deletion can
-	// remove earlier rows while the model call is unlocked.
-	activeBot     string
-	activeTask    string
+	mu    sync.Mutex
+	plans *planRuntime
+	*rowStore
+	bots          *Bots
+	provider      model.Completer
+	timeout       time.Duration
+	draftTimeout  time.Duration
+	handler       http.Handler
+	wake          chan struct{}
+	planWake      chan struct{}
+	done          chan struct{}
+	workerCtx     context.Context
+	stop          context.CancelFunc
+	flight        *taskFlight
 	storageFailed bool
 	generated     *Generated
 }
@@ -87,31 +96,55 @@ func NewTaskAPIWithGenerated(path, token string, provider model.Completer, timeo
 }
 
 func newTaskAPI(path, token string, provider model.Completer, timeout, draftTimeout time.Duration, bots *Bots, generated *Generated) (*TaskAPI, error) {
+	api, e := openTaskStore(path, token, timeout, draftTimeout, bots, generated, nil)
+	if e == nil {
+		api.startWorker(provider)
+	}
+	return api, e
+}
+
+// openTaskStore restores durable state and registers delete hooks. Its owner
+// starts the worker (or explicitly chooses none) once before exposing the API.
+func openTaskStore(path, token string, timeout, draftTimeout time.Duration, bots *Bots, generated *Generated, plans *planRuntime) (*TaskAPI, error) {
 	if token != "" && len(token) < 32 {
 		return nil, errors.New("ABU_DEV_TOKEN must contain at least 32 bytes")
 	}
 	if timeout <= 0 || draftTimeout <= 0 {
 		return nil, errors.New("task timeout must be positive")
 	}
-	tasks, err := loadTaskSnapshot(path, bots)
+	db, err := openRows(path, "abu-tasks-v1", func(tx *sql.Tx) error {
+		rows, e := loadTaskSnapshot(path, bots)
+		if e != nil {
+			return e
+		}
+		return insertRows(tx, "task", rows)
+	})
 	if err != nil {
 		return nil, err
 	}
-	changed := false
-	for i := range tasks {
-		if tasks[i].Status == "running" {
-			tasks[i].transition("interrupted", "", "interrupted")
-			changed = true
+	if err = db.checkOwners(bots); err != nil {
+		db.Close()
+		return nil, err
+	}
+	if plans != nil {
+		if _, err := db.Exec(planSchema); err != nil {
+			db.Close()
+			return nil, err
 		}
 	}
-	if changed && saveJSONSnapshot(path, ".tasks-*", tasks) != nil {
-		return nil, errors.New("cannot persist task recovery")
+	if err = db.recoverRows("task", func(raw []byte) (any, error) {
+		var v storedTask
+		e := json.Unmarshal(raw, &v)
+		v.transition("interrupted", "", "interrupted")
+		return v, e
+	}); err != nil {
+		db.Close()
+		return nil, err
 	}
-
 	ctx, stop := context.WithCancel(context.Background())
 	api := &TaskAPI{
-		path: path, tasks: tasks, bots: bots, provider: provider, timeout: timeout, draftTimeout: draftTimeout,
-		wake: make(chan struct{}, 1), done: make(chan struct{}),
+		plans: plans, rowStore: db, bots: bots, timeout: timeout, draftTimeout: draftTimeout,
+		planWake: make(chan struct{}, 1), wake: make(chan struct{}, 1), done: make(chan struct{}),
 		workerCtx: ctx, stop: stop, generated: generated,
 	}
 	mux := http.NewServeMux()
@@ -119,6 +152,12 @@ func newTaskAPI(path, token string, provider model.Completer, timeout, draftTime
 	mux.HandleFunc("POST /api/tasks", api.create)
 	mux.HandleFunc("GET /api/tasks/{id}", api.record)
 	mux.HandleFunc("POST /api/tasks/{id}/cancel", api.record)
+	if plans != nil {
+		mux.HandleFunc("GET /api/task-plans", api.listPlans)
+		mux.HandleFunc("POST /api/task-plans", api.createPlan)
+		mux.HandleFunc("PUT /api/task-plans/{id}", api.updatePlan)
+		mux.HandleFunc("DELETE /api/task-plans/{id}", api.updatePlan)
+	}
 	api.handler = spaceGuard(token, mux)
 
 	if generated != nil {
@@ -127,13 +166,26 @@ func newTaskAPI(path, token string, provider model.Completer, timeout, draftTime
 	if bots != nil {
 		bots.RegisterDeleteHook(api)
 	}
-	if provider != nil {
-		go api.run()
-		api.notify()
-	} else {
-		close(api.done)
-	}
 	return api, nil
+}
+func (s *TaskAPI) startWorker(provider model.Completer) {
+	s.provider = provider
+	if provider == nil && s.plans == nil {
+		close(s.done)
+		return
+	}
+	go func() {
+		defer close(s.done)
+		var group sync.WaitGroup
+		if s.plans != nil {
+			group.Go(s.runPlans)
+		}
+		if provider != nil {
+			s.run()
+		}
+		group.Wait()
+	}()
+	s.notify()
 }
 
 // NewUnavailableTaskHandler reports a startup storage fault without exposing it or starting a worker.
@@ -150,6 +202,12 @@ func (s *TaskAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 // Shutdown stops new runs, cancels the active call, and waits for its final write.
 // Queued tasks are left on disk for the next start.
 func (s *TaskAPI) Shutdown(ctx context.Context) error {
+	if e := s.stopWorker(ctx); e != nil {
+		return e
+	}
+	return s.DB.Close()
+}
+func (s *TaskAPI) stopWorker(ctx context.Context) error {
 	s.mu.Lock()
 	s.stop()
 	s.mu.Unlock()
@@ -162,7 +220,27 @@ func (s *TaskAPI) Shutdown(ctx context.Context) error {
 }
 
 func (s *TaskAPI) list(w http.ResponseWriter, r *http.Request) {
-	id, all, ok := queryBotID(r, true)
+	q, e := url.ParseQuery(r.URL.RawQuery)
+	if e != nil {
+		apiError(w, 400, "invalid_bot_id")
+		return
+	}
+	var before int64
+	if v, ok := q["before"]; ok {
+		if len(v) != 1 {
+			apiError(w, 400, "invalid_task")
+			return
+		}
+		before, e = strconv.ParseInt(v[0], 10, 64)
+		if e != nil || before < 1 {
+			apiError(w, 400, "invalid_task")
+			return
+		}
+		q.Del("before")
+	}
+	scope := r.Clone(r.Context())
+	scope.URL.RawQuery = q.Encode()
+	id, all, ok := queryBotID(scope, true)
 	if !ok {
 		apiError(w, 400, "invalid_bot_id")
 		return
@@ -173,16 +251,52 @@ func (s *TaskAPI) list(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	s.mu.Lock()
-	tasks := []task{}
-	for _, row := range s.tasks {
-		if all || row.BotID == id {
-			tasks = append(tasks, row.task)
-		}
+	where := "kind='task'"
+	args := []any{}
+	if !all {
+		where += " AND bot=? AND session=''"
+		args = append(args, id)
 	}
+	if before > 0 {
+		where += " AND seq<?"
+		args = append(args, before)
+	}
+	rs, e := s.Query("SELECT seq,data FROM records WHERE "+where+" ORDER BY seq DESC LIMIT ?", append(args, taskLimit+1)...)
+	if e != nil {
+		s.mu.Unlock()
+		apiError(w, 503, "storage_unavailable")
+		return
+	}
+	tasks := []task{}
+	var seq int64
+	cursor := ""
+	for rs.Next() {
+		if len(tasks) == taskLimit {
+			cursor = strconv.FormatInt(seq, 10)
+			break
+		}
+		var raw []byte
+		var row storedTask
+		if e = rs.Scan(&seq, &raw); e != nil {
+			break
+		}
+		if e = json.Unmarshal(raw, &row); e != nil {
+			break
+		}
+		tasks = append(tasks, s.visible(row).task)
+	}
+	e = errors.Join(e, rs.Err(), rs.Close())
+	if e != nil {
+		s.mu.Unlock()
+		apiError(w, 503, "storage_unavailable")
+		return
+	}
+	slices.Reverse(tasks)
 	response := struct {
 		taskAvailability
-		Tasks []task `json:"tasks"`
-	}{s.availability(), tasks}
+		Tasks      []task `json:"tasks"`
+		NextBefore string `json:"nextBefore,omitempty"`
+	}{s.availability(), tasks, cursor}
 	s.mu.Unlock()
 	writeJSON(w, http.StatusOK, response)
 }
@@ -219,25 +333,31 @@ func (s *TaskAPI) create(w http.ResponseWriter, r *http.Request) {
 func (s *TaskAPI) submit(bot Bot, id, content string) (taskResponse, int, string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if i := s.find(bot.ID, id); i >= 0 {
-		if s.tasks[i].Content != content {
+	row, e := s.get(bot.ID, id)
+	if e == nil {
+		if row.Content != content {
 			return taskResponse{}, http.StatusConflict, "id_conflict"
 		}
-		return taskResponse{s.availability(), s.tasks[i].task}, http.StatusOK, ""
+		return taskResponse{s.availability(), s.visible(row).task}, http.StatusOK, ""
 	}
 	switch {
-	case s.storageFailed:
+	case s.storageFailed || !errors.Is(e, sql.ErrNoRows):
 		return taskResponse{}, http.StatusServiceUnavailable, "storage_unavailable"
 	case s.workerCtx.Err() != nil:
 		return taskResponse{}, http.StatusServiceUnavailable, "shutting_down"
 	case s.provider == nil:
 		return taskResponse{}, http.StatusServiceUnavailable, "model_not_configured"
-	case len(s.tasks) >= taskLimit:
-		return taskResponse{}, http.StatusConflict, "task_limit"
+	}
+	var active int
+	if e := s.QueryRow("SELECT count(*) FROM records WHERE kind='task' AND state IN ('running','queued')").Scan(&active); e != nil {
+		return taskResponse{}, 503, "storage_unavailable"
+	}
+	if active >= taskLimit {
+		return taskResponse{}, 409, "task_limit"
 	}
 	now := time.Now().UTC()
 	entry := task{ID: id, BotID: bot.ID, Content: content, Status: "queued", CreatedAt: now, UpdatedAt: now}
-	if !s.persist(append(slices.Clone(s.tasks), storedTask{entry, bot.Instructions})) {
+	if !s.persist(storedTask{task: entry, Instructions: bot.Instructions}) {
 		return taskResponse{}, http.StatusServiceUnavailable, "storage_unavailable"
 	}
 	s.notify()
@@ -277,20 +397,24 @@ func (s *TaskAPI) record(w http.ResponseWriter, r *http.Request) {
 func (s *TaskAPI) readOrCancel(botID, id string, cancel bool) (taskResponse, int, string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	i := s.find(botID, id)
-	if i < 0 {
+	current, e := s.get(botID, id)
+	if e != nil && !errors.Is(e, sql.ErrNoRows) {
+		return taskResponse{}, 503, "storage_unavailable"
+	}
+	if e != nil {
 		return taskResponse{}, http.StatusNotFound, "task_not_found"
 	}
-	current := s.tasks[i]
+	wasRunning := current.Status == "running"
 	if cancel && (current.Status == "queued" || current.Status == "running") {
-		if s.storageFailed || !s.change(i, "cancelled", "", "") {
+		if s.storageFailed || !s.change(&current, "cancelled", "", "") {
 			return taskResponse{}, http.StatusServiceUnavailable, "storage_unavailable"
 		}
-		if current.Status == "running" && s.activeCancel != nil {
-			s.activeCancel()
+		if f := s.flight; wasRunning && f != nil && f.bot == botID && f.id == id {
+			f.cancelled = true
+			f.cancel()
 		}
 	}
-	return taskResponse{s.availability(), s.tasks[i].task}, http.StatusOK, ""
+	return taskResponse{s.availability(), s.visible(current).task}, http.StatusOK, ""
 }
 
 func (s *TaskAPI) availability() taskAvailability {
@@ -305,78 +429,56 @@ func (s *TaskAPI) CheckBotDeletable(botID string) (int, string) {
 	if s.storageFailed {
 		return 503, "storage_unavailable"
 	}
-	for _, row := range s.tasks {
-		if row.BotID == botID && (row.Status == "queued" || row.Status == "running") {
-			return 409, "bot_busy"
-		}
+	var busy bool
+	if e := s.QueryRow("SELECT EXISTS(SELECT 1 FROM records WHERE kind='task' AND state IN ('queued','running') AND bot=?)", botID).Scan(&busy); e != nil {
+		return 503, "storage_unavailable"
+	}
+	if busy {
+		return 409, "bot_busy"
 	}
 	return 0, ""
 }
-
-// PurgeBot removes every finished task of one role in a single atomic snapshot write and
-// returns a rollback that restores those rows. It writes the snapshot directly instead of
-// persist, so a purge fault does not poison the task store.
 func (s *TaskAPI) PurgeBot(botID string) (func() error, int, string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.storageFailed {
 		return nil, 503, "storage_unavailable"
 	}
-	current := s.tasks
-	next := make([]storedTask, 0, len(current))
-	removed := make([]storedTask, 0, 4)
-	for _, row := range current {
-		if row.BotID == botID {
-			removed = append(removed, row)
-		} else {
-			next = append(next, row)
-		}
+	f := s.flight
+	if f == nil || f.bot != botID || f.purged {
+		return s.purge(botID)
 	}
-	if len(removed) == 0 {
-		return nil, 0, ""
+	if !f.cancelled {
+		return nil, 409, "bot_busy"
 	}
-	if err := saveJSONSnapshot(s.path, ".tasks-*", next); err != nil {
+	var seq int64
+	if e := s.QueryRow("SELECT seq FROM records WHERE seq=? AND kind='task' AND bot=? AND id=? AND state='cancelled'", f.seq, botID, f.id).Scan(&seq); e != nil {
+		s.freeze()
 		return nil, 503, "storage_unavailable"
 	}
-	s.tasks = next
+	undo, status, code := s.purge(botID)
+	if code != "" {
+		return nil, status, code
+	}
+	f.purged = true
 	return func() error {
 		s.mu.Lock()
 		defer s.mu.Unlock()
-		// The store stays unlocked between the purge and this rollback, so the worker may have
-		// finished tasks of other roles meanwhile. Merge the purged rows back into the current
-		// snapshot instead of restoring the older full slice, which would drop those results.
-		merged := mergeStoredTasks(s.tasks, removed)
-		if err := saveJSONSnapshot(s.path, ".tasks-*", merged); err != nil {
-			return err
+		if e := undo(); e != nil {
+			return e
 		}
-		s.tasks = merged
+		f.purged = false
 		return nil
 	}, 0, ""
 }
-
-// mergeStoredTasks puts the purged rows back into the current snapshot. Rows of other roles keep
-// their latest state untouched, and the result stays ordered by creation time as the store
-// expects.
-func mergeStoredTasks(current, removed []storedTask) []storedTask {
-	merged := slices.Clone(current)
-	for _, row := range removed {
-		if slices.ContainsFunc(merged, func(other storedTask) bool {
-			return other.BotID == row.BotID && other.ID == row.ID
-		}) {
-			continue
-		}
-		i := slices.IndexFunc(merged, func(other storedTask) bool { return other.CreatedAt.After(row.CreatedAt) })
-		if i < 0 {
-			merged = append(merged, row)
-			continue
-		}
-		merged = slices.Insert(merged, i, row)
-	}
-	return merged
+func (s *TaskAPI) get(bot, id string) (storedTask, error) {
+	return readOne[storedTask](s, "kind='task' AND bot=? AND session='' AND id=?", bot, id)
 }
-
-func (s *TaskAPI) find(botID, id string) int {
-	return slices.IndexFunc(s.tasks, func(t storedTask) bool { return t.BotID == botID && t.ID == id })
+func (s *TaskAPI) visible(v storedTask) storedTask {
+	if s.storageFailed && v.Status == "running" {
+		v.Status, v.Error = "interrupted", "storage_uncertain"
+	}
+	return v
 }
 
 func validTaskText(text string) bool {
@@ -437,41 +539,50 @@ func (s *TaskAPI) notify() {
 }
 
 func (s *TaskAPI) run() {
-	defer close(s.done)
-	for {
+	for s.workerCtx.Err() == nil && (s.plans == nil || s.plans.active()) {
+		text := s.runNext()
+		generated := (s.plans == nil || s.plans.foreground.Load() && s.plans.active()) && s.generated.runNext(s.workerCtx, s.provider, s.timeout, s.draftTimeout)
+		if text || generated {
+			continue
+		}
 		select {
 		case <-s.workerCtx.Done():
 			return
 		case <-s.wake:
-			for {
-				text := s.runNext()
-				generated := s.generated.runNext(s.workerCtx, s.provider, s.timeout, s.draftTimeout)
-				if !text && !generated {
-					break
-				}
-			}
 		}
 	}
 }
 
 func (s *TaskAPI) runNext() bool {
 	s.mu.Lock()
-	if s.storageFailed || s.workerCtx.Err() != nil {
+	if s.storageFailed || s.workerCtx.Err() != nil || s.plans != nil && !s.plans.active() {
 		s.mu.Unlock()
 		return false
 	}
-	i := slices.IndexFunc(s.tasks, func(t storedTask) bool { return t.Status == "queued" })
-	if i < 0 || !s.change(i, "running", "", "") {
+	var seq int64
+	var raw []byte
+	var row storedTask
+	e := s.QueryRow("SELECT seq,data FROM records WHERE kind='task' AND state='queued' ORDER BY seq LIMIT 1").Scan(&seq, &raw)
+	if e == nil {
+		e = json.Unmarshal(raw, &row)
+	}
+	if e != nil && !errors.Is(e, sql.ErrNoRows) {
+		s.freeze()
+	}
+	if e != nil || !s.change(&row, "running", "", "") {
 		s.mu.Unlock()
 		return false
 	}
-	row := s.tasks[i]
 	ctx, cancel := context.WithTimeout(s.workerCtx, s.timeout)
-	s.activeBot, s.activeTask, s.activeCancel = row.BotID, row.ID, cancel
+	f := &taskFlight{seq: seq, bot: row.BotID, id: row.ID, cancel: cancel}
+	s.flight = f
 	s.mu.Unlock()
 
 	var output string
 	err := ctx.Err()
+	if err == nil && s.plans != nil && !s.plans.active() {
+		err = context.Canceled
+	}
 	if err == nil {
 		output, err = s.provider.Complete(ctx, append(rolePrompt(row.Instructions), model.Message{Role: "user", Content: row.Content}))
 	}
@@ -480,19 +591,25 @@ func (s *TaskAPI) runNext() bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	defer cancel()
-	defer func() { s.activeCancel = nil }()
-	// The row may be gone or moved while the model call ran unlocked.
-	i = s.find(row.BotID, row.ID)
-	if i < 0 || s.tasks[i].Status != "running" {
-		return true // cancellation, removal or a storage fault already owns the outcome
+	defer func() { s.flight = nil }()
+	row, e = readOne[storedTask](s, "kind='task' AND seq=? AND bot=? AND id=?", f.seq, f.bot, f.id)
+	if errors.Is(e, sql.ErrNoRows) && f.cancelled && f.purged {
+		return true
+	}
+	if e != nil {
+		s.freeze()
+		return true
+	}
+	if s.storageFailed || f.cancelled || row.Status != "running" {
+		return true
 	}
 	switch {
-	case s.workerCtx.Err() != nil:
-		s.change(i, "interrupted", "", "interrupted")
+	case s.workerCtx.Err() != nil || s.plans != nil && !s.plans.active():
+		s.change(&row, "interrupted", "", "interrupted")
 	case timedOut:
-		s.change(i, "failed", "", "model_timeout")
+		s.change(&row, "failed", "", "model_timeout")
 	case err != nil, !utf8.ValidString(output):
-		s.change(i, "failed", "", "model_failed")
+		s.change(&row, "failed", "", "model_failed")
 	default:
 		// Slice on the first rune boundary beyond the limit without widening all the output.
 		count := 0
@@ -504,9 +621,9 @@ func (s *TaskAPI) runNext() bool {
 			count++
 		}
 		if strings.TrimSpace(output) == "" {
-			s.change(i, "failed", "", "model_failed")
+			s.change(&row, "failed", "", "model_failed")
 		} else {
-			s.change(i, "completed", output, "")
+			s.change(&row, "completed", output, "")
 		}
 	}
 	return true

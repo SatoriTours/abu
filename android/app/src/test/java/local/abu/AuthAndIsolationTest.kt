@@ -236,7 +236,7 @@ class AuthAndIsolationTest {
                 update = { _, b -> b },
             )
             val tasks = TasksState(
-                loadTasks = { token ->
+                loadTasks = { token, _, _ ->
                     if (token.startsWith("tok_alice")) taskAInFlight.await()
                     else TaskList(emptyList(), true, true)
                 },

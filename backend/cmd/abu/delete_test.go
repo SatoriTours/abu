@@ -171,12 +171,12 @@ func TestDevStartWithBrokenTaskStorageRefusesRoleDeletes(t *testing.T) {
 
 	// The next start cannot load the task snapshot. Even with no intent on disk the delete is
 	// refused, because the unloadable store has no hook to purge the task this role owns.
-	taskSnapshot := filepath.Join(dir, "tasks.json")
+	taskSnapshot := filepath.Join(dir, "tasks.json.sqlite")
 	if err := os.WriteFile(taskSnapshot, []byte("{not json"), 0600); err != nil {
 		t.Fatal(err)
 	}
 	botsPath := filepath.Join(dir, "bots.json")
-	chatPath := filepath.Join(dir, "messages.json")
+	chatPath := filepath.Join(dir, "messages.json.sqlite")
 	botsBefore, err := os.ReadFile(botsPath)
 	if err != nil {
 		t.Fatal(err)
@@ -223,8 +223,9 @@ func TestDevStartWithBrokenTaskStorageRefusesRoleDeletes(t *testing.T) {
 	if err := os.WriteFile(pending, []byte(intent), 0600); err != nil {
 		t.Fatal(err)
 	}
-	withIntent := start(t)
-	assertRefused(t, withIntent)
+	if h, worker, err := newDevHandler(fixtureToken, dir, provider); err == nil || h != nil || worker != nil {
+		t.Fatal("unrecoverable pending deletion must refuse this space, not expose new writes")
+	}
 	if got, err := os.ReadFile(pending); err != nil || string(got) != intent {
 		t.Fatalf("a refused delete rewrote the delete intent: %q %v", got, err)
 	}

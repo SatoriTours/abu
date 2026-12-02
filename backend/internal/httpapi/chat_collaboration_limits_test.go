@@ -94,12 +94,12 @@ func TestCollaborationCancellationRevocationRestartAndLateProvider(t *testing.T)
 				t.Fatal(status, code)
 			}
 			// A crash image gets its own directory; no second live writer opens the source files.
-			snapshot, err := os.ReadFile(path)
+			snapshot, err := os.ReadFile(path + ".sqlite")
 			if err != nil {
 				t.Fatal(err)
 			}
 			crashPath := filepath.Join(t.TempDir(), "chat.json")
-			if err = os.WriteFile(crashPath, snapshot, 0600); err != nil {
+			if err = os.WriteFile(crashPath+".sqlite", snapshot, 0600); err != nil {
 				t.Fatal(err)
 			}
 			crash, err := NewChatHandlerWithBots(crashPath, testToken, p, bots)
@@ -201,15 +201,33 @@ func TestCollaborationAccountWorkerAndSessionRecordCaps(t *testing.T) {
 	}
 	h2, _, _ := collabFixture(t, &sequenceProvider{replies: []string{"invalid"}}, "r1")
 	extCall(t, h2, "PUT", "collaboration", enableDefault, 200)
-	for i := 0; i < 32; i++ {
+	for i := 0; i <= maxAccountRuns; i++ {
 		extCall(t, h2, "POST", "collaboration/runs", runBody(fmt.Sprint(i), "q", 1), 201)
 		waitWorkers(t, h2.store)
 	}
-	extCall(t, h2, "POST", "collaboration/runs", runBody("over", "q", 1), 409)
+	extCall(t, h2, "POST", "collaboration/runs", runBody("over", "q", 1), 201)
+	waitWorkers(t, h2.store)
+	// A delayed replay is still idempotent even outside the newest page.
+	extCall(t, h2, "POST", "collaboration/runs", runBody("0", "q", 1), 200)
+	var page struct{ Runs []CollaborationRun }
+	get := func(path string) {
+		t.Helper()
+		if e := json.Unmarshal([]byte(extCall(t, h2, "GET", path, "", 200)), &page); e != nil {
+			t.Fatal(e)
+		}
+	}
+	get("collaboration")
+	if len(page.Runs) != 32 || page.Runs[31].ID != "over" {
+		t.Fatal("bad recent page")
+	}
+	get("collaboration?before=1")
+	if len(page.Runs) != 1 || page.Runs[0].ID != "0" {
+		t.Fatal("bad earliest page")
+	}
 }
 
 func TestMemoryStorageFaultLimitsAndRoleRecreation(t *testing.T) {
-	h, bots, path := collabFixture(t, nil, "owned")
+	h, bots, _ := collabFixture(t, nil, "owned")
 	create := func(id string, status int) {
 		extCall(t, h, "POST", "memories", fmt.Sprintf(`{"id":%q,"botId":"owned","text":"keep this"}`, id), status)
 	}
@@ -218,12 +236,7 @@ func TestMemoryStorageFaultLimitsAndRoleRecreation(t *testing.T) {
 	}
 	create("over", 409)
 	extCall(t, h, "PUT", "memories/1", `{"botId":"owned","text":"shared note","shared":true,"revision":1}`, 200)
-	if err := os.Rename(path, path+".saved"); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Mkdir(path, 0700); err != nil {
-		t.Fatal(err)
-	}
+	queryOnly(t, h.store.rowStore, true)
 	extCall(t, h, "DELETE", "memories/1", `{"botId":"owned","revision":2}`, 503)
 	extCall(t, h, "POST", "messages", `{"id":"m","botId":"abu","content":"记住：不应保存"}`, 500)
 	if got := extCall(t, h, "GET", "memories", "", 200); strings.Contains(got, "不应保存") {
@@ -232,12 +245,7 @@ func TestMemoryStorageFaultLimitsAndRoleRecreation(t *testing.T) {
 	if got := extCall(t, h, "GET", "memories?botId=owned", "", 200); !strings.Contains(got, "shared note") {
 		t.Fatal(got)
 	}
-	if err := os.Remove(path); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Rename(path+".saved", path); err != nil {
-		t.Fatal(err)
-	}
+	queryOnly(t, h.store.rowStore, false)
 	if status, code := bots.remove("owned"); code != "" {
 		t.Fatal(status, code)
 	}
@@ -252,10 +260,15 @@ func TestMemoryStorageFaultLimitsAndRoleRecreation(t *testing.T) {
 func TestCorruptMemoryGrantDoesNotOpenOrRewriteStore(t *testing.T) {
 	h, _, path := collabFixture(t, nil)
 	extCall(t, h, "POST", "memories", `{"id":"x","botId":"abu","text":"one"}`, 201)
-	b, err := os.ReadFile(path)
+	x, e := readRows[savedMemory](h.store, "kind='memory'")
+	if e != nil {
+		t.Fatal(e)
+	}
+	b, err := json.Marshal(chatSnapshot{Version: 2, Sessions: []Session{}, Messages: []Message{}, Extras: &chatExtras{Memories: x}})
 	if err != nil {
 		t.Fatal(err)
 	}
+	path = filepath.Join(t.TempDir(), "legacy.json")
 	for _, change := range []string{`"shared":true,"shared":false`, `"shared":null`, `"share":true`, `"shared":"false"`} {
 		raw := strings.Replace(string(b), `"shared":false`, change, 1)
 		if err := os.WriteFile(path, []byte(raw), 0600); err != nil {
@@ -273,23 +286,13 @@ func TestCorruptMemoryGrantDoesNotOpenOrRewriteStore(t *testing.T) {
 
 func TestFailedCancelStopsDispatchUntilHealthyRestart(t *testing.T) {
 	p := &blockingDispatch{make(chan []model.Message, 4), make(chan struct{})}
-	h, _, path := collabFixture(t, p, "r1")
+	h, _, _ := collabFixture(t, p, "r1")
 	extCall(t, h, "PUT", "collaboration", enableDefault, 200)
 	extCall(t, h, "POST", "collaboration/runs", runBody("id", "work", 1), 201)
 	enter(t, p)
-	if err := os.Rename(path, path+".saved"); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Mkdir(path, 0700); err != nil {
-		t.Fatal(err)
-	}
+	queryOnly(t, h.store.rowStore, true)
 	extCall(t, h, "POST", "collaboration/runs/id/cancel", `{"botId":"abu","sessionId":"default"}`, 503)
-	if err := os.Remove(path); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Rename(path+".saved", path); err != nil {
-		t.Fatal(err)
-	}
+	queryOnly(t, h.store.rowStore, false)
 	close(p.release)
 	waitWorkers(t, h.store)
 	select {

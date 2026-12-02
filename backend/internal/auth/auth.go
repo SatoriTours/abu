@@ -63,6 +63,8 @@ var (
 	ErrUsernameTaken      = errors.New("username taken")
 	ErrInvalidCredentials = errors.New("invalid credentials")
 	ErrTooManyAttempts    = errors.New("too many attempts")
+	ErrConfirmation       = errors.New("confirmation does not match")
+	ErrSessionNotFound    = errors.New("session not found")
 	ErrUnauthorized       = errors.New("unauthorized")
 	ErrStorage            = errors.New("account storage failed")
 	// ErrSpaceReserved reports a space directory that survives without an account: a lost or
@@ -116,7 +118,14 @@ type sessionRecord struct {
 	ExpiresAt time.Time `json:"expiresAt"`
 }
 
+// Pending is present only until this directory has been durably removed.
+type reservedName struct {
+	Digest  string `json:"digest"`
+	Pending string `json:"pending,omitempty"`
+}
+
 type snapshot struct {
+	Reserved []reservedName  `json:"reservedNames,omitempty"`
 	Version  int             `json:"version"`
 	Accounts []accountRecord `json:"accounts"`
 	Sessions []sessionRecord `json:"sessions"`
@@ -187,6 +196,7 @@ type Store struct {
 	spaceRoot  string
 	accounts   []accountRecord
 	sessions   []sessionRecord
+	reserved   []reservedName
 	// dummySalt and dummyKey keep an unknown username as expensive to probe as a known one.
 	dummySalt []byte
 	dummyKey  []byte
@@ -279,7 +289,7 @@ func (s *Store) checkSpaceOwnership(accounts []accountRecord) error {
 	}
 	for _, entry := range entries {
 		name := entry.Name()
-		if !usernamePattern.MatchString(name) || owned[name] {
+		if !usernamePattern.MatchString(name) || owned[name] || s.nameReserved(name) {
 			continue
 		}
 		info, infoErr := entry.Info()
@@ -346,6 +356,17 @@ func (s *Store) load() ([]accountRecord, []sessionRecord, bool, error) {
 		}
 		seen[record.Username] = true
 	}
+	used := map[string]bool{}
+	for name := range seen {
+		used[nameDigest(name)] = true
+	}
+	for _, entry := range stored.Reserved {
+		if !validDigest(entry.Digest, sha256.Size) || used[entry.Digest] || (entry.Pending != "" && (!usernamePattern.MatchString(entry.Pending) || nameDigest(entry.Pending) != entry.Digest)) {
+			return nil, nil, false, errors.New("invalid reserved account name")
+		}
+		used[entry.Digest] = true
+	}
+	s.reserved = stored.Reserved
 	now := s.now()
 	sessions := make([]sessionRecord, 0, len(stored.Sessions))
 	digests := map[string]bool{}
@@ -451,24 +472,18 @@ func (s *Store) Register(username, password, invite, clientKey string) (Session,
 	if s.spaceTaken(name) {
 		return Session{}, ErrSpaceReserved
 	}
-	salt := make([]byte, saltBytes)
-	if _, err := rand.Read(salt); err != nil {
-		return Session{}, ErrStorage
-	}
-	derived, err := deriveKey(password, salt, s.iterations)
+	record, err := s.newPasswordRecord(name, password, now)
 	if err != nil {
 		return Session{}, err
-	}
-	record := accountRecord{
-		Username: name, KDF: kdfLabel, Iterations: s.iterations,
-		Salt: base64.StdEncoding.EncodeToString(salt), Key: base64.StdEncoding.EncodeToString(derived),
-		CreatedAt: now,
 	}
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.findAccount(name) >= 0 {
 		return Session{}, ErrUsernameTaken
+	}
+	if s.nameReserved(name) {
+		return Session{}, ErrSpaceReserved
 	}
 	accounts := append(slices.Clone(s.accounts), record)
 	sessions, token, err := s.withSessionLocked(name, now)
@@ -483,6 +498,18 @@ func (s *Store) Register(username, password, invite, clientKey string) (Session,
 	return Session{Token: token, Username: name}, nil
 }
 
+func (s *Store) newPasswordRecord(name, password string, created time.Time) (accountRecord, error) {
+	salt := make([]byte, saltBytes)
+	if _, err := rand.Read(salt); err != nil {
+		return accountRecord{}, ErrStorage
+	}
+	key, err := deriveKey(password, salt, s.iterations)
+	if err != nil {
+		return accountRecord{}, err
+	}
+	return accountRecord{Username: name, KDF: kdfLabel, Iterations: s.iterations, Salt: base64.StdEncoding.EncodeToString(salt), Key: base64.StdEncoding.EncodeToString(key), CreatedAt: created}, nil
+}
+
 // Login verifies the password outside the store lock, so one slow hash never delays another
 // account's request, then records the outcome under the lock.
 func (s *Store) Login(username, password, clientKey string) (Session, error) {
@@ -490,40 +517,17 @@ func (s *Store) Login(username, password, clientKey string) (Session, error) {
 	if !ok || !validPassword(password) {
 		return Session{}, ErrInvalidCredentials
 	}
-	now := s.now()
-	key := "login|" + name + "|" + clientKey
-	s.mu.Lock()
-	if !s.limiter.allow(key, now) {
-		s.mu.Unlock()
-		return Session{}, ErrTooManyAttempts
-	}
-	var record accountRecord
-	if index := s.findAccount(name); index >= 0 {
-		record = s.accounts[index]
-	}
-	salt, expected := s.dummySalt, s.dummyKey
-	if record.Username != "" {
-		salt, _ = base64.StdEncoding.DecodeString(record.Salt)
-		expected, _ = base64.StdEncoding.DecodeString(record.Key)
-	}
-	s.mu.Unlock()
-
-	derived, err := deriveKey(password, salt, record.iterationsOr(s.iterations))
+	record, key, err := s.verifyPassword(name, password, clientKey)
 	if err != nil {
 		return Session{}, err
 	}
-	if record.Username == "" || subtle.ConstantTimeCompare(derived, expected) != 1 {
-		s.mu.Lock()
-		s.limiter.fail(key, now)
-		s.mu.Unlock()
-		return Session{}, ErrInvalidCredentials
-	}
-
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.findAccount(name) < 0 {
+	if index := s.findAccount(name); index < 0 || s.accounts[index] != record {
+		// A simultaneous password change invalidates an old in-flight login as well.
 		return Session{}, ErrInvalidCredentials
 	}
+	now := s.now()
 	sessions, token, err := s.withSessionLocked(name, now)
 	if err != nil {
 		return Session{}, err
@@ -534,6 +538,38 @@ func (s *Store) Login(username, password, clientKey string) (Session, error) {
 	s.sessions = sessions
 	s.limiter.succeed(key)
 	return Session{Token: token, Username: name}, nil
+}
+
+// verifyPassword checks the limiter under the lock but does expensive derivation outside it.
+// Callers must recheck the returned record at commit time.
+func (s *Store) verifyPassword(name, password, clientKey string) (accountRecord, string, error) {
+	key := "login|" + name + "|" + clientKey
+	s.mu.Lock()
+	if !s.limiter.allow(key, s.now()) {
+		s.mu.Unlock()
+		return accountRecord{}, key, ErrTooManyAttempts
+	}
+	var record accountRecord
+	if index := s.findAccount(name); index >= 0 {
+		record = s.accounts[index]
+	}
+	s.mu.Unlock()
+	salt, expected := s.dummySalt, s.dummyKey
+	if record.Username != "" {
+		salt, _ = base64.StdEncoding.DecodeString(record.Salt)
+		expected, _ = base64.StdEncoding.DecodeString(record.Key)
+	}
+	derived, err := deriveKey(password, salt, record.iterationsOr(s.iterations))
+	if err != nil {
+		return accountRecord{}, key, err
+	}
+	if subtle.ConstantTimeCompare(derived, expected) != 1 || record.Username == "" {
+		s.mu.Lock()
+		s.limiter.fail(key, s.now())
+		s.mu.Unlock()
+		return accountRecord{}, key, ErrInvalidCredentials
+	}
+	return record, key, nil
 }
 
 func (r accountRecord) iterationsOr(fallback int) int {
@@ -588,15 +624,16 @@ func (s *Store) Authenticate(token string) (string, bool) {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	record, ok := s.sessionLocked(digest)
+	return record.Username, ok
+}
+
+func (s *Store) sessionLocked(digest string) (sessionRecord, bool) {
 	index := slices.IndexFunc(s.sessions, func(record sessionRecord) bool { return record.TokenHash == digest })
-	if index < 0 {
-		return "", false
+	if index >= 0 && s.now().Before(s.sessions[index].ExpiresAt) {
+		return s.sessions[index], true
 	}
-	record := s.sessions[index]
-	if !s.now().Before(record.ExpiresAt) || s.findAccount(record.Username) < 0 {
-		return "", false
-	}
-	return record.Username, true
+	return sessionRecord{}, false
 }
 
 // Logout revokes exactly one session. An already revoked or unknown token is unauthorized, so a
@@ -612,6 +649,10 @@ func (s *Store) Logout(token string) error {
 	if index < 0 {
 		return ErrUnauthorized
 	}
+	return s.removeSessionLocked(index)
+}
+
+func (s *Store) removeSessionLocked(index int) error {
 	sessions := slices.Delete(slices.Clone(s.sessions), index, index+1)
 	if err := s.commit(s.accounts, sessions); err != nil {
 		return err
@@ -622,7 +663,11 @@ func (s *Store) Logout(token string) error {
 
 // commit writes both lists as one snapshot. Callers hold s.mu.
 func (s *Store) commit(accounts []accountRecord, sessions []sessionRecord) error {
-	value := snapshot{Version: snapshotVersion, Accounts: accounts, Sessions: sessions}
+	return s.commitWithReserved(accounts, sessions, s.reserved)
+}
+
+func (s *Store) commitWithReserved(accounts []accountRecord, sessions []sessionRecord, reserved []reservedName) error {
+	value := snapshot{Version: snapshotVersion, Accounts: accounts, Sessions: sessions, Reserved: reserved}
 	if value.Accounts == nil {
 		value.Accounts = []accountRecord{}
 	}
@@ -630,7 +675,7 @@ func (s *Store) commit(accounts []accountRecord, sessions []sessionRecord) error
 		value.Sessions = []sessionRecord{}
 	}
 	raw, err := json.Marshal(value)
-	if err != nil {
+	if err != nil || len(raw)+1 > maxSnapshotBytes {
 		return ErrStorage
 	}
 	dir := filepath.Dir(s.path)
@@ -662,4 +707,15 @@ func (s *Store) commit(accounts []accountRecord, sessions []sessionRecord) error
 		return ErrStorage
 	}
 	return nil
+}
+
+// ActiveUsernames lists only live accounts for one startup probe; no credential is exported.
+func (s *Store) ActiveUsernames() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	names := make([]string, len(s.accounts))
+	for i, r := range s.accounts {
+		names[i] = r.Username
+	}
+	return names
 }

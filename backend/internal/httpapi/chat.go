@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/subtle"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"io"
@@ -27,7 +28,7 @@ const (
 	newSessionTitle     = "新对话"
 	// maxSessionsPerBot bounds the sessions of one role, including the default session slot.
 	maxSessionsPerBot = 50
-	// maxSessionMessages bounds one session, maxTotalMessages bounds the whole snapshot.
+	// These limits only validate legacy JSON during import, never new SQLite history.
 	maxSessionMessages   = 500
 	maxTotalMessages     = 5000
 	maxChatSnapshotBytes = 32 * 1024 * 1024
@@ -79,15 +80,17 @@ type activeReply struct {
 }
 
 type chatStore struct {
-	extras              chatExtras
+	*rowStore
 	workers             map[runKey]context.CancelFunc
 	workersDone         sync.WaitGroup
+	autoArmed           map[[2]string]autoMemoryCandidate
+	autoWork            *autoMemoryWork
 	closing             bool
 	collabStorageFailed bool
 	mu                  sync.Mutex
-	path                string
-	sessions            []Session
-	messages            []Message
+
+	sessions []Session
+
 	// generating and active are keyed by (role, session), so two sessions of one role never
 	// block each other's newest turn and a role delete sees every in-flight generation.
 	generating map[[2]string]bool
@@ -96,7 +99,7 @@ type chatStore struct {
 	bots       *Bots
 }
 
-// NewChatHandler is a bounded, single-process development store, not a production database.
+// NewChatHandler opens one space. Only one serving process may own its directory.
 func NewChatHandler(path, token string) (http.Handler, error) {
 	return NewChatHandlerWithModel(path, token, nil)
 }
@@ -109,33 +112,56 @@ func NewChatHandlerWithBots(path, token string, provider model.Completer, bots *
 	if token != "" && len(token) < 32 {
 		return nil, errors.New("ABU_DEV_TOKEN must contain at least 32 bytes")
 	}
-	var extras chatExtras
-	sessions, messages, err := loadChatStore(path, bots, &extras)
+	db, err := openRows(path, "abu-chat-v1", func(tx *sql.Tx) error {
+		var x chatExtras
+		sessions, messages, e := loadChatStore(path, bots, &x)
+		if e != nil {
+			return e
+		}
+		if e = insertRows(tx, "message", messages); e != nil {
+			return e
+		}
+		if e = insertRows(tx, "session", sessions); e != nil {
+			return e
+		}
+		if e = insertRows(tx, "memory", x.Memories); e != nil {
+			return e
+		}
+		if e = insertRows(tx, "grant", x.Grants); e != nil {
+			return e
+		}
+		return insertRows(tx, "run", x.Runs)
+	})
 	if err != nil {
 		return nil, err
 	}
-	store := &chatStore{
-		path: path, sessions: sessions, messages: messages, extras: extras, provider: provider, bots: bots,
-		workers:    map[runKey]context.CancelFunc{},
-		generating: map[[2]string]bool{}, active: map[[2]string]*activeReply{},
+	if err = db.checkOwners(bots); err != nil {
+		db.Close()
+		return nil, err
 	}
-	recovered := false
-	for i, r := range store.extras.Runs {
-		if r.Status == "running" {
-			store.extras.Runs[i].Status = "interrupted"
-			recovered = true
-		}
+	sessions, err := readRows[Session](db, "kind='session' ORDER BY seq")
+	if err != nil {
+		db.Close()
+		return nil, err
 	}
-	for i := range store.messages {
-		if store.messages[i].ReplyStatus == "running" {
-			store.messages[i].ReplyStatus = "interrupted"
-			recovered = true
-		}
+	store := &chatStore{rowStore: db, sessions: sessions, provider: provider, bots: bots, workers: map[runKey]context.CancelFunc{}, generating: map[[2]string]bool{}, active: map[[2]string]*activeReply{}}
+	if err = db.recoverRows("message", func(raw []byte) (any, error) {
+		var m Message
+		e := json.Unmarshal(raw, &m)
+		m.ReplyStatus = "interrupted"
+		return m, e
+	}); err != nil {
+		db.Close()
+		return nil, err
 	}
-	if recovered {
-		if err := store.save(store.sessions, store.messages); err != nil {
-			return nil, err
-		}
+	if err = db.recoverRows("run", func(raw []byte) (any, error) {
+		var v CollaborationRun
+		e := json.Unmarshal(raw, &v)
+		v.Status = "interrupted"
+		return v, e
+	}); err != nil {
+		db.Close()
+		return nil, err
 	}
 	if bots != nil {
 		bots.RegisterDeleteHook(store)
@@ -311,31 +337,33 @@ func loadSessionSnapshot(raw []byte, bots *Bots, extras *chatExtras) ([]Session,
 	return sessions, messages, nil
 }
 
-// save writes both halves in one atomic replacement and keeps the snapshot non-null.
-func (s *chatStore) save(sessions []Session, messages []Message) error {
-	if sessions == nil {
-		sessions = []Session{}
+// touch and the associated message mutation commit together.
+func (s *chatStore) writeTurn(bot, session, at string, fn func(*sql.Tx) error) error {
+	i := s.findSessionLocked(bot, session)
+	err := transaction(s.DB, func(tx *sql.Tx) error {
+		if err := fn(tx); err != nil {
+			return err
+		}
+		if i < 0 {
+			return nil
+		}
+		row := s.sessions[i]
+		row.UpdatedAt = at
+		return putRow(tx, "session", row)
+	})
+	if err == nil && i >= 0 {
+		s.sessions[i].UpdatedAt = at
 	}
-	if messages == nil {
-		messages = []Message{}
-	}
-	var extras *chatExtras
-	if !s.extras.empty() {
-		extras = &s.extras
-	}
-	snap := chatSnapshot{Extras: extras,
-		Version: chatSnapshotVersion, Sessions: sessions, Messages: messages,
-	}
-	return saveBoundedSnapshot(s.path, ".messages-*", snap, maxChatSnapshotBytes)
+	return err
 }
-
-// commit adopts a snapshot in memory only after it reached the disk.
-func (s *chatStore) commit(sessions []Session, messages []Message) error {
-	if err := s.save(sessions, messages); err != nil {
-		return err
+func (s *chatStore) message(w http.ResponseWriter, bot, session, id string) (Message, bool) {
+	m, e := readOne[Message](s, "kind='message' AND bot=? AND id=? AND session=?", bot, id, session)
+	if errors.Is(e, sql.ErrNoRows) {
+		apiError(w, 404, "message_not_found")
+	} else if e != nil {
+		apiError(w, 500, "storage_failed")
 	}
-	s.sessions, s.messages = sessions, messages
-	return nil
+	return s.visibleMessage(m), e == nil
 }
 
 // validSessionTitle rejects a blank or oversized session title before it is stored.
@@ -465,28 +493,10 @@ func (s *chatStore) history(w http.ResponseWriter, r *http.Request) {
 	if _, ok := s.bots.resolve(w, query.botID); !ok {
 		return
 	}
-	s.mu.Lock()
-	known := s.hasSessionLocked(query.botID, query.sessionID)
-	scoped := make([]Message, 0, 16)
-	if known {
-		for _, m := range s.messages {
-			if m.BotID == query.botID && m.SessionID == query.sessionID {
-				scoped = append(scoped, m)
-			}
-		}
-	}
-	s.mu.Unlock()
-	if !known {
-		apiError(w, 404, "session_not_found")
+	scoped, status, code := s.historyPage(query)
+	if code != "" {
+		apiError(w, status, code)
 		return
-	}
-	if query.before != "" {
-		index := slices.IndexFunc(scoped, func(m Message) bool { return m.ID == query.before })
-		if index < 0 {
-			apiError(w, 404, "message_not_found")
-			return
-		}
-		scoped = scoped[:index]
 	}
 	hasMore, nextBefore := false, ""
 	if len(scoped) > query.limit {
@@ -500,6 +510,36 @@ func (s *chatStore) history(w http.ResponseWriter, r *http.Request) {
 		HasMore         bool      `json:"hasMore"`
 		NextBefore      string    `json:"nextBefore,omitempty"`
 	}{scoped, s.provider != nil, query.sessionID, hasMore, nextBefore})
+}
+
+// Never hold the write lock while sending a potentially large page to a slow client.
+func (s *chatStore) historyPage(q historyQuery) ([]Message, int, string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.hasSessionLocked(q.botID, q.sessionID) {
+		return nil, 404, "session_not_found"
+	}
+	rows, e := scopedPage[Message](s.rowStore, "message", q.botID, q.sessionID, q.before, q.limit+1)
+	if errors.Is(e, sql.ErrNoRows) {
+		return nil, 404, "message_not_found"
+	}
+	if e != nil {
+		return nil, 500, "storage_failed"
+	}
+	for i := range rows {
+		rows[i] = s.visibleMessage(rows[i])
+	}
+	return rows, 200, ""
+}
+
+// After a failed final write, a durable running marker with no active call is uncertain.
+func (s *chatStore) visibleMessage(m Message) Message {
+	if m.ReplyStatus == "running" {
+		if a := s.active[[2]string{m.BotID, m.SessionID}]; a == nil || a.messageID != m.ID {
+			m.ReplyStatus = "interrupted"
+		}
+	}
+	return m
 }
 
 func (s *chatStore) createMessage(w http.ResponseWriter, r *http.Request) {
@@ -528,66 +568,47 @@ func (s *chatStore) createMessage(w http.ResponseWriter, r *http.Request) {
 			apiError(w, 404, "session_not_found")
 			return
 		}
-		for _, m := range s.messages {
-			if m.BotID == bot.ID && m.ID == input.ID {
-				if m.Content != input.Content || m.SessionID != sessionID {
-					apiError(w, 409, "id_conflict")
-					return
-				}
-				writeJSON(w, 200, m)
+		m, e := readOne[Message](s, "kind='message' AND bot=? AND id=?", bot.ID, input.ID)
+		if e == nil {
+			if m.Content != input.Content || m.SessionID != sessionID {
+				apiError(w, 409, "id_conflict")
 				return
 			}
+			writeJSON(w, 200, s.visibleMessage(m))
+			return
+		}
+		if !errors.Is(e, sql.ErrNoRows) {
+			apiError(w, 500, "storage_failed")
+			return
 		}
 		if s.generating[[2]string{bot.ID, sessionID}] {
 			apiError(w, 409, "reply_in_progress")
 			return
 		}
-		if s.sessionMessageCountLocked(bot.ID, sessionID) >= maxSessionMessages ||
-			len(s.messages) >= maxTotalMessages {
-			apiError(w, 409, "history_limit")
-			return
-		}
 		now := nowStamp()
 		message := Message{ID: input.ID, BotID: bot.ID, SessionID: sessionID, Content: input.Content, CreatedAt: now}
-		messages := append(slices.Clone(s.messages), message)
-		sessions := touchSession(s.sessions, bot.ID, sessionID, now)
-		old := s.extras
-		if text, ok := rememberCommand(message.Content); ok {
-			if _, status, code := s.extras.createMemory(bot.ID, commandMemoryID(message.ID), text); code != "" {
-				apiError(w, status, code)
-				return
+		status, code := 500, "storage_failed"
+		if e := s.writeTurn(bot.ID, sessionID, now, func(tx *sql.Tx) error {
+			if text, ok := rememberCommand(message.Content); ok {
+				_, ms, mc := createMemory(tx, bot.ID, commandMemoryID(message.ID), text)
+				if mc != "" {
+					status, code = ms, mc
+					if ms >= 500 {
+						status, code = 500, "storage_failed"
+					}
+					return errors.New(mc)
+				}
 			}
-		}
-		if err := s.commit(sessions, messages); err != nil {
-			s.extras = old
-			apiError(w, 500, "storage_failed")
+			return putRow(tx, "message", message)
+		}); e != nil {
+			apiError(w, status, code)
 			return
 		}
+		s.armAutoMemoryLocked(message)
 		writeJSON(w, 201, message)
 	}); code != "" {
 		apiError(w, status, code)
 	}
-}
-
-// locate returns the index of one message inside the (role, session) scope. Callers hold s.mu.
-func (s *chatStore) locate(botID, sessionID, messageID string) int {
-	for i, m := range s.messages {
-		if m.BotID == botID && m.SessionID == sessionID && m.ID == messageID {
-			return i
-		}
-	}
-	return -1
-}
-
-// sessionMessageCountLocked counts the stored messages of one session. Callers hold s.mu.
-func (s *chatStore) sessionMessageCountLocked(botID, sessionID string) int {
-	count := 0
-	for _, m := range s.messages {
-		if m.BotID == botID && m.SessionID == sessionID {
-			count++
-		}
-	}
-	return count
 }
 
 // CheckBotDeletable refuses to delete a role that is still producing a reply in any session.
@@ -610,107 +631,31 @@ func (s *chatStore) CheckBotDeletable(botID string) (int, string) {
 func (s *chatStore) PurgeBot(botID string) (func() error, int, string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	sessions := make([]Session, 0, len(s.sessions))
-	removedSessions := make([]Session, 0, 4)
-	for _, session := range s.sessions {
-		if session.BotID == botID {
-			removedSessions = append(removedSessions, session)
-		} else {
-			sessions = append(sessions, session)
+	rollback, status, code := s.rowStore.purge(botID)
+	if code != "" {
+		return nil, status, code
+	}
+	for key := range s.autoArmed {
+		if key[0] == botID {
+			delete(s.autoArmed, key)
 		}
 	}
-	messages := make([]Message, 0, len(s.messages))
-	removed := make([]Message, 0, 4)
-	for _, m := range s.messages {
-		if m.BotID == botID {
-			removed = append(removed, m)
-		} else {
-			messages = append(messages, m)
-		}
-	}
-	old := s.extras
-	changed := s.extras.dropOwner(botID)
-	if len(removedSessions) == 0 && len(removed) == 0 && !changed {
-		return nil, 0, ""
-	}
-	if err := s.save(sessions, messages); err != nil {
-		s.extras = old
-		return nil, 503, "storage_unavailable"
-	}
-	s.sessions, s.messages = sessions, messages
+	s.cancelAutoMemoryLocked(botID, "", "", "")
+	old := s.sessions
+	s.sessions = slices.DeleteFunc(slices.Clone(old), func(v Session) bool { return v.BotID == botID })
 	return func() error {
 		s.mu.Lock()
 		defer s.mu.Unlock()
-		// The store stays unlocked between the purge and this rollback, so a generation of
-		// another role may have settled meanwhile and written its session or reply. Merge the
-		// purged rows back into the current snapshot instead of the older full slice.
-		mergedSessions := mergeSessions(s.sessions, removedSessions)
-		merged := mergeMessages(s.messages, removed)
-		after := s.extras
-		// Bots.mu still excludes all extension writers and active delegation blocked deletion.
-		s.extras = old
-		if err := s.save(mergedSessions, merged); err != nil {
-			s.extras = after
+		if err := rollback(); err != nil {
 			return err
 		}
-		s.sessions, s.messages = mergedSessions, merged
+		for _, v := range old {
+			if v.BotID == botID {
+				s.sessions = append(s.sessions, v)
+			}
+		}
 		return nil
 	}, 0, ""
-}
-
-// mergeSessions puts the purged sessions back into the current snapshot. Sessions of other roles
-// keep their latest state untouched.
-func mergeSessions(current, removed []Session) []Session {
-	merged := slices.Clone(current)
-	for _, session := range removed {
-		known := slices.ContainsFunc(merged, func(other Session) bool {
-			return other.BotID == session.BotID && other.ID == session.ID
-		})
-		if !known {
-			merged = append(merged, session)
-		}
-	}
-	return merged
-}
-
-// mergeMessages puts the purged messages back into the current snapshot. Messages of other roles
-// keep their latest state untouched, and the result stays ordered by creation time.
-func mergeMessages(current, removed []Message) []Message {
-	at := func(m Message) (time.Time, bool) {
-		parsed, err := time.Parse(time.RFC3339Nano, m.CreatedAt)
-		return parsed, err == nil
-	}
-	merged := slices.Clone(current)
-	for _, m := range removed {
-		if slices.ContainsFunc(merged, func(other Message) bool { return other.BotID == m.BotID && other.ID == m.ID }) {
-			continue
-		}
-		created, known := at(m)
-		i := -1
-		if known {
-			i = slices.IndexFunc(merged, func(other Message) bool {
-				otherCreated, otherKnown := at(other)
-				return otherKnown && otherCreated.After(created)
-			})
-		}
-		if i < 0 {
-			merged = append(merged, m)
-			continue
-		}
-		merged = slices.Insert(merged, i, m)
-	}
-	return merged
-}
-
-// latest returns the index of the newest message of one session, or -1. Callers hold s.mu.
-func (s *chatStore) latest(botID, sessionID string) int {
-	latest := -1
-	for i, m := range s.messages {
-		if m.BotID == botID && m.SessionID == sessionID {
-			latest = i
-		}
-	}
-	return latest
 }
 
 // editMessage rewrites the text of the newest turn of one session and drops its stored reply, so
@@ -742,25 +687,26 @@ func (s *chatStore) editMessage(w http.ResponseWriter, r *http.Request) {
 			apiError(w, 409, "reply_in_progress")
 			return
 		}
-		index := s.locate(bot.ID, sessionID, id)
-		if index < 0 {
-			apiError(w, 404, "message_not_found")
+		m, ok := s.message(w, bot.ID, sessionID, id)
+		if !ok {
 			return
 		}
-		if index != s.latest(bot.ID, sessionID) {
-			apiError(w, 409, "not_latest_message")
-			return
-		}
-		messages := slices.Clone(s.messages)
-		messages[index].Content = input.Content
-		messages[index].Reply = ""
-		messages[index].ReplyStatus = ""
-		sessions := touchSession(s.sessions, bot.ID, sessionID, nowStamp())
-		if err := s.commit(sessions, messages); err != nil {
+		latest, e := scopedPage[Message](s.rowStore, "message", bot.ID, sessionID, "", 1)
+		if e != nil || len(latest) != 1 {
 			apiError(w, 500, "storage_failed")
 			return
 		}
-		writeJSON(w, 200, messages[index])
+		if latest[0].ID != id {
+			apiError(w, 409, "not_latest_message")
+			return
+		}
+		m.Content, m.Reply, m.ReplyStatus = input.Content, "", ""
+		if e = s.writeTurn(bot.ID, sessionID, nowStamp(), func(tx *sql.Tx) error { return putRow(tx, "message", m) }); e != nil {
+			apiError(w, 500, "storage_failed")
+			return
+		}
+		s.invalidateAutoMemoryLocked(bot.ID, sessionID, id)
+		writeJSON(w, 200, m)
 	}); code != "" {
 		apiError(w, status, code)
 	}
@@ -784,16 +730,17 @@ func (s *chatStore) deleteMessage(w http.ResponseWriter, r *http.Request) {
 			apiError(w, 409, "reply_in_progress")
 			return
 		}
-		index := s.locate(bot.ID, sessionID, id)
-		if index < 0 {
-			apiError(w, 404, "message_not_found")
+		if _, ok := s.message(w, bot.ID, sessionID, id); !ok {
 			return
 		}
-		messages := slices.Delete(slices.Clone(s.messages), index, index+1)
-		if err := s.commit(touchSession(s.sessions, bot.ID, sessionID, nowStamp()), messages); err != nil {
+		if e := s.writeTurn(bot.ID, sessionID, nowStamp(), func(tx *sql.Tx) error {
+			_, e := tx.Exec("DELETE FROM records WHERE kind='message' AND bot=? AND session=? AND id=?", bot.ID, sessionID, id)
+			return e
+		}); e != nil {
 			apiError(w, 500, "storage_failed")
 			return
 		}
+		s.invalidateAutoMemoryLocked(bot.ID, sessionID, id)
 		writeJSON(w, 200, map[string]any{"deleted": true, "id": id, "botId": bot.ID, "sessionId": sessionID})
 	}); code != "" {
 		apiError(w, status, code)
@@ -815,20 +762,25 @@ func (s *chatStore) clearMessages(w http.ResponseWriter, r *http.Request) {
 			apiError(w, 409, "reply_in_progress")
 			return
 		}
-		messages := make([]Message, 0, len(s.messages))
-		for _, m := range s.messages {
-			if m.BotID == bot.ID && m.SessionID == sessionID {
-				continue
-			}
-			messages = append(messages, m)
+		var anyRows bool
+		if e := s.QueryRow("SELECT EXISTS(SELECT 1 FROM records WHERE kind='message' AND bot=? AND session=?)", bot.ID, sessionID).Scan(&anyRows); e != nil {
+			apiError(w, 500, "storage_failed")
+			return
 		}
-		count := len(s.messages) - len(messages)
-		if count > 0 {
-			if err := s.commit(touchSession(s.sessions, bot.ID, sessionID, nowStamp()), messages); err != nil {
+		var count int64
+		if anyRows {
+			if e := s.writeTurn(bot.ID, sessionID, nowStamp(), func(tx *sql.Tx) error {
+				r, e := tx.Exec("DELETE FROM records WHERE kind='message' AND bot=? AND session=?", bot.ID, sessionID)
+				if e == nil {
+					count, e = r.RowsAffected()
+				}
+				return e
+			}); e != nil {
 				apiError(w, 500, "storage_failed")
 				return
 			}
 		}
+		s.invalidateAutoMemoryLocked(bot.ID, sessionID, "")
 		writeJSON(w, 200, map[string]any{"deletedCount": count, "botId": bot.ID, "sessionId": sessionID})
 	}); code != "" {
 		apiError(w, status, code)

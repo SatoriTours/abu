@@ -91,9 +91,13 @@ internal class ChatCollaborationState(
         private set
     var runs by mutableStateOf(emptyList<CollaborationRun>())
         private set
+    var nextBefore by mutableStateOf<String?>(null)
+        private set
     var loaded by mutableStateOf(false)
         private set
     var busy by mutableStateOf(false)
+        private set
+    var loadingOlder by mutableStateOf(false)
         private set
     var pollExhausted by mutableStateOf(false)
         private set
@@ -104,17 +108,27 @@ internal class ChatCollaborationState(
         private set
     var error by mutableStateOf<String?>(null)
         private set
+    var loadOlderError by mutableStateOf<String?>(null)
+        private set
     var notice by mutableStateOf<String?>(null)
         private set
 
     val hasRunning: Boolean
         get() = runs.any { it.status == "running" }
 
+    val hasMore: Boolean
+        get() = nextBefore != null
+
+    val canLoadOlder: Boolean
+        get() = loaded && !busy && hasMore
+
     val canSubmitNewTask: Boolean
         get() = loaded && enabled && !busy && !hasRunning && pendingStart == null && !pendingStorageUnavailable &&
             isValidCollaborationTask(taskDraft)
 
     private var generation = 0
+    private var historyExplored = false
+    private val visitedCursors = mutableSetOf<String>()
 
     init {
         restorePending()
@@ -123,6 +137,7 @@ internal class ChatCollaborationState(
     fun invalidate() {
         generation++
         busy = false
+        loadingOlder = false
         pollExhausted = false
     }
 
@@ -162,12 +177,22 @@ internal class ChatCollaborationState(
         }
     }
 
-    private fun applyState(state: CollaborationState) {
+    private fun applyState(state: CollaborationState, preserveOlder: Boolean = false) {
         require(state.botId == botId && state.sessionId == sessionId)
         require(state.runs.all { it.botId == botId && it.sessionId == sessionId })
         enabled = state.enabled
         revision = state.revision
-        runs = state.runs
+        val latestIds = state.runs.mapTo(HashSet()) { it.id }
+        val hasOverlap = preserveOlder && historyExplored && runs.any { it.id in latestIds }
+        if (hasOverlap) {
+            val preservedOlder = runs.filterNot { it.id in latestIds }
+            runs = preservedOlder + state.runs
+        } else {
+            runs = state.runs
+            nextBefore = state.nextBefore
+            historyExplored = false
+            visitedCursors.clear()
+        }
         loaded = true
         if (!hasRunning) pollExhausted = false
         reconcilePending(state.runs)
@@ -187,6 +212,7 @@ internal class ChatCollaborationState(
 
     suspend fun refresh(
         silent: Boolean = false,
+        preserveOlder: Boolean = silent,
         onUnauthorized: () -> Unit = {},
         load: suspend () -> CollaborationState,
     ): Boolean {
@@ -195,18 +221,20 @@ internal class ChatCollaborationState(
         if (!silent) {
             busy = true
             error = null
+            loadOlderError = null
         }
         return try {
             val state = load()
             currentCoroutineContext().ensureActive()
             if (session != generation) return false
-            applyState(state)
+            applyState(state, preserveOlder = preserveOlder)
             true
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
             currentCoroutineContext().ensureActive()
             if (session == generation) {
+                if (silent) markPollExhausted()
                 val apiError = e as? ChatException
                 val unauthorized = apiError?.statusCode == 401 || apiError?.code == "unauthorized"
                 if (unauthorized || !silent) {
@@ -216,6 +244,58 @@ internal class ChatCollaborationState(
             false
         } finally {
             if (!silent && session == generation) busy = false
+        }
+    }
+
+    suspend fun loadOlder(
+        onUnauthorized: () -> Unit = {},
+        load: suspend (String) -> CollaborationState,
+    ): Int {
+        val cursor = nextBefore ?: return 0
+        if (!loaded || busy) return 0
+        val session = ++generation
+        busy = true
+        loadingOlder = true
+        error = null
+        loadOlderError = null
+        notice = null
+        return try {
+            val page = load(cursor)
+            currentCoroutineContext().ensureActive()
+            if (session != generation) return 0
+            require(page.botId == botId && page.sessionId == sessionId)
+            require(page.runs.all { it.botId == botId && it.sessionId == sessionId })
+            visitedCursors.add(cursor)
+            historyExplored = true
+            enabled = page.enabled
+            revision = page.revision
+            val existingIds = runs.mapTo(HashSet()) { it.id }
+            val fresh = page.runs.filter { it.id !in existingIds }.distinctBy { it.id }
+            if (fresh.isNotEmpty()) {
+                runs = fresh + runs
+            }
+            reconcilePending(page.runs)
+            val candidateNext = page.nextBefore
+            nextBefore = if (fresh.isEmpty() || candidateNext == null || candidateNext == cursor || candidateNext in visitedCursors) {
+                null
+            } else {
+                candidateNext
+            }
+            fresh.size
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            currentCoroutineContext().ensureActive()
+            if (session == generation) {
+                handleFailure(e, onUnauthorized, fallback = "加载更早协作记录失败，请重试。")
+                loadOlderError = error
+            }
+            0
+        } finally {
+            if (session == generation) {
+                loadingOlder = false
+                busy = false
+            }
         }
     }
 
@@ -229,12 +309,13 @@ internal class ChatCollaborationState(
         val session = ++generation
         busy = true
         error = null
+        loadOlderError = null
         notice = null
         return try {
             val updated = put(targetEnabled, revision)
             currentCoroutineContext().ensureActive()
             if (session != generation) return false
-            applyState(updated)
+            applyState(updated, preserveOlder = historyExplored)
             notice = if (updated.enabled) {
                 "已允许当前会话进行多角色协作。"
             } else {
@@ -294,6 +375,7 @@ internal class ChatCollaborationState(
         val session = ++generation
         busy = true
         error = null
+        loadOlderError = null
         notice = null
         return try {
             val run = post(ticket)
@@ -347,6 +429,7 @@ internal class ChatCollaborationState(
         val session = ++generation
         busy = true
         error = null
+        loadOlderError = null
         notice = null
         return try {
             val updated = cancel(runId)
@@ -381,7 +464,7 @@ internal class ChatCollaborationState(
         if (session == generation && latest != null && latest.botId == botId && latest.sessionId == sessionId &&
             latest.runs.all { it.botId == botId && it.sessionId == sessionId }
         ) {
-            applyState(latest)
+            applyState(latest, preserveOlder = historyExplored)
         }
     }
 

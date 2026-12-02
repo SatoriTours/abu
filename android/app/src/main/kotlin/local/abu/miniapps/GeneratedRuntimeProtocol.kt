@@ -73,7 +73,11 @@ private val ProposalHead = Regex("""^\["propose",(0|[1-9][0-9]{0,15}),""")
 internal class GeneratedPortGate(private val nowMillis: () -> Long) {
     class Page internal constructor(val appId: String, val preview: Boolean)
     class Ticket internal constructor(
-        internal val page: Page, val update: GeneratedUpdate, val prior: GeneratedSnapshot, internal val expires: Long,
+        internal val page: Page,
+        val update: GeneratedUpdate,
+        val prior: GeneratedSnapshot,
+        internal val expires: Long,
+        val offline: Boolean = false,
     )
     private var page: Page? = null
     private var ticket: Ticket? = null
@@ -97,12 +101,24 @@ internal class GeneratedPortGate(private val nowMillis: () -> Long) {
         return true
     }
 
-    fun propose(page: Page, change: GeneratedBridgeCommand.Propose, snapshot: GeneratedSnapshot, online: Boolean): Ticket? {
-        if (currentApproval(page) != null || !active(page) || page.preview || !online || change.baseRevision != snapshot.revision ||
-            change.baseRevision !in 0 until GENERATED_MAX_REVISION) return null
+    fun propose(
+        page: Page,
+        change: GeneratedBridgeCommand.Propose,
+        snapshot: GeneratedSnapshot,
+        online: Boolean,
+        allowOffline: Boolean = false,
+    ): Ticket? {
+        val offlineDraft = !online && allowOffline
+        if (currentApproval(page) != null || !active(page) || page.preview || (!online && !allowOffline) ||
+            change.baseRevision != snapshot.revision || change.baseRevision !in 0 until GENERATED_MAX_REVISION) return null
         val document = parseGeneratedDocument(change.document.toString())
-        return Ticket(page, GeneratedUpdate(UUID.randomUUID().toString(), change.baseRevision, document), snapshot,
-            nowMillis() + 60_000).also { ticket = it }
+        return Ticket(
+            page = page,
+            update = GeneratedUpdate(UUID.randomUUID().toString(), change.baseRevision, document),
+            prior = snapshot,
+            expires = nowMillis() + 60_000,
+            offline = offlineDraft,
+        ).also { ticket = it }
     }
 
     fun currentApproval(page: Page): Ticket? {
@@ -111,19 +127,31 @@ internal class GeneratedPortGate(private val nowMillis: () -> Long) {
         return ticket
     }
 
-    fun confirm(page: Page, approval: Ticket, snapshot: GeneratedSnapshot, online: Boolean): GeneratedUpdate? {
+    fun confirm(
+        page: Page,
+        approval: Ticket,
+        snapshot: GeneratedSnapshot,
+        online: Boolean,
+        allowOffline: Boolean = false,
+    ): GeneratedUpdate? {
         if (currentApproval(page) !== approval || approval.page !== page) return null
         ticket = null
-        return approval.update.takeIf { !page.preview && online && approval.prior == snapshot }
+        val modeMatches = if (approval.offline) !online && allowOffline else online
+        return approval.update.takeIf { !page.preview && modeMatches && approval.prior == snapshot }
     }
 }
 
 internal fun encodeGeneratedPageState(
-    snapshot: GeneratedSnapshot, mode: String, timeMillis: Long?, error: String? = null,
+    snapshot: GeneratedSnapshot,
+    mode: String,
+    timeMillis: Long?,
+    error: String? = null,
+    localDraft: Boolean = false,
 ): String = kotlinx.serialization.json.buildJsonObject {
     put("revision", kotlinx.serialization.json.JsonPrimitive(snapshot.revision))
     put("document", snapshot.document)
     put("mode", kotlinx.serialization.json.JsonPrimitive(mode))
+    if (localDraft) put("localDraft", kotlinx.serialization.json.JsonPrimitive(true))
     if (error != null) put("error", kotlinx.serialization.json.JsonPrimitive(error))
     if (timeMillis != null) put("snapshotTimeMillis", kotlinx.serialization.json.JsonPrimitive(timeMillis))
 }.toString()

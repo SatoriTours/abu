@@ -46,6 +46,7 @@ internal class TodoState(
     private val cache: TodoCache,
     private val service: TodoService,
     private val onUnauthorized: (String) -> Unit = {},
+    val offlineOnly: Boolean = false,
 ) {
     var generation by mutableStateOf(0L)
         private set
@@ -80,7 +81,23 @@ internal class TodoState(
     val hasToken get() = generation != 0L && token.isNotBlank()
     val snapshot get() = journal.timed?.snapshot
     val pending get() = journal.pending
-    val writable get() = !busy && pending == null && canContactData && snapshot?.revision != MaxTodoRevision
+    val offlineDraft get() = journal.offlineDraft
+    val workingItems: List<TodoItem> get() = offlineDraft?.items ?: snapshot?.items.orEmpty()
+    val writable get() = !busy && pending == null && offlineDraft == null && canContactData && snapshot?.revision != MaxTodoRevision
+    val canEditOffline get() = hasToken && viewing && bundle != null && !busy && !authRejected && !cacheFault && !online && snapshot != null && pending == null && snapshot?.revision != MaxTodoRevision
+    val hasOfflineConflict get() = offlineDraft != null && snapshot != null && (snapshot!!.revision != offlineDraft!!.baseSnapshot.revision || snapshot!!.items != offlineDraft!!.baseSnapshot.items)
+    private val conflictResolvable: Boolean
+        get() = hasToken && viewing && bundle != null && !authRejected && !cacheFault && online && snapshot != null &&
+            (hasOfflineConflict || (pending?.conflict == true && authorizedReadAfterConflict))
+    val canResolveConflict: Boolean
+        get() = !busy && conflictResolvable
+    val conflictBaseSnapshot: TodoSnapshot?
+        get() = offlineDraft?.baseSnapshot ?: pending?.takeIf { it.conflict }?.offlineOrigin?.baseSnapshot
+    val conflictCandidateItems: List<TodoItem>?
+        get() = offlineDraft?.items ?: pending?.takeIf { it.conflict }?.update?.items
+    val conflictEditCount: Int?
+        get() = offlineDraft?.editCount ?: pending?.takeIf { it.conflict }?.offlineOrigin?.editCount
+    val canSyncOfflineDraft get() = hasToken && viewing && bundle != null && !busy && !authRejected && !cacheFault && pending == null && offlineDraft != null
     val canRetry get() = !busy && canContactData && pending?.conflict == false
     val canRecoverDraft get() = !busy && authorizedReadAfterConflict && pending?.conflict == true && !cacheFault
     val online get() = connection != null
@@ -108,13 +125,16 @@ internal class TodoState(
         viewing = false
     }
 
-    suspend fun refreshCatalog() = perform { current ->
-        val remote = service.catalog(current.token)
-        current.check()
-        cache.saveCatalog(current.identity, remote)
-        if (authRejected) loadLocal()
-        authRejected = false
-        catalog = remote
+    suspend fun refreshCatalog() {
+        if (offlineOnly) return
+        perform { current ->
+            val remote = service.catalog(current.token)
+            current.check()
+            cache.saveCatalog(current.identity, remote)
+            if (authRejected) loadLocal()
+            authRejected = false
+            catalog = remote
+        }
     }
 
     suspend fun open() {
@@ -129,6 +149,9 @@ internal class TodoState(
                     bundle = cached
                     preferred = cached.manifest.version
                     cachedVersions = (cachedVersions + cached.manifest.version).distinct().sorted()
+                } else if (offlineOnly) {
+                    notice = "当前账号在本机没有已验证的待办缓存，请返回恢复页重试连接。"
+                    return@perform
                 } else {
                     val remote = catalog ?: service.catalog(current.token).also {
                         current.check()
@@ -138,12 +161,21 @@ internal class TodoState(
                     install(current, remote.currentVersion, force = false)
                 }
             }
+            if (offlineOnly) {
+                connection = null
+                authorizedReadAfterConflict = false
+                if (snapshot == null) {
+                    bundle = null
+                    notice = "当前账号没有已确认的待办快照，无法在离线恢复模式编辑。"
+                }
+                return@perform
+            }
             refreshData(current)
         }
     }
 
     suspend fun switchVersion(version: String, downloadAgain: Boolean = false) {
-        if (!hasToken || !viewing || pending != null || cacheFault || authRejected || version !in TodoVersions) return
+        if (offlineOnly || !hasToken || !viewing || pending != null || cacheFault || authRejected || version !in TodoVersions) return
         perform { current ->
             install(current, version, force = downloadAgain)
         }
@@ -151,6 +183,12 @@ internal class TodoState(
 
     suspend fun command(command: TodoCommand) {
         if (!viewing || bundle == null || authRejected) return
+        if (offlineOnly) {
+            if (command is TodoCommand.Draft && bundle?.manifest?.version == "v3" && pending == null) {
+                editorDraft = command.takeUnless { it.id == null && it.text.isEmpty() }
+            }
+            return
+        }
         when (command) {
             TodoCommand.Read -> Unit
             TodoCommand.Refresh -> perform { refreshData(it) }
@@ -194,13 +232,167 @@ internal class TodoState(
         put("draft", recoveredDraft?.let(::commandJson))
         val data = snapshot
         if (data != null) putJsonArray("items") {
-            data.items.forEach { item -> addJsonObject {
+            workingItems.forEach { item -> addJsonObject {
                 put("id", item.id)
                 put("text", item.text)
                 put("done", item.done)
             } }
         }
     }.toString()
+
+    /**
+     * Applies an offline local edit (`Add`, `Edit`, `Toggle`, `Delete`) onto the durable per-identity
+     * offline draft, merging consecutive offline edits against the original confirmed `baseSnapshot`.
+     * Never invents a snapshot without a prior confirmed read, never overwrites an already-sent pending
+     * write, and never makes network calls.
+     */
+    fun editOffline(command: TodoCommand.Change): Boolean {
+        if (!canEditOffline) return false
+        val confirmed = snapshot ?: return false
+        val currentItems = workingItems
+        val nextItems = applyTodoChange(currentItems, command) ?: return false
+        val base = offlineDraft?.baseSnapshot ?: confirmed
+        val nextDraft = TodoOfflineDraft(
+            baseSnapshot = base,
+            items = nextItems,
+            updatedMillis = System.currentTimeMillis(),
+            editCount = (offlineDraft?.editCount ?: 0) + 1,
+        )
+        return try {
+            val nextJournal = journal.copy(offlineDraft = nextDraft)
+            cache.saveData(identity, nextJournal)
+            journal = nextJournal
+            notice = "已保存到本机离线草稿（未同步到后台，共 ${nextDraft.editCount} 次本地修改）。"
+            true
+        } catch (_: IOException) {
+            cacheFault = true
+            notice = LocalFault
+            false
+        } catch (_: IllegalArgumentException) {
+            notice = "本机离线草稿校验未通过，未写入。"
+            false
+        }
+    }
+
+    /**
+     * Explicitly confirms syncing a non-conflicting offline draft to the server.
+     * Promotes `offlineDraft` atomically to `pending` (with one durable `mutationId` and `baseRevision`)
+     * before sending so a lost network receipt can be retried idempotently without duplicates.
+     */
+    suspend fun confirmSyncOfflineDraft() {
+        if (offlineOnly) return
+        perform { current ->
+            val conn = connection ?: run {
+                notice = "尚未连接到后台，请先刷新建立连接后再同步。"
+                return@perform
+            }
+            val draft = offlineDraft ?: return@perform
+            val remote = snapshot ?: return@perform
+            if (pending != null || cacheFault) return@perform
+            if (remote.revision != draft.baseSnapshot.revision || remote.items != draft.baseSnapshot.items) {
+                notice = "服务端数据已变化（修订 ${remote.revision}），请先在冲突对照中决定保留远端、保留本机或合并提交。"
+                return@perform
+            }
+            val summaryCommand = TodoCommand.Add(draft.items.firstOrNull()?.text ?: "offline-sync")
+            val request = PendingTodo(
+                update = TodoUpdate(UUID.randomUUID().toString(), remote.revision, draft.items),
+                command = summaryCommand,
+                conflict = false,
+                offlineOrigin = TodoOfflineOrigin(draft.baseSnapshot, draft.editCount),
+            )
+            persist(current, journal.copy(pending = request, offlineDraft = null))
+            confirm(current, request)
+        }
+    }
+
+    /** Explicitly discards local offline draft / conflicted pending write and keeps remote confirmed data (0 writes). */
+    fun resolveConflictKeepRemote(): Boolean {
+        if (!canResolveConflict) return false
+        return try {
+            val next = journal.copy(pending = null, offlineDraft = null)
+            cache.saveData(identity, next)
+            journal = next
+            authorizedReadAfterConflict = false
+            recoveredDraft = null
+            notice = "已保留服务端最新数据，本机草稿已丢弃。"
+            true
+        } catch (_: IOException) {
+            cacheFault = true
+            notice = LocalFault
+            false
+        }
+    }
+
+    /**
+     * Explicitly resolves a conflict (Keep Local or Merged items) by minting a fresh `mutationId`
+     * against the latest confirmed `snapshot.revision`. Preserves the original offline `baseSnapshot`
+     * across repeated 409 conflicts without forging a base for ordinary online writes.
+     */
+    suspend fun resolveConflictSaveItems(resolvedItems: List<TodoItem>) = perform { current ->
+        if (!conflictResolvable) {
+            notice = "请先刷新获取服务端最新数据，再确认提交冲突解决方案。"
+            return@perform
+        }
+        val remote = checkNotNull(snapshot)
+        if (remote.revision >= MaxTodoRevision) {
+            notice = "已达到修订上限，无法继续写入。"
+            return@perform
+        }
+        if (!validTodoItems(resolvedItems)) {
+            notice = "每条待办需为 1–200 个字符，列表最多保留 100 项。"
+            return@perform
+        }
+        val preservedOrigin = offlineDraft?.let { TodoOfflineOrigin(it.baseSnapshot, it.editCount) }
+            ?: pending?.offlineOrigin
+        val summaryCommand = TodoCommand.Add(resolvedItems.firstOrNull()?.text ?: "conflict-resolved")
+        val request = PendingTodo(
+            update = TodoUpdate(UUID.randomUUID().toString(), remote.revision, resolvedItems.toList()),
+            command = summaryCommand,
+            conflict = false,
+            offlineOrigin = preservedOrigin,
+        )
+        persist(current, journal.copy(pending = request, offlineDraft = null))
+        authorizedReadAfterConflict = false
+        confirm(current, request)
+    }
+
+    private fun applyTodoChange(source: List<TodoItem>, command: TodoCommand.Change): List<TodoItem>? {
+        val items = source.toMutableList()
+        when (command) {
+            is TodoCommand.Add -> {
+                if (!validTodoText(command.text) || items.size == 100) {
+                    notice = "每条待办需为 1–200 个字符，列表最多保留 100 项。"
+                    return null
+                }
+                items += TodoItem(UUID.randomUUID().toString(), command.text, false)
+            }
+            is TodoCommand.Edit, is TodoCommand.Toggle, is TodoCommand.Delete -> {
+                val id = when (command) {
+                    is TodoCommand.Edit -> command.id
+                    is TodoCommand.Toggle -> command.id
+                    is TodoCommand.Delete -> command.id
+                }
+                val index = items.indexOfFirst { it.id == id }
+                if (index == -1) {
+                    notice = "找不到这条待办，请刷新后再修改。"
+                    return null
+                }
+                val row = items[index]
+                when (command) {
+                    is TodoCommand.Edit -> {
+                        if (!validTodoText(command.text)) {
+                            notice = "每条待办需为 1–200 个字符。"
+                            return null
+                        }
+                        items[index] = row.copy(text = command.text)
+                    }
+                    is TodoCommand.Toggle -> items[index] = row.copy(done = command.done)
+                    is TodoCommand.Delete -> items.removeAt(index)
+                }
+            }
+        }
+        return items.toList()
+    }
 
     private suspend fun install(current: Request, version: String, force: Boolean) {
         val next = (if (force) null else cache.bundle(current.identity, version)) ?: service.download(current.token, version).also {
@@ -224,47 +416,24 @@ internal class TodoState(
         persist(current, journal.copy(timed = TimedTodo(remote.snapshot, System.currentTimeMillis())))
         connection = remote
         authorizedReadAfterConflict = pending?.conflict == true
+        val draft = journal.offlineDraft
+        val conflicted = journal.pending?.takeIf { it.conflict }
+        if (draft != null) {
+            notice = if (remote.snapshot.revision != draft.baseSnapshot.revision || remote.snapshot.items != draft.baseSnapshot.items) {
+                "服务端数据已更新至修订 ${remote.snapshot.revision}，与本机离线草稿（基准修订 ${draft.baseSnapshot.revision}）存在冲突，请核对后选择处理方式。"
+            } else {
+                "已连接后台，服务端数据未变化；请核对后点击「同步到后台」提交本机离线草稿。"
+            }
+        } else if (conflicted != null) {
+            val baseNote = conflicted.offlineOrigin?.let { "原基准（修订 ${it.baseSnapshot.revision}）与" }.orEmpty()
+            notice = "上次提交与服务端最新修订 ${remote.snapshot.revision} 冲突；${baseNote}您的候选内容已保留，请进入三方对照处理。"
+        }
     }
 
     private suspend fun submit(current: Request, command: TodoCommand.Change) {
         val before = checkNotNull(snapshot)
-        val items = before.items.toMutableList()
-        when (command) {
-            is TodoCommand.Add -> {
-                if (!validTodoText(command.text) || items.size == 100) {
-                    notice = "每条待办需为 1–200 个字符，列表最多保留 100 项。"
-                    return
-                }
-                items += TodoItem(UUID.randomUUID().toString(), command.text, false)
-            }
-            else -> {
-                val id = when (command) {
-                    is TodoCommand.Edit -> command.id
-                    is TodoCommand.Toggle -> command.id
-                    is TodoCommand.Delete -> command.id
-                    else -> error("Unknown change")
-                }
-                val index = items.indexOfFirst { it.id == id }
-                if (index == -1) {
-                    notice = "找不到这条待办，请刷新后再修改。"
-                    return
-                }
-                val row = items[index]
-                when (command) {
-                    is TodoCommand.Edit -> {
-                        if (!validTodoText(command.text)) {
-                            notice = "每条待办需为 1–200 个字符。"
-                            return
-                        }
-                        items[index] = row.copy(text = command.text)
-                    }
-                    is TodoCommand.Toggle -> items[index] = row.copy(done = command.done)
-                    is TodoCommand.Delete -> items.removeAt(index)
-                    else -> error("Unknown change")
-                }
-            }
-        }
-        val request = PendingTodo(TodoUpdate(UUID.randomUUID().toString(), before.revision, items.toList()), command)
+        val items = applyTodoChange(before.items, command) ?: return
+        val request = PendingTodo(TodoUpdate(UUID.randomUUID().toString(), before.revision, items), command)
         persist(current, journal.copy(pending = request))
         if (command is TodoCommand.Add || command is TodoCommand.Edit) recoveredDraft = null
         confirm(current, request)

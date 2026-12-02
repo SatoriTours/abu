@@ -9,9 +9,8 @@ import io.ktor.client.statement.bodyAsChannel
 import io.ktor.http.*
 import io.ktor.utils.io.readBuffer
 import kotlinx.io.readByteArray
-import kotlinx.serialization.json.JsonObject
-import kotlinx.serialization.json.buildJsonObject
-import kotlinx.serialization.json.put
+import kotlinx.serialization.json.*
+import kotlin.time.Instant
 import kotlin.coroutines.cancellation.CancellationException
 
 const val AUTH_USERNAME_MIN_LENGTH = 3
@@ -84,6 +83,12 @@ data class AuthSessionResult(
 }
 
 data class AuthIdentity(val username: String)
+
+enum class AccountDeletionResult { DELETED, PENDING }
+
+data class AuthSessionInfo(val id: String, val current: Boolean, val createdAt: String, val expiresAt: String)
+
+private val publicSessionId = Regex("[a-zA-Z0-9_-]{1,128}")
 
 class AuthException(
     message: String,
@@ -161,9 +166,6 @@ class AuthClient(
         token: String,
         overrideBaseUrl: String? = null,
     ): AuthIdentity {
-        if (!isValidSessionToken(token)) {
-            throw AuthException("登录已失效，请重新登录", "unauthorized", 401)
-        }
         return requestJson(
             method = HttpMethod.Get,
             path = "/api/auth/me",
@@ -182,32 +184,68 @@ class AuthClient(
         token: String,
         overrideBaseUrl: String? = null,
     ) {
-        if (!isValidSessionToken(token)) {
-            throw AuthException("登录已失效，请重新登录", "unauthorized", 401)
+        requestNoContent(HttpMethod.Post, "/api/auth/logout", token, overrideBaseUrl)
+    }
+
+    suspend fun changePassword(
+        token: String, currentPassword: String, newPassword: String, overrideBaseUrl: String? = null,
+    ) {
+        if (!isValidAuthPassword(currentPassword)) throw AuthException("当前密码不正确", "invalid_credentials")
+        if (!isValidAuthPassword(newPassword)) throw AuthException("新密码长度需为 8–128 字节", "invalid_password")
+        val body = buildJsonObject {
+            put("currentPassword", currentPassword)
+            put("newPassword", newPassword)
         }
-        val origin = (overrideBaseUrl ?: baseUrl()).trimEnd('/')
-        if (origin.isEmpty()) throw AuthException("请先填写有效的服务地址", "invalid_server_url")
-        try {
-            http.prepareRequest(origin + "/api/auth/logout") {
-                method = HttpMethod.Post
-                expectSuccess = false
-                bearerAuth(token)
-            }.execute { response ->
-                val status = response.status.value
-                val packet = response.bodyAsChannel().readBuffer(ERROR_BODY_LIMIT + 1)
-                if (status == 204) return@execute
-                if (packet.size > ERROR_BODY_LIMIT) {
-                    throw AuthException("服务响应过大", "response_too_large", status)
-                }
-                val code = parseErrorCode(packet.readByteArray())
-                throw mapSessionFailure(status, code)
+        requestNoContent(HttpMethod.Post, "/api/auth/password", token, overrideBaseUrl, body)
+    }
+
+    suspend fun listSessions(token: String, overrideBaseUrl: String? = null): List<AuthSessionInfo> =
+        requestJson(HttpMethod.Get, "/api/auth/sessions", 200, token = token, overrideBaseUrl = overrideBaseUrl,
+            failureMapper = ::mapSessionFailure) { root ->
+            val sessions = root.getValue("sessions").jsonArray.map { element ->
+                val item = element.jsonObject
+                val id = item.string("id")
+                val current = item.getValue("current").jsonPrimitive.let { require(!it.isString); it.boolean }
+                val created = item.string("createdAt")
+                val expires = item.string("expiresAt")
+                require(publicSessionId.matches(id) && Instant.parse(created) < Instant.parse(expires))
+                AuthSessionInfo(id, current, created, expires)
             }
-        } catch (cancelled: CancellationException) {
-            throw cancelled
-        } catch (failure: AuthException) {
-            throw failure
-        } catch (_: Exception) {
-            throw AuthException("无法连接服务器，请检查服务地址和网络", "connection_failed")
+            require(sessions.count { it.current } == 1 && sessions.distinctBy { it.id }.size == sessions.size)
+            sessions
+        }
+
+    suspend fun revokeSession(token: String, sessionId: String, overrideBaseUrl: String? = null) {
+        if (!publicSessionId.matches(sessionId)) throw AuthException("会话标识无效", "invalid_session_id")
+        requestNoContent(HttpMethod.Delete, "/api/auth/sessions/$sessionId", token, overrideBaseUrl)
+    }
+
+    suspend fun deleteAccount(
+        token: String, currentPassword: String, confirmUsername: String, overrideBaseUrl: String? = null,
+    ): AccountDeletionResult {
+        if (!isValidAuthPassword(currentPassword)) throw AuthException("当前密码不正确", "invalid_credentials")
+        if (normalizeAuthUsername(confirmUsername) != confirmUsername) throw AuthException("请准确输入本人账号名", "confirmation_mismatch")
+        val body = buildJsonObject {
+            put("currentPassword", currentPassword)
+            put("confirmUsername", confirmUsername)
+        }
+        return send(HttpMethod.Post, "/api/auth/delete-account", token, body, overrideBaseUrl) { status, bytes ->
+            if ((status == 202 || status == 204) && bytes.isNotEmpty()) {
+                throw AuthException("注销回执不符合协议，结果未知", "invalid_response", status)
+            }
+            when (status) {
+                204 -> AccountDeletionResult.DELETED
+                202 -> AccountDeletionResult.PENDING
+                else -> throw mapSessionFailure(status, parseErrorCode(bytes))
+            }
+        }
+    }
+
+    private suspend fun requestNoContent(
+        method: HttpMethod, path: String, token: String, overrideBaseUrl: String?, body: JsonObject? = null,
+    ) {
+        send(method, path, token, body, overrideBaseUrl) { status, bytes ->
+            if (status != 204) throw mapSessionFailure(status, parseErrorCode(bytes))
         }
     }
 
@@ -220,7 +258,20 @@ class AuthClient(
         overrideBaseUrl: String? = null,
         failureMapper: (Int, String?) -> AuthException,
         parse: (JsonObject) -> T,
+    ): T = send(method, path, token, body, overrideBaseUrl) { status, bytes ->
+        if (status != expectedStatus) throw failureMapper(status, parseErrorCode(bytes))
+        try {
+            parse(parseAppJson(bytes))
+        } catch (_: Exception) {
+            throw AuthException("认证响应不符合协议", "invalid_response", status)
+        }
+    }
+
+    private suspend fun <T> send(
+        method: HttpMethod, path: String, token: String?, body: JsonObject?, overrideBaseUrl: String?,
+        consume: (Int, ByteArray) -> T,
     ): T {
+        if (token != null && !isValidSessionToken(token)) throw AuthException("登录已失效，请重新登录", "unauthorized", 401)
         val origin = (overrideBaseUrl ?: baseUrl()).trimEnd('/')
         if (origin.isEmpty()) throw AuthException("请先填写有效的服务地址", "invalid_server_url")
         return try {
@@ -238,16 +289,7 @@ class AuthClient(
                 if (packet.size > AUTH_BODY_LIMIT) {
                     throw AuthException("服务响应过大", "response_too_large", status)
                 }
-                val bytes = packet.readByteArray()
-                if (status != expectedStatus) {
-                    val code = parseErrorCode(bytes)
-                    throw failureMapper(status, code)
-                }
-                try {
-                    parse(parseAppJson(bytes))
-                } catch (_: Exception) {
-                    throw AuthException("认证响应不符合协议", "invalid_response", status)
-                }
+                consume(status, packet.readByteArray())
             }
         } catch (cancelled: CancellationException) {
             throw cancelled
@@ -287,14 +329,17 @@ class AuthClient(
     }
 
     private fun mapSessionFailure(status: Int, serverCode: String?): AuthException = when (status) {
-        401 -> AuthException("登录已失效，请重新登录", serverCode ?: "unauthorized", status)
+        400 -> if (serverCode == "confirmation_mismatch") AuthException("请准确输入本人账号名", serverCode, status)
+            else AuthException("请求格式有误", serverCode ?: "invalid_request", status)
+        401 -> if (serverCode == "invalid_credentials") AuthException("当前密码不正确", serverCode, status)
+            else AuthException("登录已失效，请重新登录", serverCode ?: "unauthorized", status)
         429 -> AuthException("请求过于频繁，请稍后再试", serverCode ?: "rate_limited", status)
-        404 -> AuthException("当前服务器未启用账号会话接口", serverCode ?: "auth_unavailable", status)
+        404 -> if (serverCode == "session_not_found") AuthException("会话已失效，请刷新列表", serverCode, status)
+            else AuthException("当前服务器未启用账号会话接口", serverCode ?: "auth_unavailable", status)
         else -> AuthException("服务暂不可用（HTTP $status），请稍后重试", serverCode ?: "http_error", status)
     }
 
     private companion object {
         const val AUTH_BODY_LIMIT = 8192L
-        const val ERROR_BODY_LIMIT = 4096L
     }
 }

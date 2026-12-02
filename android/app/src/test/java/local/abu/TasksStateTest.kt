@@ -1,11 +1,15 @@
 package local.abu
 
+import io.ktor.client.HttpClient
+import io.ktor.client.engine.mock.*
+import io.ktor.http.*
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import local.abu.data.TaskClient
 import local.abu.data.TaskDetail
 import local.abu.data.TaskException
 import local.abu.data.TaskList
@@ -24,7 +28,7 @@ class TasksStateTest {
         var offline = false
         val requests = mutableListOf<Pair<String, String>>()
         val state = TasksState(
-            loadTasks = {
+            loadTasks = { _, _, _ ->
                 if (offline) throw TaskException("connection_failed")
                 TaskList(listOfNotNull(saved), true, true)
             },
@@ -75,7 +79,7 @@ class TasksStateTest {
         val oldReply = CompletableDeferred<TaskDetail>()
         val newList = CompletableDeferred<TaskList>()
         val state = TasksState(
-            loadTasks = { token ->
+            loadTasks = { token, _, _ ->
                 if (token == "old") TaskList(emptyList(), true, true) else newList.await()
             },
             createTask = { _, _, _, _ -> oldReply.await() },
@@ -158,7 +162,7 @@ class TasksStateTest {
     fun coroutineCancellationIsNotConvertedToNetworkErrorOrNewSubmission() = runTest {
         val inFlight = CompletableDeferred<TaskDetail>()
         val state = TasksState(
-            loadTasks = { TaskList(emptyList(), true, true) },
+            loadTasks = { _, _, _ -> TaskList(emptyList(), true, true) },
             createTask = { _, _, _, _ -> inFlight.await() },
             cancelTask = { _, _, _ -> error("unexpected cancellation") },
         )
@@ -178,22 +182,263 @@ class TasksStateTest {
     }
 
     @Test
-    fun fullStorageKeepsRecordsReadableWithoutStartingNewJobs() = runTest {
-        val records = (1..200).map { record("record-$it", "已保存", TaskStatus.FAILED) }
-        val state = stateWith(*records.toTypedArray())
+    fun firstPageOf200TasksStillAllowsCreateAndRerunWithoutTruncating() = runTest {
+        val records = (1..200).map { record("record-$it", "已保存 $it", TaskStatus.FAILED) }
+        var createdSeq = 0
+        var failLimit = false
+        val state = TasksState(
+            loadTasks = { _, _, _ -> TaskList(records, modelConfigured = true, storageAvailable = true, nextBefore = "100") },
+            createTask = { _, id, content, botId ->
+                if (failLimit) throw TaskException("task_limit", 409)
+                detail(record(id, content, TaskStatus.QUEUED, botId))
+            },
+            cancelTask = { _, _, _ -> error("unexpected cancellation") },
+            newId = { "extra-${++createdSeq}" },
+        )
+        state.setToken("test")
+        state.selectBot("abu")
         state.refresh()
-        state.edit("新增")
+
+        assertEquals(200, state.tasks.size)
+        assertTrue(state.hasMore)
+        assertEquals("100", state.nextBefore)
+        assertTrue(state.canRerun(records.first()))
+
+        state.edit("第201条")
+        assertTrue(state.canSubmit)
         state.submit("abu")
-        state.rerun(TaskKey("abu","record-1"))
-        assertEquals(records, state.tasks)
-        assertFalse(state.canSubmit)
-        assertFalse(state.canRerun(records.first()))
+        assertEquals(201, state.tasks.size)
+        assertEquals("record-1", state.tasks.first().id)
+        assertEquals("extra-1", state.tasks.last().id)
+        assertEquals("100", state.nextBefore)
+
+        state.rerun(TaskKey("abu", "record-1"))
+        assertEquals(202, state.tasks.size)
+        assertEquals("record-1", state.tasks.first().id)
+        assertEquals("extra-2", state.tasks.last().id)
+
+        // Real server task_limit error reports active/queue limit without claiming a 200-record history cap.
+        failLimit = true
+        state.edit("第203条")
+        state.submit("abu")
+        val message = assertNotNull(state.error)
+        assertFalse(message.contains("200"), "Error must not falsely claim a 200-record write cap: $message")
+    }
+
+    @Test
+    fun loadOlderFetchesSecondPageRecoversFromFailureDeduplicatesStopsNonAdvancingAndRefreshResets() = runTest {
+        val page1 = (201..400).map { record("t$it", "任务 $it", TaskStatus.COMPLETED) }
+        val page2WithOverlap = listOf(
+            record("t199", "任务 199", TaskStatus.FAILED),
+            record("t200", "任务 200", TaskStatus.COMPLETED),
+            record("t201", "任务 201 旧副本", TaskStatus.QUEUED),
+        )
+        val queries = mutableListOf<Pair<String?, String?>>()
+        var olderAttempt = 0
+        val state = TasksState(
+            loadTasks = { _, botId, before ->
+                queries += botId to before
+                when (before) {
+                    null -> TaskList(page1, true, true, nextBefore = "201")
+                    "201" -> {
+                        olderAttempt++
+                        if (olderAttempt == 1) throw TaskException("connection_failed")
+                        TaskList(page2WithOverlap, true, true, nextBefore = "199")
+                    }
+                    "199" -> TaskList(listOf(record("t199", "任务 199", TaskStatus.FAILED)), true, true, nextBefore = "199")
+                    else -> error("unexpected cursor $before")
+                }
+            },
+            createTask = { _, id, content, botId -> detail(record(id, content, TaskStatus.QUEUED, botId)) },
+            cancelTask = { _, _, _ -> error("unexpected cancellation") },
+            newId = { "new-after-page2" },
+        )
+        state.setToken("test")
+        state.selectBot("abu")
+        state.refresh()
+        assertEquals(200, state.tasks.size)
+        assertEquals("201", state.nextBefore)
+
+        // Failed older page preserves displayed records and original cursor.
+        state.loadOlder()
+        assertEquals(200, state.tasks.size)
+        assertEquals("201", state.nextBefore)
+        assertTrue(state.hasMore)
+        assertNotNull(state.error)
+        assertNotNull(state.loadOlderError)
+
+        // Retry uses original cursor, deduplicates t201 (keeping latest copy), and prepends t199..t200.
+        state.loadOlder()
+        assertNull(state.error)
+        assertNull(state.loadOlderError)
+        assertEquals(202, state.tasks.size)
+        assertEquals(listOf("t199", "t200", "t201"), state.tasks.take(3).map { it.id })
+        assertEquals(TaskStatus.COMPLETED, state.tasks[2].status)
+        assertEquals("199", state.nextBefore)
+
+        // Creating a task after loading page 2 does not truncate loaded history.
+        state.edit("创建后保留翻页")
+        state.submit("abu")
+        assertEquals(203, state.tasks.size)
+        assertEquals("t199", state.tasks.first().id)
+        assertEquals("new-after-page2", state.tasks.last().id)
+
+        // Non-advancing cursor / repeated page stops pagination without looping or duplicating.
+        state.loadOlder()
+        assertEquals(203, state.tasks.size)
+        assertNull(state.nextBefore)
+        assertFalse(state.hasMore)
+        state.loadOlder() // No-op once cursor cleared.
+
+        // Explicit refresh returns to latest page and restores latest cursor.
+        state.refresh()
+        assertEquals(200, state.tasks.size)
+        assertEquals("t201", state.tasks.first().id)
+        assertEquals("201", state.nextBefore)
+        assertEquals(
+            listOf<Pair<String?, String?>>("abu" to null, "abu" to "201", "abu" to "201", "abu" to "199", "abu" to null),
+            queries,
+        )
+    }
+
+    @Test
+    fun queriesActiveBotScopeAndDiscardsLatePageOnRoleOrSessionSwitch() = runTest {
+        val lateOlderA = CompletableDeferred<TaskList>()
+        val refreshB = CompletableDeferred<TaskList>()
+        val requestedScopes = mutableListOf<Triple<String, String?, String?>>()
+        val state = TasksState(
+            loadTasks = { token, botId, before ->
+                requestedScopes += Triple(token, botId, before)
+                when {
+                    token == "tok-1" && botId == "a" && before == null ->
+                        TaskList(listOf(record("a2", "A最新", TaskStatus.COMPLETED, "a")), true, true, nextBefore = "50")
+                    token == "tok-1" && botId == "a" && before == "50" -> lateOlderA.await()
+                    token == "tok-1" && botId == "b" && before == null -> refreshB.await()
+                    token == "tok-1" && botId == null && before == null ->
+                        TaskList(listOf(record("a2", "A最新", TaskStatus.COMPLETED, "a")), true, true, nextBefore = "90")
+                    token == "tok-2" && botId == "b" && before == null ->
+                        TaskList(listOf(record("b-new", "新账号B", TaskStatus.COMPLETED, "b")), true, true, nextBefore = null)
+                    else -> error("unexpected query $token $botId $before")
+                }
+            },
+            createTask = { _, _, _, _ -> error("unused") },
+            cancelTask = { _, _, _ -> error("unused") },
+        )
+        state.setToken("tok-1")
+        state.refresh()
+        assertEquals(listOf("a2"), state.tasks.map { it.id })
+
+        // Switch to bot A and start loading older page.
+        assertTrue(state.selectBot("a"))
+        state.refresh()
+        val oldJob = launch { state.loadOlder() }
+        runCurrent()
+        assertEquals(TasksState.Operation.LOAD_OLDER, state.operation)
+
+        // Switch to bot B while bot A's older page is still in flight; bot B queries its own scope.
+        assertTrue(state.selectBot("b"))
+        assertTrue(state.tasks.isEmpty())
+        assertNull(state.nextBefore)
+        assertFalse(state.busy)
+        val bJob = launch { state.refresh() }
+        runCurrent()
+        assertTrue(state.busy)
+
+        // Late page from bot A arrives; must be discarded and must not release bot B's busy state.
+        lateOlderA.complete(TaskList(listOf(record("a1", "A旧任务", TaskStatus.COMPLETED, "a")), true, true, nextBefore = "10"))
+        oldJob.join()
+        assertTrue(state.busy)
+        assertTrue(state.tasks.isEmpty())
+        assertNull(state.nextBefore)
+
+        // Bot B's own historical record arrives even though bot A had newer records.
+        refreshB.complete(TaskList(listOf(record("b1", "B独立历史", TaskStatus.COMPLETED, "b")), true, true, nextBefore = "5"))
+        bJob.join()
+        assertFalse(state.busy)
+        assertEquals(listOf(TaskKey("b", "b1")), state.tasks.map { it.key })
+        assertEquals("5", state.nextBefore)
+
+        // Switching account/server resets scope and discards stale state.
+        state.resetSession("tok-2")
+        assertTrue(state.tasks.isEmpty())
+        assertNull(state.nextBefore)
+        assertNull(state.selectedBotId)
+        state.selectBot("b")
+        state.refresh()
+        assertEquals(listOf(TaskKey("b", "b-new")), state.tasks.map { it.key })
+        assertEquals(
+            listOf(
+                Triple("tok-1", null, null),
+                Triple("tok-1", "a", null),
+                Triple("tok-1", "a", "50"),
+                Triple("tok-1", "b", null),
+                Triple("tok-2", "b", null),
+            ),
+            requestedScopes,
+        )
+    }
+
+    @Test
+    fun taskClientScopeAndExplicitPagingIntegration() = runTest {
+        val calls = mutableListOf<String>()
+        HttpClient(MockEngine { req ->
+            calls += "${req.method.value} ${req.url.encodedPath}?${req.url.encodedQuery}"
+            when {
+                req.method == HttpMethod.Get && req.url.parameters["allBots"] == "true" && req.url.parameters["before"] == null ->
+                    respond(
+                        """{"tasks":[{"id":"all2","botId":"abu","content":"all","status":"completed","createdAt":"2026-11-21T00:00:00Z","updatedAt":"2026-11-21T00:00:00Z"}],"modelConfigured":true,"storageAvailable":true,"nextBefore":"42"}""",
+                        headers = headersOf(HttpHeaders.ContentType, "application/json"),
+                    )
+                req.method == HttpMethod.Get && req.url.parameters["botId"] == "leaf" && req.url.parameters["before"] == null ->
+                    respond(
+                        """{"tasks":[{"id":"leaf2","botId":"leaf","content":"leaf new","status":"completed","createdAt":"2026-11-21T00:00:00Z","updatedAt":"2026-11-21T00:00:00Z"}],"modelConfigured":true,"storageAvailable":true,"nextBefore":"12"}""",
+                        headers = headersOf(HttpHeaders.ContentType, "application/json"),
+                    )
+                req.method == HttpMethod.Get && req.url.parameters["botId"] == "leaf" && req.url.parameters["before"] == "12" ->
+                    respond(
+                        """{"tasks":[{"id":"leaf1","botId":"leaf","content":"leaf old","status":"completed","createdAt":"2026-11-20T00:00:00Z","updatedAt":"2026-11-20T00:00:00Z"}],"modelConfigured":true,"storageAvailable":true}""",
+                        headers = headersOf(HttpHeaders.ContentType, "application/json"),
+                    )
+                else -> error("unexpected request ${req.method} ${req.url}")
+            }
+        }) { followRedirects = false }.use { http ->
+            val client = TaskClient(http) { "https://example.test" }
+            val state = TasksState(
+                loadTasks = { token, botId, before ->
+                    if (botId == null) client.listAllPage(token, before)
+                    else client.listPage(token, botId, before)
+                },
+                createTask = { token, id, content, botId -> client.create(token, id, content, botId) },
+                cancelTask = { token, id, botId -> client.cancel(token, id, botId) },
+            )
+            state.setToken("tok")
+            state.refresh()
+            assertEquals(listOf("all2"), state.tasks.map { it.id })
+            assertEquals("42", state.nextBefore)
+
+            state.selectBot("leaf")
+            state.refresh()
+            assertEquals(listOf("leaf2"), state.tasks.map { it.id })
+            assertEquals("12", state.nextBefore)
+
+            state.loadOlder()
+            assertEquals(listOf("leaf1", "leaf2"), state.tasks.map { it.id })
+            assertNull(state.nextBefore)
+        }
+        assertEquals(
+            listOf(
+                "GET /api/tasks?allBots=true",
+                "GET /api/tasks?botId=leaf",
+                "GET /api/tasks?botId=leaf&before=12",
+            ),
+            calls,
+        )
     }
 
     @Test
     fun abandoningUnconfirmedSubmissionAllowsEditingButDoesNotClearDraft() = runTest {
         val state = TasksState(
-            loadTasks = { TaskList(emptyList(), true, true) },
+            loadTasks = { _, _, _ -> TaskList(emptyList(), true, true) },
             createTask = { _, _, _, _ -> throw TaskException("connection_failed") },
             cancelTask = { _, _, _ -> error("unexpected cancellation") },
         )
@@ -216,14 +461,14 @@ class TasksStateTest {
         storage: Boolean = true,
         cancel: suspend (String, String) -> TaskDetail = { _, _ -> error("unexpected cancellation") },
     ) = TasksState(
-        loadTasks = { TaskList(records.toList(), model, storage) },
-        createTask = { _, id, content, _ -> detail(record(id, content)) },
+        loadTasks = { _, _, _ -> TaskList(records.toList(), model, storage) },
+        createTask = { _, id, content, botId -> detail(record(id, content, botId = botId)) },
         cancelTask = { token, id, _ -> cancel(token, id) },
         newId = { "new-id" },
     ).also { it.setToken("test"); it.selectBot("abu") }
 
-    private fun record(id: String, content: String, status: TaskStatus = TaskStatus.QUEUED) =
-        TaskRecord(id, content, status, "2026-11-21T00:00:00Z", "2026-11-21T00:00:00Z", null, null)
+    private fun record(id: String, content: String, status: TaskStatus = TaskStatus.QUEUED, botId: String = "abu") =
+        TaskRecord(id, content, status, "2026-11-21T00:00:00Z", "2026-11-21T00:00:00Z", null, null, botId = botId)
 
     private fun detail(record: TaskRecord) = TaskDetail(record, modelConfigured = true, storageAvailable = true)
 }

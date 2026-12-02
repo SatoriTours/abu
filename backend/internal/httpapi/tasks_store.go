@@ -6,7 +6,7 @@ import (
 	"io"
 	"log"
 	"os"
-	"slices"
+
 	"time"
 )
 
@@ -69,28 +69,27 @@ func (t *task) transition(status, result, code string) {
 	t.Status, t.Result, t.Error, t.UpdatedAt = status, result, code, time.Now().UTC()
 }
 
-func (s *TaskAPI) change(i int, status, result, code string) bool {
-	next := slices.Clone(s.tasks)
-	next[i].transition(status, result, code)
-	return s.persist(next)
-}
-
-// Call with the lock held. A write fault freezes the last committed snapshot;
-// a running call's result is uncertain, and must not be exposed or rerun here.
-func (s *TaskAPI) persist(next []storedTask) bool {
-	// shortcut: single-process full snapshot rewrites; move to a database before sharing the store or growing its limits.
-	if err := saveJSONSnapshot(s.path, ".tasks-*", next); err != nil {
-		s.storageFailed = true
-		if s.activeCancel != nil {
-			s.activeCancel()
-			if i := s.find(s.activeBot, s.activeTask); i >= 0 && s.tasks[i].Status == "running" {
-				s.tasks[i].transition("interrupted", "", "storage_uncertain")
-			}
-		}
-		s.stop()
-		log.Print("task storage unavailable; restore storage before restarting the service")
+func (s *TaskAPI) change(row *storedTask, status, result, code string) bool {
+	next := *row
+	next.transition(status, result, code)
+	if !s.persist(next) {
 		return false
 	}
-	s.tasks = next
+	*row = next
 	return true
+}
+func (s *TaskAPI) persist(row storedTask) bool {
+	if err := putRow(s, "task", row); err != nil {
+		s.freeze()
+		return false
+	}
+	return true
+}
+func (s *TaskAPI) freeze() {
+	s.storageFailed = true
+	if s.flight != nil {
+		s.flight.cancel()
+	}
+	s.stop()
+	log.Print("task storage unavailable; restore storage before restarting the service")
 }

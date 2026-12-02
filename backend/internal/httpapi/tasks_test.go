@@ -34,6 +34,7 @@ type testTaskResponse struct {
 	Tasks            []testTask
 	ModelConfigured  bool
 	StorageAvailable bool
+	NextBefore       string
 	Error            string
 }
 
@@ -43,7 +44,7 @@ func openTaskAPI(t *testing.T, path string, p model.Completer, timeout time.Dura
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { stopTaskAPI(t, api) })
+	t.Cleanup(func() { stopTaskAPI(t, api); api.DB.Close() })
 	return api
 }
 
@@ -51,7 +52,7 @@ func stopTaskAPI(t *testing.T, api *TaskAPI) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
-	if err := api.Shutdown(ctx); err != nil {
+	if err := api.stopWorker(ctx); err != nil {
 		t.Error(err)
 	}
 }
@@ -117,7 +118,7 @@ func TestTasksPersistBeforeCallingAndSurviveRequestCancellation(t *testing.T) {
 	release := make(chan struct{})
 	api := openTaskAPI(t, path, taskProviderFunc(func(ctx context.Context, messages []model.Message) (string, error) {
 		calls.Add(1)
-		raw, _ := os.ReadFile(path)
+		raw, _ := diskRecords(path)
 		if len(messages) == 1 && messages[0] == (model.Message{Role: "user", Content: "hello"}) {
 			select {
 			case started <- string(raw):
@@ -175,11 +176,11 @@ func TestTasksShutdownAndRestartResumeOnlyQueuedTasks(t *testing.T) {
 	taskCall(t, api, "POST", "", `{"id":"next","content":"queued"}`, 201)
 	// Snapshot the disk while a call is active to simulate abrupt restart separately.
 	crashPath := filepath.Join(t.TempDir(), "tasks.json")
-	raw, err := os.ReadFile(path)
+	raw, err := os.ReadFile(path + ".sqlite")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(crashPath, raw, 0600); err != nil {
+	if err := os.WriteFile(crashPath+".sqlite", raw, 0600); err != nil {
 		t.Fatal(err)
 	}
 	stopTaskAPI(t, api)
@@ -398,9 +399,7 @@ func TestTasksRejectUnsavedCreation(t *testing.T) {
 		t.Error("model called for an unsaved task")
 		return "", nil
 	}), time.Minute)
-	if err := os.WriteFile(parent, nil, 0600); err != nil {
-		t.Fatal(err)
-	}
+	queryOnly(t, api.rowStore, true)
 	taskCall(t, api, "POST", "", `{"id":"not_saved","content":"wait"}`, 503)
 	taskCall(t, api, "GET", "/not_saved", "", 404)
 	if got := taskCall(t, api, "GET", "", "", 200); got.StorageAvailable || len(got.Tasks) != 0 {
@@ -428,12 +427,15 @@ func TestTasksCapacityKeepsExistingRecordsAndIdempotency(t *testing.T) {
 		return "done", nil
 	}), time.Minute)
 	taskCall(t, api, "POST", "", `{"id":"last","content":"kept"}`, 201)
-	if got := taskCall(t, api, "POST", "", `{"id":"overflow","content":"cannot fit"}`, 409); got.Error != "task_limit" {
-		t.Fatalf("limit response = %+v", got)
-	}
+	taskCall(t, api, "POST", "", `{"id":"overflow","content":"fits"}`, 201)
 	taskCall(t, api, "POST", "", `{"id":"old_0","content":"kept"}`, 200)
-	if got := taskCall(t, api, "GET", "", "", 200); len(got.Tasks) != 200 || got.Tasks[0].ID != "old_0" {
-		t.Fatalf("capacity lost old records: count=%d", len(got.Tasks))
+	page := taskCall(t, api, "GET", "", "", 200)
+	if len(page.Tasks) != 200 || page.Tasks[0].ID != "old_1" || page.NextBefore == "" {
+		t.Fatal("invalid latest task page", page.NextBefore, len(page.Tasks))
+	}
+	oldest := taskCall(t, api, "GET", "?before="+page.NextBefore, "", 200)
+	if len(oldest.Tasks) != 1 || oldest.Tasks[0].ID != "old_0" || oldest.NextBefore != "" {
+		t.Fatal("oldest unreachable", oldest)
 	}
 }
 

@@ -327,10 +327,8 @@ func TestChatSnapshotAcceptsBothFormats(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var snapshot chatSnapshot
-	if err := json.Unmarshal(raw, &snapshot); err != nil || snapshot.Version != chatSnapshotVersion ||
-		len(snapshot.Messages) != 2 || snapshot.Sessions == nil {
-		t.Fatalf("snapshot=%s (%v)", raw, err)
+	if string(raw) != legacy {
+		t.Fatal("original legacy snapshot changed")
 	}
 	restarted, err := NewChatHandler(path, testToken)
 	if err != nil {

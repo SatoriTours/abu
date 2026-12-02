@@ -536,7 +536,9 @@ func TestDeleteBotRefusesRoleWithGeneratedRecords(t *testing.T) {
 	newLeafBot(t, bots)
 	g := NewGenerated(filepath.Join(t.TempDir(), "generated.json"), testToken, bots)
 	g.mu.Lock()
-	g.state.Jobs = append(g.state.Jobs, genJob{ID: "job-1", BotID: "leaf", AppID: "app-1", Kind: "draft", Name: "小工具", Request: "画一个", Status: "queued"})
+	if code := g.setJob(genJob{ID: "job-1", BotID: "leaf", AppID: "app-1", Kind: "draft", Name: "小工具", Request: "画一个", Status: "queued"}); code != "" {
+		t.Fatal(code)
+	}
 	g.mu.Unlock()
 	w := deleteBot(bots, "/leaf")
 	if w.Code != 409 || !strings.Contains(w.Body.String(), "bot_in_use") {

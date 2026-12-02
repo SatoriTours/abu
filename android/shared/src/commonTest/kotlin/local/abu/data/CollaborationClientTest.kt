@@ -9,6 +9,30 @@ import kotlinx.coroutines.runBlocking
 import kotlin.test.*
 
 class CollaborationClientTest {
+    @Test fun explicitOlderPagePreservesScopeAndUsesFirstId() = runBlocking {
+        var requests = 0
+        HttpClient(MockEngine { req ->
+            assertEquals(HttpMethod.Get,req.method)
+            assertEquals("abu",req.url.parameters["botId"])
+            assertEquals("work",req.url.parameters["sessionId"])
+            val ids = if (requests++ == 0) {
+                assertNull(req.url.parameters["before"]); 1..32
+            } else {
+                assertEquals("r1",req.url.parameters["before"]); 0..0
+            }
+            val runs = ids.joinToString(",") { """{"id":"r$it","botId":"abu","sessionId":"work","task":"q","status":"cancelled","result":"","error":"","steps":[]}""" }
+            respond("""{"botId":"abu","sessionId":"work","revision":1,"enabled":true,"runs":[$runs]}""")
+        }).use { http ->
+            val c = ChatClient(http)
+            val latest = c.collaboration("t","abu","work")
+            assertEquals(1,requests)
+            assertEquals("r1",latest.nextBefore)
+            val older = c.collaboration("t","abu","work",latest.nextBefore)
+            assertEquals("r0",older.runs.single().id)
+            assertNull(older.nextBefore)
+        }
+    }
+
     @Test fun recoveryReadsWithoutPostingAndRejectsWrongScope() = runBlocking<Unit> {
         HttpClient(MockEngine { req ->
             assertEquals(HttpMethod.Get, req.method)
@@ -147,6 +171,65 @@ class CollaborationClientTest {
             assertEquals("invalid_response",assertFailsWith<ChatException> { c.listMemories("t","abu") }.code)
             assertEquals("invalid_response",assertFailsWith<ChatException> { c.collaboration("t","abu","work") }.code)
             assertEquals(2,sent)
+        }
+    }
+}
+
+class AutoMemoryClientTest {
+    @Test fun automaticOptInUsesScopedRevisionAndReportsCapacity() = runBlocking {
+        var calls = 0
+        HttpClient(MockEngine { req ->
+            assertEquals("/api/chat/memory-settings", req.url.encodedPath)
+            assertEquals("Bearer account", req.headers[HttpHeaders.Authorization])
+            if (calls++ == 0) {
+                assertEquals(HttpMethod.Get, req.method)
+                assertEquals(setOf("botId"), req.url.parameters.names())
+                assertEquals("writer", req.url.parameters["botId"])
+                respond("""{"botId":"writer","enabled":false,"revision":0,"atCapacity":true}""")
+            } else {
+                assertEquals(HttpMethod.Put, req.method)
+                assertTrue(req.url.parameters.isEmpty())
+                val sent = Json.parseToJsonElement((req.body as TextContent).text).jsonObject
+                assertEquals(setOf("botId","enabled","revision"), sent.keys)
+                assertEquals("writer", sent.string("botId"))
+                assertTrue(sent.getValue("enabled").jsonPrimitive.boolean)
+                assertEquals(0L, sent.getValue("revision").jsonPrimitive.long)
+                respond("""{"botId":"writer","enabled":true,"revision":1,"atCapacity":true}""")
+            }
+        }).use { http ->
+            val client = ChatClient(http)
+            assertEquals(AutoMemoryState("writer", false, 0, true), client.autoMemory("account", "writer"))
+            assertEquals(AutoMemoryState("writer", true, 1, true), client.setAutoMemory("account", "writer", true, 0))
+        }
+        assertEquals(2, calls)
+    }
+
+    @Test fun memorySourceIsStrictAndOldManualRowsRemainReadable() = runBlocking {
+        var calls = 0
+        HttpClient(MockEngine {
+            val source = when (calls++) {
+                0 -> ""
+                1 -> ",\"source\":\"automatic\""
+                else -> ",\"source\":\"external\""
+            }
+            respond("""{"memories":[{"id":"memo","botId":"writer","text":"天气","shared":false,"revision":1$source}]}""")
+        }).use { http ->
+            val client = ChatClient(http)
+            assertEquals("manual", client.listMemories("account", "writer").single().source)
+            assertEquals("automatic", client.listMemories("account", "writer").single().source)
+            assertEquals("invalid_response", assertFailsWith<ChatException> { client.listMemories("account", "writer") }.code)
+        }
+    }
+
+    @Test fun rejectsWrongRoleAndUnconfirmedToggleRevision() = runBlocking {
+        var calls = 0
+        HttpClient(MockEngine {
+            if (calls++ == 0) respond("""{"botId":"other","enabled":false,"revision":0,"atCapacity":false}""")
+            else respond("""{"botId":"writer","enabled":true,"revision":3,"atCapacity":false}""")
+        }).use { http ->
+            val client = ChatClient(http)
+            assertEquals("invalid_response", assertFailsWith<ChatException> { client.autoMemory("account", "writer") }.code)
+            assertEquals("invalid_response", assertFailsWith<ChatException> { client.setAutoMemory("account", "writer", true, 0) }.code)
         }
     }
 }

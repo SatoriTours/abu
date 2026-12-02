@@ -190,7 +190,7 @@ internal fun GeneratedCenter(
                 }
                 if (entries.isEmpty()) item { Text("还没有已安装的生成应用。") }
                 item { Text(if (author == null) "生成与建议任务" else "此角色的生成与建议任务", style = MaterialTheme.typography.titleMedium) }
-                val jobs = state.jobs.asReversed().filter { author == null || it.botId == author.id }
+                val jobs = state.visibleJobs(author?.id)
                 items(jobs, key = { "job/${it.id}" }) { entry ->
                     GeneratedCard {
                         Text(entry.name ?: entries.firstOrNull { it.id == entry.appId }?.name ?: "数据建议")
@@ -200,7 +200,35 @@ internal fun GeneratedCenter(
                         }
                     }
                 }
-                if (jobs.isEmpty()) item { Text("暂无生成任务。", color = MaterialTheme.colorScheme.onSurfaceVariant) }
+                if (jobs.isEmpty()) item {
+                    Text(
+                        if (state.hasMoreJobs) {
+                            if (author == null) "当前页暂无生成任务，可加载更早记录。"
+                            else "当前页暂无此角色的生成任务，可加载更早记录。"
+                        } else {
+                            "暂无生成任务。"
+                        },
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                if (state.hasMoreJobs) {
+                    item(key = "__load_older_generated_jobs__") {
+                        Column(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            state.loadOlderJobsError?.let { err ->
+                                Text(err, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
+                            }
+                            OutlinedButton(
+                                onClick = { scope.launch { state.loadOlderJobs() } },
+                                enabled = state.canLoadOlderJobs,
+                            ) {
+                                Text(if (state.loadingOlderJobs) "正在加载更早…" else "加载更早")
+                            }
+                        }
+                    }
+                }
             }
         } else {
             val keyboard = androidx.compose.ui.platform.LocalSoftwareKeyboardController.current

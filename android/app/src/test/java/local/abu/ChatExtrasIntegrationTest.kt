@@ -46,4 +46,39 @@ class ChatExtrasIntegrationTest {
         }
         assertEquals(listOf("GET /api/chat/collaboration","POST /api/chat/collaboration/runs","GET /api/chat/collaboration"),calls)
     }
+
+    @Test fun collaborationReadOnlyPagingBeyond32IssuesOnlyGetRequestsWithoutModelTrigger() = runBlocking {
+        val calls = mutableListOf<String>()
+        HttpClient(MockEngine { req ->
+            calls += "${req.method.value} ${req.url.encodedPath}?${req.url.encodedQuery}"
+            assertEquals(HttpMethod.Get, req.method)
+            assertEquals("abu", req.url.parameters["botId"])
+            assertEquals("s", req.url.parameters["sessionId"])
+            val range = when (req.url.parameters["before"]) {
+                null -> 3..34
+                "r3" -> 1..2
+                else -> error("unexpected cursor ${req.url.parameters["before"]}")
+            }
+            val runs = range.joinToString(",") { i ->
+                """{"id":"r$i","botId":"abu","sessionId":"s","task":"task $i","status":"completed","result":"ok $i","error":"","steps":[{"fromBotId":"abu","toBotId":"leaf","instruction":"step $i"}]}"""
+            }
+            respond("""{"botId":"abu","sessionId":"s","enabled":true,"revision":2,"runs":[$runs]}""")
+        }).use { http ->
+            val client = ChatClient(http) { "https://example.test" }
+            val state = ChatSession("token").collaboration("abu", "s")
+            assertTrue(state.refresh { client.collaboration("token", "abu", "s") })
+            assertEquals(32, state.runs.size)
+            assertEquals("r3", state.nextBefore)
+            assertEquals(2, state.loadOlder { before -> client.collaboration("token", "abu", "s", before = before) })
+            assertEquals((1..34).map { "r$it" }, state.runs.map { it.id })
+            assertNull(state.nextBefore)
+        }
+        assertEquals(
+            listOf(
+                "GET /api/chat/collaboration?botId=abu&sessionId=s",
+                "GET /api/chat/collaboration?botId=abu&sessionId=s&before=r3",
+            ),
+            calls,
+        )
+    }
 }

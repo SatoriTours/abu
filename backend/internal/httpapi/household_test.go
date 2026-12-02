@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -33,10 +34,11 @@ func (householdProvider) Complete(_ context.Context, messages []model.Message) (
 }
 
 type householdEnv struct {
-	server  *httptest.Server
-	store   *auth.Store
-	dir     string
-	cleanup func()
+	household *Household
+	server    *httptest.Server
+	store     *auth.Store
+	dir       string
+	cleanup   func()
 }
 
 // newHouseholdEnv wires the same root mux the command builds: public healthz, the auth endpoints
@@ -46,7 +48,7 @@ func newHouseholdEnv(t *testing.T, dir string, provider model.Completer, devToke
 	return newHouseholdEnvOpts(t, dir, provider, devToken, auth.Options{Invite: householdTestInvite, Iterations: 1000})
 }
 
-func newHouseholdEnvOpts(t *testing.T, dir string, provider model.Completer, devToken string, opts auth.Options) *householdEnv {
+func newHouseholdEnvOpts(t *testing.T, dir string, provider model.Completer, devToken string, opts auth.Options, gmail ...*GmailConfig) *householdEnv {
 	t.Helper()
 	if opts.Iterations == 0 {
 		opts.Iterations = 1000
@@ -67,19 +69,24 @@ func newHouseholdEnvOpts(t *testing.T, dir string, provider model.Completer, dev
 		}
 		legacy, legacyTasks = space.Handler, space.Tasks
 	}
+	var gc *GmailConfig
+	if len(gmail) > 0 {
+		gc = gmail[0]
+	}
 	household, private, err := NewHousehold(HouseholdConfig{
-		Dir: dir, Accounts: store, Provider: provider, Legacy: legacy, DevToken: devToken,
+		Gmail: gc, Dir: dir, Now: opts.Now, Accounts: store, Provider: provider, Legacy: legacy, DevToken: devToken,
 	})
 	if err != nil {
 		t.Fatalf("household: %v", err)
 	}
 	root := http.NewServeMux()
 	root.Handle("/", NewHandler())
-	root.Handle("/api/auth/", NewAuthAPI(store))
+	root.Handle("/api/auth/", household.AuthAPI())
+	root.HandleFunc("GET /oauth/gmail/callback", household.GmailCallback)
 	root.Handle("/api/", private)
 	server := httptest.NewServer(root)
 	server.Client().Timeout = 10 * time.Second
-	env := &householdEnv{server: server, store: store, dir: dir}
+	env := &householdEnv{household: household, server: server, store: store, dir: dir}
 	var once sync.Once
 	env.cleanup = func() {
 		once.Do(func() {
@@ -208,11 +215,11 @@ func TestHouseholdMembersAreIsolated(t *testing.T) {
 
 	// The files prove where every record went; the pre-account root stays empty.
 	for _, username := range []string{"alice", "bob"} {
-		if _, err := os.Stat(filepath.Join(dir, "household", username, "messages.json")); err != nil {
+		if _, err := os.Stat(filepath.Join(dir, "household", username, "messages.json.sqlite")); err != nil {
 			t.Fatalf("member space %s missing: %v", username, err)
 		}
 	}
-	for _, name := range []string{"messages.json", "bots.json", "tasks.json"} {
+	for _, name := range []string{"messages.json", "messages.json.sqlite", "bots.json", "tasks.json", "tasks.json.sqlite"} {
 		if _, err := os.Stat(filepath.Join(dir, name)); !errors.Is(err, os.ErrNotExist) {
 			t.Fatalf("account data leaked into the legacy root: %s", name)
 		}
@@ -299,7 +306,7 @@ func TestHouseholdConcurrentSameIdentifiersStayIsolated(t *testing.T) {
 		}
 	}
 	for _, username := range []string{"alice", "bob"} {
-		raw, err := os.ReadFile(filepath.Join(dir, "household", username, "messages.json"))
+		raw, err := diskRecords(filepath.Join(dir, "household", username, "messages.json"))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -478,5 +485,56 @@ func TestHouseholdMemberSpaceFailureDoesNotBlockOthers(t *testing.T) {
 	// The damaged snapshot is left exactly as found.
 	if raw, err := os.ReadFile(filepath.Join(dir, "household", "alice", "bots.json")); err != nil || string(raw) != "{broken" {
 		t.Fatalf("damaged snapshot was rewritten: %q (%v)", raw, err)
+	}
+}
+
+func TestPendingDeleteAndMissingTaskDBRefuseOnlyAffectedMember(t *testing.T) {
+	dir := t.TempDir()
+	var calls atomic.Int32
+	env := newHouseholdEnv(t, dir, taskProviderFunc(func(context.Context, []model.Message) (string, error) { calls.Add(1); return "unexpected", nil }), "")
+	alice := registerMember(t, env, "alice", "correct horse")
+	bob := registerMember(t, env, "bob", "battery staple")
+	// Seed a closed space before the household first opens it.
+	home := filepath.Join(dir, "household", "alice")
+	seed, err := NewSpace(home, testToken, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	generatedCall(t, seed.Handler, "POST", "/api/bots", testToken, `{"id":"writer","name":"Writer","instructions":"","avatar":"leaf"}`, 201)
+	if err := seed.Shutdown(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	intent := filepath.Join(home, botDeletePendingName)
+	const pending = `{"botId":"writer"}`
+	if err := os.WriteFile(intent, []byte(pending), 0600); err != nil {
+		t.Fatal(err)
+	}
+	db := filepath.Join(home, "tasks.json.sqlite")
+	if err := os.Rename(db, db+".saved"); err != nil {
+		t.Fatal(err)
+	}
+	apiRequest(t, env, "POST", "/api/chat/messages", alice, `{"id":"ack","botId":"writer","content":"not accepted"}`, 503)
+	apiRequest(t, env, "POST", "/api/chat/replies", alice, `{"messageId":"ack","botId":"writer"}`, 503)
+	apiRequest(t, env, "POST", "/api/chat/messages", bob, `{"id":"ack","content":"accepted"}`, 201)
+	if calls.Load() != 0 {
+		t.Fatal("unexpected model dispatch")
+	}
+	assertNoSpaceFD(t, home)
+	if raw, err := os.ReadFile(intent); err != nil || string(raw) != pending {
+		t.Fatal("intent changed", err)
+	}
+	env.cleanup()
+	if err := os.Rename(db+".saved", db); err != nil {
+		t.Fatal(err)
+	}
+	s, err := NewSpace(home, testToken, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Shutdown(context.Background())
+	generatedCall(t, s.Handler, "GET", "/api/chat/messages?botId=writer", testToken, "", 404)
+	generatedCall(t, s.Handler, "GET", "/api/tasks", testToken, "", 200)
+	if _, err := os.Stat(intent); !os.IsNotExist(err) {
+		t.Fatal("intent not recovered", err)
 	}
 }

@@ -1,5 +1,6 @@
 package local.abu
 
+import android.content.Intent
 import android.os.Bundle
 import android.view.WindowManager
 import androidx.activity.ComponentActivity
@@ -8,6 +9,11 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import local.abu.notifications.NotificationRoute
+import local.abu.notifications.parseNotificationRoute
 import local.abu.ui.AbuApp
 import local.abu.ui.model.AndroidConnectionStorage
 import local.abu.ui.model.ConnectionPreference
@@ -16,8 +22,11 @@ import local.abu.ui.theme.AbuTheme
 import local.abu.ui.theme.ThemePreference
 
 class MainActivity : ComponentActivity() {
+    private var pendingNotificationRoute by mutableStateOf<NotificationRoute?>(null)
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        pendingNotificationRoute = parseNotificationRoute(intent)
         window.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
         val prefs = getSharedPreferences("appearance", MODE_PRIVATE)
         val theme = ThemePreference(
@@ -36,7 +45,23 @@ class MainActivity : ComponentActivity() {
                     else SystemBarStyle.light(0x00FBFBFD, 0xFF1D1B26.toInt())
                 enableEdgeToEdge(statusBarStyle = bars, navigationBarStyle = bars)
             }
-            AbuTheme(dark) { AbuApp(theme, connection, drafts) }
+            AbuTheme(dark) {
+                AbuApp(
+                    theme = theme,
+                    connection = connection,
+                    drafts = drafts,
+                    notificationRoute = pendingNotificationRoute,
+                    onConsumeNotificationRoute = { pendingNotificationRoute = null },
+                )
+            }
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        parseNotificationRoute(intent)?.let { route ->
+            pendingNotificationRoute = route
         }
     }
 }

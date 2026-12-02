@@ -1,5 +1,7 @@
 package local.abu.ui
 
+import android.content.Intent
+import android.net.Uri
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.layout.*
 import androidx.compose.material3.AlertDialog
@@ -23,32 +25,45 @@ import local.abu.data.Bot
 import local.abu.data.BotsClient
 import local.abu.data.ChatClient
 import local.abu.data.GeneratedAppsClient
+import local.abu.data.GmailClient
 import local.abu.data.HealthClient
 import local.abu.data.TaskClient
+import local.abu.data.TaskScheduleClient
 import local.abu.miniapps.ClientTodoService
 import local.abu.miniapps.GeneratedCache
 import local.abu.miniapps.TodoCache
 import local.abu.miniapps.TodoState
+import local.abu.miniapps.inspectOfflineRecoveryMiniApps
 import local.abu.miniapps.todoIdentity
+import local.abu.notifications.AndroidTaskNotificationDispatcher
+import local.abu.notifications.NotificationRoute
+import local.abu.notifications.ScheduleNotificationsController
+import local.abu.notifications.SharedPrefsScheduleNotificationStore
+import local.abu.notifications.WorkManagerScheduleWorkScheduler
+import local.abu.notifications.notificationOwnerKey
 import local.abu.platform.createHealthHttpClient
 import local.abu.ui.components.*
 import local.abu.ui.model.AuthController
 import local.abu.ui.model.BotsState
 import local.abu.ui.model.ChatDistillationContext
 import local.abu.ui.model.ClientAuthService
+import local.abu.ui.model.ClientGmailService
 import local.abu.ui.model.ConnectionPreference
 import local.abu.ui.model.DraftStorage
 import local.abu.ui.model.GeneratedOfflineEntries
 import local.abu.ui.model.GeneratedRoute
 import local.abu.ui.model.GeneratedUiState
 import local.abu.ui.model.GenerationAction
+import local.abu.ui.model.GmailState
 import local.abu.ui.model.InMemoryConnectionStorage
 import local.abu.ui.model.InMemoryDraftStorage
 import local.abu.ui.model.AuthMode
 import local.abu.ui.model.PendingSendStore
 import local.abu.ui.model.SessionPhase
+import local.abu.ui.model.TaskSchedulesState
 import local.abu.ui.model.TasksState
 import local.abu.ui.model.extractChatDistillationContext
+import local.abu.ui.model.purgeAccountPendingStores
 import local.abu.ui.model.serverScopedCacheDir
 import local.abu.ui.navigation.AppNavigationState
 import local.abu.ui.navigation.ChatScreen
@@ -62,6 +77,8 @@ internal fun AbuApp(
         ConnectionPreference(InMemoryConnectionStorage(), allowCleartext = BuildConfig.DEBUG)
     },
     drafts: DraftStorage = remember { InMemoryDraftStorage() },
+    notificationRoute: NotificationRoute? = null,
+    onConsumeNotificationRoute: () -> Unit = {},
 ) {
     val navState = remember { AppNavigationState() }
     val scope = rememberCoroutineScope()
@@ -86,9 +103,53 @@ internal fun AbuApp(
     val tasks = remember(http) {
         val client = TaskClient(http, baseUrl)
         TasksState(
-            loadTasks = client::listAll,
+            loadTasks = { token, botId, before ->
+                if (botId == null) client.listAllPage(token, before)
+                else client.listPage(token, botId, before)
+            },
             createTask = { token, id, text, botId -> client.create(token, id, text, botId) },
             cancelTask = { token, id, botId -> client.cancel(token, id, botId) },
+            onUnauthorized = handleUnauthorized,
+        )
+    }
+    val scheduleClient = remember(http) { TaskScheduleClient(http, baseUrl) }
+    val schedules = remember(scheduleClient) {
+        TaskSchedulesState(
+            listPlans = scheduleClient::list,
+            loadHistory = scheduleClient::history,
+            createPlan = scheduleClient::create,
+            setPlanPaused = scheduleClient::setPaused,
+            deletePlan = scheduleClient::delete,
+            onUnauthorized = handleUnauthorized,
+        )
+    }
+    val notifications = remember(context, scheduleClient) {
+        ScheduleNotificationsController(
+            store = SharedPrefsScheduleNotificationStore(context),
+            dispatcher = AndroidTaskNotificationDispatcher(context),
+            scheduler = WorkManagerScheduleWorkScheduler(context),
+            fetchEvents = scheduleClient::events,
+            onUnauthorized = handleUnauthorized,
+        )
+    }
+    val gmailClient = remember(http) { GmailClient(http, baseUrl) }
+    val gmail = remember(context, gmailClient) {
+        GmailState(
+            service = ClientGmailService(gmailClient),
+            openSystemBrowser = { url ->
+                if (!url.startsWith("https://accounts.google.com/o/oauth2/v2/auth?")) {
+                    false
+                } else {
+                    runCatching {
+                        val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url)).apply {
+                            addCategory(Intent.CATEGORY_BROWSABLE)
+                            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                        }
+                        context.startActivity(intent)
+                        true
+                    }.getOrDefault(false)
+                }
+            },
             onUnauthorized = handleUnauthorized,
         )
     }
@@ -178,6 +239,9 @@ internal fun AbuApp(
         generated.retire()
         bots.resetSession("")
         tasks.resetSession("")
+        schedules.resetSession()
+        gmail.resetSession()
+        notifications.clearIdentity(previousUrl, "")
         todo.setToken("")
         conversations = ChatSession("", drafts)
         selectedChat = null
@@ -201,6 +265,8 @@ internal fun AbuApp(
         activeToken = nextToken
         bots.resetSession(nextToken)
         tasks.resetSession(nextToken)
+        schedules.resetSession()
+        gmail.resetSession()
         todo.setToken(nextToken)
         conversations = newChatSession(nextUrl, nextToken, adoptLegacyDrafts = !clearSavedDrafts)
         selectedChat = null
@@ -212,8 +278,15 @@ internal fun AbuApp(
         sessionEpoch++
     }
 
+    fun purgeAccountLocalResiduals(previousUrl: String, previousUsername: String, previousToken: String) {
+        purgeDiskMiniAppCaches(previousUrl, previousToken)
+        purgeAccountPendingStores(context.noBackupFilesDir, previousUrl, previousUsername, previousToken)
+        notifications.clearIdentity(previousUrl, previousUsername)
+    }
+
     val latestActivateSession by rememberUpdatedState(::activateSessionState)
     val latestClearSession by rememberUpdatedState(::clearActiveSessionState)
+    val latestPurgeAccountData by rememberUpdatedState(::purgeAccountLocalResiduals)
 
     val auth = remember(connection, authClient, health) {
         AuthController(
@@ -222,6 +295,7 @@ internal fun AbuApp(
             checkHealth = { targetUrl -> health.check(overrideBaseUrl = targetUrl) },
             onActivateSession = { url, tok, clearDrafts -> latestActivateSession(url, tok, clearDrafts) },
             onClearSession = { prevUrl, prevTok -> latestClearSession(prevUrl, prevTok) },
+            onPurgeAccountLocalData = { url, user, tok -> latestPurgeAccountData(url, user, tok) },
         )
     }
 
@@ -251,27 +325,95 @@ internal fun AbuApp(
         }
     }
 
-    // Keep TodoState bound to the active credential across server switches and recreations.
+    // Keep TodoState, TaskSchedulesState, and ScheduleNotificationsController bound to the active session.
     LaunchedEffect(todo, activeToken, auth.phase) {
         todo.setToken(if (auth.phase == SessionPhase.AUTHENTICATED) activeToken else "")
+    }
+    LaunchedEffect(auth.phase, auth.authMode, auth.serverUrl, auth.username, auth.token) {
+        if (auth.canManageFamilyAccount) {
+            schedules.setSession(auth.serverUrl, auth.username, auth.token, auth.authMode)
+            notifications.bindSession(auth.serverUrl, auth.username, auth.token, auth.authMode)
+            gmail.bindSession(auth.serverUrl, auth.username, auth.token, auth.authMode)
+        } else {
+            schedules.resetSession()
+            notifications.bindSession("", "", "", AuthMode.NONE)
+            gmail.resetSession()
+        }
+    }
+
+    // Safely route notification taps ONLY for the authenticated matching family account (never bypasses auth).
+    LaunchedEffect(notificationRoute, auth.phase, auth.authMode, auth.serverUrl, auth.username) {
+        val route = notificationRoute ?: return@LaunchedEffect
+        when (auth.phase) {
+            SessionPhase.UNAUTHENTICATED -> onConsumeNotificationRoute()
+            SessionPhase.RESTORING, SessionPhase.OFFLINE_RECOVERY -> Unit
+            SessionPhase.AUTHENTICATED -> {
+                if (auth.canManageFamilyAccount &&
+                    notificationOwnerKey(auth.serverUrl, auth.username) == route.ownerKey
+                ) {
+                    navState.selectTab(NavTab.TASKS)
+                    route.botId?.let { botId ->
+                        tasks.selectBot(botId)
+                        schedules.selectBot(botId)
+                    }
+                    sessionScope.launch { tasks.refresh() }
+                    if (schedules.selectedBotId != null) {
+                        sessionScope.launch { schedules.refresh() }
+                    }
+                }
+                onConsumeNotificationRoute()
+            }
+        }
     }
 
     DisposableEffect(http) {
         onDispose { http.close() }
     }
 
+    var recoveryMiniAppsOpen by remember { mutableStateOf(false) }
+    val recoveryScope = auth.offlineRecoveryScope
+    LaunchedEffect(auth.phase, recoveryScope) {
+        if (auth.phase != SessionPhase.OFFLINE_RECOVERY || recoveryScope == null) {
+            recoveryMiniAppsOpen = false
+        }
+    }
+
     if (auth.phase != SessionPhase.AUTHENTICATED) {
+        val recoveryInventory = remember(context, recoveryScope, recoveryMiniAppsOpen) {
+            inspectOfflineRecoveryMiniApps(context.noBackupFilesDir, recoveryScope)
+        }
+        val canOpenOfflineMiniApps = recoveryScope != null && recoveryInventory.hasAnyApp
+        LaunchedEffect(canOpenOfflineMiniApps) {
+            if (!canOpenOfflineMiniApps) recoveryMiniAppsOpen = false
+        }
         Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
             Box(Modifier.fillMaxSize().safeDrawingPadding()) {
-                AuthGateScreen(
-                    auth = auth,
-                    theme = theme,
-                    onSubmitAuth = { scope.launch { auth.submitAuth() } },
-                    onCheckHealth = { scope.launch { auth.checkServerHealth(auth.serverUrlInput) } },
-                    onApplyDevToken = { auth.applyDevToken() },
-                    onRetryRestore = { scope.launch { auth.restoreSession() } },
-                    onSwitchFromRecovery = { auth.switchAccountFromRecovery() },
-                )
+                if (recoveryMiniAppsOpen && recoveryScope != null && recoveryInventory.hasAnyApp) {
+                    OfflineRecoveryMiniAppsScreen(
+                        scope = recoveryScope,
+                        onBackToRecovery = { recoveryMiniAppsOpen = false },
+                    )
+                } else {
+                    AuthGateScreen(
+                        auth = auth,
+                        theme = theme,
+                        onSubmitAuth = { scope.launch { auth.submitAuth() } },
+                        onCheckHealth = { scope.launch { auth.checkServerHealth(auth.serverUrlInput) } },
+                        onApplyDevToken = { auth.applyDevToken() },
+                        onRetryRestore = {
+                            recoveryMiniAppsOpen = false
+                            scope.launch { auth.restoreSession() }
+                        },
+                        onSwitchFromRecovery = {
+                            recoveryMiniAppsOpen = false
+                            auth.switchAccountFromRecovery()
+                        },
+                        canOpenOfflineMiniApps = canOpenOfflineMiniApps,
+                        onOpenOfflineMiniApps = {
+                            if (canOpenOfflineMiniApps) recoveryMiniAppsOpen = true
+                        },
+                    )
+                }
             }
         }
         return
@@ -446,11 +588,55 @@ internal fun AbuApp(
                     NavTab.TASKS -> {
                         TasksScreen(
                             state = tasks,
+                            schedules = schedules,
+                            notifications = notifications,
                             bots = bots.bots,
-                            onRefresh = { sessionScope.launch { tasks.refresh() } },
+                            onRefresh = {
+                                sessionScope.launch { tasks.refresh() }
+                                if (schedules.familyAccountEnabled && schedules.selectedBotId != null) {
+                                    sessionScope.launch { schedules.refresh() }
+                                }
+                                if (notifications.familyAccountEnabled) {
+                                    notifications.refreshLocalStatus()
+                                }
+                            },
+                            onSelectBot = { botId ->
+                                val tasksChanged = tasks.selectBot(botId)
+                                val schedulesChanged = schedules.selectBot(botId)
+                                if (tasksChanged) {
+                                    sessionScope.launch { tasks.refresh() }
+                                }
+                                if (schedulesChanged && schedules.familyAccountEnabled && botId != null) {
+                                    sessionScope.launch { schedules.refresh() }
+                                }
+                            },
+                            onLoadOlder = { sessionScope.launch { tasks.loadOlder() } },
                             onSubmit = { botId -> sessionScope.launch { tasks.submit(botId) } },
                             onRerun = { id -> sessionScope.launch { tasks.rerun(id) } },
                             onCancel = { id -> sessionScope.launch { tasks.cancel(id) } },
+                            onSubmitPlan = { onCreated ->
+                                sessionScope.launch {
+                                    if (schedules.submitCreate()) onCreated()
+                                }
+                            },
+                            onTogglePlanPaused = { plan, paused ->
+                                sessionScope.launch { schedules.setPaused(plan, paused) }
+                            },
+                            onDeletePlan = { plan ->
+                                sessionScope.launch { schedules.deletePlan(plan) }
+                            },
+                            onLoadPlanHistory = { refresh ->
+                                sessionScope.launch { schedules.loadHistory(refresh = refresh) }
+                            },
+                            onLoadOlderPlanHistory = {
+                                sessionScope.launch { schedules.loadOlderHistory() }
+                            },
+                            onEnableNotifications = {
+                                scope.launch { notifications.enableNotifications() }
+                            },
+                            onDisableNotifications = {
+                                notifications.disableNotifications()
+                            },
                         )
                     }
                     NavTab.MINIAPPS -> {
@@ -458,21 +644,23 @@ internal fun AbuApp(
                     }
                     NavTab.SETTINGS -> {
                         SettingsScreen(
-                            serverUrl = auth.serverUrl,
-                            username = auth.username,
-                            authMode = auth.authMode,
-                            tokenPersisted = auth.tokenPersisted,
-                            busy = auth.busy,
-                            healthState = auth.healthState,
+                            auth = auth,
+                            gmail = gmail,
                             onCheckHealth = { scope.launch { auth.checkServerHealth(auth.serverUrl) } },
                             onLogout = { scope.launch { auth.logout() } },
-                            serverUrlInput = auth.serverUrlInput,
-                            onServerUrlInputChange = auth::updateServerUrlInput,
-                            devTokenInput = auth.devTokenInput,
-                            onDevTokenInputChange = auth::updateDevTokenInput,
-                            connectionError = auth.authError,
                             onApplyDevToken = { auth.applyDevToken() },
-                            allowCleartext = auth.allowCleartext,
+                            onLoadSessions = { scope.launch { auth.loadSessions() } },
+                            onSubmitChangePassword = { scope.launch { auth.submitChangePassword() } },
+                            onRevokeSession = { session -> scope.launch { auth.revokeSession(session) } },
+                            onSubmitDeleteAccount = { scope.launch { auth.submitDeleteAccount() } },
+                            onRefreshGmailStatus = { sessionScope.launch { gmail.refreshStatus() } },
+                            onStartGmailConnect = { sessionScope.launch { gmail.startConnect() } },
+                            onConfirmGmailConnect = { sessionScope.launch { gmail.confirmConnect() } },
+                            onCancelGmailConnect = { sessionScope.launch { gmail.cancelConnect() } },
+                            onLoadGmailInbox = { sessionScope.launch { gmail.loadInbox() } },
+                            onLoadMoreGmailInbox = { sessionScope.launch { gmail.loadMoreInbox() } },
+                            onOpenGmailMessage = { id -> sessionScope.launch { gmail.openMessage(id) } },
+                            onDisconnectGmail = { sessionScope.launch { gmail.disconnect() } },
                             theme = theme,
                         )
                     }

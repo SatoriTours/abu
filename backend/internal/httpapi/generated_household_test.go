@@ -3,7 +3,6 @@ package httpapi
 import (
 	"context"
 	"encoding/json"
-	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -149,7 +148,13 @@ func TestHouseholdGeneratedAppsStayInsideMember(t *testing.T) {
 		{"alice", `"owner":"alice"`, `"owner":"bob"`},
 		{"bob", `"owner":"bob"`, `"owner":"alice"`},
 	} {
-		raw, err := os.ReadFile(filepath.Join(env.dir, "household", member.name, "generated.json"))
+		db, err := connectRows(filepath.Join(env.dir, "household", member.name, "generated.json.sqlite"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var raw []byte
+		err = db.QueryRow("SELECT doc FROM gen_apps WHERE id=?", appID).Scan(&raw)
+		db.Close()
 		if err != nil {
 			t.Fatalf("%s generated snapshot: %v", member.name, err)
 		}

@@ -356,11 +356,12 @@ func TestStreamReplyFailureEmitsErrorEvent(t *testing.T) {
 
 func TestStreamReplyStorageFailureEmitsErrorEvent(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "m.json")
+	var h http.Handler
+	var err error
 	provider := &streamProvider{deltas: []string{"正文"}, before: func() {
-		_ = os.Remove(path)
-		_ = os.Mkdir(path, 0700)
+		queryOnly(t, h.(*chatHandler).store.rowStore, true)
 	}}
-	h, err := NewChatHandlerWithModel(path, testToken, provider)
+	h, err = NewChatHandlerWithModel(path, testToken, provider)
 	if err != nil {
 		t.Fatal(err)
 	}

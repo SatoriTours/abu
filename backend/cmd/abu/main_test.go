@@ -73,7 +73,7 @@ func TestCorruptTaskSnapshotLeavesHealthAndChatAvailable(t *testing.T) {
 	if got := devRequest(t, server, "GET", "/api/chat/messages", fixtureToken, "", 200); !strings.Contains(got, `"content":"preserved"`) {
 		t.Fatalf("chat not readable: %s", got)
 	}
-	if raw, err := os.ReadFile(filepath.Join(dir, "messages.json")); err != nil || !strings.Contains(string(raw), `"content":"preserved"`) {
+	if raw, err := os.ReadFile(filepath.Join(dir, "messages.json.sqlite")); err != nil || !strings.Contains(string(raw), `"content":"preserved"`) {
 		t.Fatalf("chat not persisted: %s (%v)", raw, err)
 	}
 	for _, route := range []struct{ method, path string }{
@@ -133,7 +133,8 @@ func TestCorruptAppStoreLeavesDevRoutesAndAssetsAvailable(t *testing.T) {
 
 func TestHealthyTaskHandlerRunsAndShutsDownWorker(t *testing.T) {
 	started := make(chan struct{})
-	handler, tasks, err := newDevHandler(fixtureToken, t.TempDir(), fixtureModel(func(ctx context.Context, _ []model.Message) (string, error) {
+	dir := t.TempDir()
+	handler, tasks, err := newDevHandler(fixtureToken, dir, fixtureModel(func(ctx context.Context, _ []model.Message) (string, error) {
 		close(started)
 		<-ctx.Done()
 		return "", ctx.Err()
@@ -161,7 +162,16 @@ func TestHealthyTaskHandlerRunsAndShutsDownWorker(t *testing.T) {
 		t.Fatal("worker did not start")
 	}
 	shutdown()
-	if got := devRequest(t, server, "GET", "/api/tasks/running", fixtureToken, "", 200); !strings.Contains(got, `"status":"interrupted"`) {
+	reopened, restored, err := newDevHandler(fixtureToken, dir, nil)
+	if err != nil || restored == nil {
+		t.Fatal("restart failed", err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	defer restored.Shutdown(ctx)
+	after := httptest.NewServer(reopened)
+	defer after.Close()
+	if got := devRequest(t, after, "GET", "/api/tasks/running", fixtureToken, "", 200); !strings.Contains(got, `"status":"interrupted"`) {
 		t.Fatalf("worker did not record shutdown: %s", got)
 	}
 }

@@ -6,6 +6,7 @@ import androidx.compose.runtime.setValue
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import local.abu.data.AutoMemoryState
 import local.abu.data.BotMemory
 import local.abu.data.ChatException
 import local.abu.data.ChatMessage
@@ -130,6 +131,17 @@ internal class ChatMemoryState(
     var conflictLatest by mutableStateOf<BotMemory?>(null)
         private set
 
+    var autoMemory by mutableStateOf<AutoMemoryState?>(null)
+        private set
+    var autoMemoryLoaded by mutableStateOf(false)
+        private set
+    var autoMemoryBusy by mutableStateOf(false)
+        private set
+    var autoMemoryError by mutableStateOf<String?>(null)
+        private set
+    var autoMemoryNotice by mutableStateOf<String?>(null)
+        private set
+
     private var generation = 0
 
     init {
@@ -139,6 +151,7 @@ internal class ChatMemoryState(
     fun invalidate() {
         generation++
         busy = false
+        autoMemoryBusy = false
         clearEditState()
     }
 
@@ -463,6 +476,123 @@ internal class ChatMemoryState(
         } finally {
             if (session == generation) busy = false
         }
+    }
+
+    suspend fun refreshAutoMemory(
+        onUnauthorized: () -> Unit = {},
+        load: suspend () -> AutoMemoryState,
+    ): Boolean {
+        if (autoMemoryBusy) return false
+        val session = generation
+        autoMemoryBusy = true
+        autoMemoryError = null
+        return try {
+            val result = load()
+            currentCoroutineContext().ensureActive()
+            if (session != generation) return false
+            require(result.botId == botId)
+            autoMemory = result
+            autoMemoryLoaded = true
+            true
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            currentCoroutineContext().ensureActive()
+            if (session == generation) {
+                handleAutoMemoryFailure(e, onUnauthorized, fallback = "读取自动记忆设置失败，请检查连接后刷新。")
+            }
+            false
+        } finally {
+            if (session == generation) autoMemoryBusy = false
+        }
+    }
+
+    suspend fun setAutoMemory(
+        enabled: Boolean,
+        onUnauthorized: () -> Unit = {},
+        put: suspend (Boolean, Long) -> AutoMemoryState,
+        load: suspend () -> AutoMemoryState,
+    ): Boolean {
+        val current = autoMemory ?: return false
+        if (autoMemoryBusy || !autoMemoryLoaded || current.botId != botId) return false
+        if (current.enabled == enabled) return false
+        val session = generation
+        autoMemoryBusy = true
+        autoMemoryError = null
+        autoMemoryNotice = null
+        return try {
+            val updated = put(enabled, current.revision)
+            currentCoroutineContext().ensureActive()
+            if (session != generation) return false
+            require(updated.botId == botId)
+            autoMemory = updated
+            autoMemoryLoaded = true
+            autoMemoryNotice = if (updated.enabled) {
+                "已开启自动长期记忆：新发送的普通聊天成功回复后按规则尝试提炼低敏感偏好，默认私有，不回溯历史。"
+            } else {
+                "已关闭自动长期记忆：不会撤回已发出的模型提炼请求，但后续不再自动落库；已有记录仍保留并可查看或删除。"
+            }
+            true
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            currentCoroutineContext().ensureActive()
+            if (session == generation) {
+                val apiError = e as? ChatException
+                if (apiError?.code == "revision_conflict" || apiError?.statusCode == 409) {
+                    // Immediately invalidate stale local revision so writes stay blocked until verified readback succeeds.
+                    autoMemoryLoaded = false
+                    var reloadFailure: Exception? = null
+                    val latest = try {
+                        load()
+                    } catch (ce: CancellationException) {
+                        throw ce
+                    } catch (err: Exception) {
+                        reloadFailure = err
+                        null
+                    }
+                    currentCoroutineContext().ensureActive()
+                    if (session != generation) return false
+                    if (latest != null && latest.botId == botId) {
+                        autoMemory = latest
+                        autoMemoryLoaded = true
+                        autoMemoryError = "自动记忆开关状态已被其他操作修改，已重新读取最新状态，请核对后再操作。"
+                    } else {
+                        autoMemoryLoaded = false
+                        val reloadApi = reloadFailure as? ChatException
+                        val reloadUnauthorized = reloadApi?.statusCode == 401 || reloadApi?.code == "unauthorized"
+                        if (reloadUnauthorized) {
+                            autoMemory = null
+                            handleAutoMemoryFailure(reloadFailure, onUnauthorized, fallback = "登录已失效，请重新登录。")
+                        } else {
+                            autoMemoryError = "自动记忆开关发生版本冲突，但未能读取服务器最新状态；当前显示可能已过时，请先点击「重读开关状态」核实后再操作。"
+                        }
+                    }
+                } else {
+                    handleAutoMemoryFailure(e, onUnauthorized, fallback = "更新自动记忆设置失败，请刷新状态后重试。")
+                }
+            }
+            false
+        } finally {
+            if (session == generation) autoMemoryBusy = false
+        }
+    }
+
+    private fun handleAutoMemoryFailure(e: Exception, onUnauthorized: () -> Unit, fallback: String) {
+        val apiError = e as? ChatException
+        val unauthorized = apiError?.statusCode == 401 || apiError?.code == "unauthorized"
+        autoMemoryError = when {
+            unauthorized -> "登录已失效，请重新登录。"
+            apiError != null -> when (apiError.code) {
+                "revision_conflict" -> "自动记忆开关版本冲突，请刷新后核对。"
+                "bot_not_found", "invalid_bot_id" -> "角色不可用，请刷新角色列表。"
+                "storage_unavailable" -> "后台存储暂不可用，请稍后重试。"
+                "connection_failed" -> fallback
+                else -> apiError.message?.takeIf { it.isNotBlank() } ?: fallback
+            }
+            else -> fallback
+        }
+        if (unauthorized) onUnauthorized()
     }
 
     private suspend fun refreshSilently(session: Int, load: suspend () -> List<BotMemory>) {

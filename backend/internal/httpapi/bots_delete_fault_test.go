@@ -77,9 +77,8 @@ func (h *waitForOtherRoleTask) PurgeBot(string) (func() error, int, string) {
 	deadline := time.Now().Add(5 * time.Second)
 	for {
 		h.api.mu.Lock()
-		done := slices.ContainsFunc(h.api.tasks, func(row storedTask) bool {
-			return row.BotID == h.botID && row.ID == h.taskID && row.Status == "completed"
-		})
+		row, e := h.api.get(h.botID, h.taskID)
+		done := e == nil && row.Status == "completed"
 		h.api.mu.Unlock()
 		if done {
 			return nil, 0, ""
@@ -105,7 +104,7 @@ func (h *waitForOtherRoleReply) PurgeBot(string) (func() error, int, string) {
 	close(h.release)
 	deadline := time.Now().Add(5 * time.Second)
 	for {
-		if raw, err := os.ReadFile(h.path); err == nil && replySettled(raw, h.messageID) {
+		if raw, err := diskRecords(h.path); err == nil && replySettled(raw, h.messageID) {
 			return nil, 0, ""
 		}
 		if time.Now().After(deadline) {
@@ -212,7 +211,7 @@ func waitRoleTask(t *testing.T, api http.Handler, id, botID, status string) {
 
 func snapshotContains(t *testing.T, path, wanted string) bool {
 	t.Helper()
-	raw, err := os.ReadFile(path)
+	raw, err := diskRecords(path)
 	if err != nil {
 		t.Fatalf("cannot read %s: %v", path, err)
 	}
@@ -240,14 +239,7 @@ func TestDeleteBotRollsBackTheFirstChildWhenAnotherChildFails(t *testing.T) {
 	seedLeafRole(t, f)
 	// A regular file where a directory belongs makes the task snapshot rewrite fail without
 	// touching the store that already succeeded.
-	blocker := filepath.Join(dir, "blocker")
-	if err := os.WriteFile(blocker, []byte("not a directory"), 0600); err != nil {
-		t.Fatal(err)
-	}
-	f.tasks.mu.Lock()
-	f.tasks.path = filepath.Join(blocker, "tasks.json")
-	f.tasks.mu.Unlock()
-
+	queryOnly(t, f.tasks.rowStore, true)
 	if w := deleteBot(f.bots, "/leaf"); w.Code != 503 || !strings.Contains(w.Body.String(), "storage_unavailable") {
 		t.Fatalf("delete status=%d body=%s", w.Code, w.Body.String())
 	}
@@ -267,7 +259,8 @@ func TestDeleteBotRollsBackTheFirstChildWhenAnotherChildFails(t *testing.T) {
 		t.Fatal("chat snapshot lost the rolled back turn")
 	}
 	f.tasks.mu.Lock()
-	keptTask := slices.ContainsFunc(f.tasks.tasks, func(row storedTask) bool { return row.BotID == "leaf" })
+	_, readErr := f.tasks.get("leaf", "leaf-task")
+	keptTask := readErr == nil
 	f.tasks.mu.Unlock()
 	if !keptTask {
 		t.Fatal("task memory lost the rolled back task")
@@ -332,7 +325,8 @@ func TestDeleteBotRollsBackEveryChildWhenTheBotSnapshotWriteFails(t *testing.T) 
 		t.Fatal("chat snapshot lost the rolled back turn")
 	}
 	f.tasks.mu.Lock()
-	keptTask := slices.ContainsFunc(f.tasks.tasks, func(row storedTask) bool { return row.BotID == "leaf" })
+	_, readErr := f.tasks.get("leaf", "leaf-task")
+	keptTask := readErr == nil
 	f.tasks.mu.Unlock()
 	if !keptTask {
 		t.Fatal("task memory lost the rolled back task")
@@ -460,7 +454,7 @@ func oneOfCode(got int, allowed ...int) bool { return slices.Contains(allowed, g
 // the bot snapshot. Scoped rows omit botId for the primary role, so the default applies.
 func assertChildRowsNameStoredRoles(t *testing.T, path string, ids map[string]bool) {
 	t.Helper()
-	raw, err := os.ReadFile(path)
+	raw, err := diskRecords(path)
 	if os.IsNotExist(err) {
 		return
 	}

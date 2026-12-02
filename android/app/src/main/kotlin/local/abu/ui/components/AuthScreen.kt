@@ -55,6 +55,8 @@ internal fun AuthGateScreen(
     onApplyDevToken: () -> Unit,
     onRetryRestore: () -> Unit,
     onSwitchFromRecovery: () -> Unit,
+    canOpenOfflineMiniApps: Boolean = false,
+    onOpenOfflineMiniApps: () -> Unit = {},
 ) {
     when (auth.phase) {
         SessionPhase.RESTORING -> RestoringSessionScreen(auth = auth, theme = theme)
@@ -63,6 +65,8 @@ internal fun AuthGateScreen(
             theme = theme,
             onRetry = onRetryRestore,
             onSwitchAccount = onSwitchFromRecovery,
+            canOpenOfflineMiniApps = canOpenOfflineMiniApps,
+            onOpenOfflineMiniApps = onOpenOfflineMiniApps,
         )
         SessionPhase.UNAUTHENTICATED, SessionPhase.AUTHENTICATED -> AuthEntryScreen(
             auth = auth,
@@ -644,6 +648,8 @@ private fun OfflineRecoveryScreen(
     theme: ThemePreference,
     onRetry: () -> Unit,
     onSwitchAccount: () -> Unit,
+    canOpenOfflineMiniApps: Boolean,
+    onOpenOfflineMiniApps: () -> Unit,
 ) {
     val colors = MaterialTheme.colorScheme
     Column(
@@ -705,6 +711,23 @@ private fun OfflineRecoveryScreen(
                         .height(48.dp),
                 ) {
                     Text(if (auth.busy) "正在重试…" else "重试连接", fontWeight = FontWeight.SemiBold)
+                }
+                if (canOpenOfflineMiniApps) {
+                    FilledTonalButton(
+                        onClick = onOpenOfflineMiniApps,
+                        enabled = !auth.busy,
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(46.dp),
+                    ) {
+                        Text("打开本机小程序", fontWeight = FontWeight.Medium)
+                    }
+                    Text(
+                        text = "离线无法实时核验账号撤权；仅可查看或继续编辑当前账号已缓存的小程序草稿，网络恢复后再回到本页重试连接并显式同步。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = colors.onSurfaceVariant,
+                    )
                 }
                 OutlinedButton(
                     onClick = onSwitchAccount,

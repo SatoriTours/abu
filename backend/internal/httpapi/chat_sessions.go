@@ -1,6 +1,7 @@
 package httpapi
 
 import (
+	"database/sql"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -37,26 +38,20 @@ func (s *chatStore) sessionCountLocked(botID string) int {
 
 // defaultSessionLocked synthesizes the default session of one role from its messages, so a role
 // that only ever used the default session still lists it. Callers hold s.mu.
-func (s *chatStore) defaultSessionLocked(botID string) Session {
-	createdAt, updatedAt := "", ""
-	for _, m := range s.messages {
-		if m.BotID != botID || m.SessionID != defaultSessionID {
-			continue
-		}
-		if createdAt == "" {
-			createdAt = m.CreatedAt
-		}
-		updatedAt = m.CreatedAt
+func (s *chatStore) defaultSessionLocked(botID string) (Session, error) {
+	var createdAt, updatedAt string
+	if err := s.QueryRow(`SELECT coalesce((SELECT json_extract(data,'$.createdAt') FROM records WHERE kind='message' AND bot=? AND session='default' ORDER BY seq LIMIT 1),''),coalesce((SELECT json_extract(data,'$.createdAt') FROM records WHERE kind='message' AND bot=? AND session='default' ORDER BY seq DESC LIMIT 1),'')`, botID, botID).Scan(&createdAt, &updatedAt); err != nil {
+		return Session{}, err
 	}
 	return Session{
 		ID: defaultSessionID, BotID: botID, Title: defaultSessionTitle,
 		CreatedAt: createdAt, UpdatedAt: updatedAt,
-	}
+	}, nil
 }
 
 // sessionsForBotLocked lists the sessions of one role: the default session first, then the custom
 // sessions by most recent activity. Callers hold s.mu.
-func (s *chatStore) sessionsForBotLocked(botID string) []Session {
+func (s *chatStore) sessionsForBotLocked(botID string) ([]Session, error) {
 	custom := make([]Session, 0, len(s.sessions))
 	stored := -1
 	for i, session := range s.sessions {
@@ -76,9 +71,13 @@ func (s *chatStore) sessionsForBotLocked(botID string) []Session {
 	if stored >= 0 {
 		result = append(result, s.sessions[stored])
 	} else {
-		result = append(result, s.defaultSessionLocked(botID))
+		v, e := s.defaultSessionLocked(botID)
+		if e != nil {
+			return nil, e
+		}
+		result = append(result, v)
 	}
-	return append(result, custom...)
+	return append(result, custom...), nil
 }
 
 // compareSessionActivity orders two sessions newest first. A stamp that is not a timestamp keeps
@@ -98,20 +97,6 @@ func compareSessionActivity(a, b string) int {
 	}
 }
 
-// touchSession stamps the newest activity of one stored session. An implicit default session has
-// no row to stamp, so its activity is always derived from its messages.
-func touchSession(sessions []Session, botID, sessionID, at string) []Session {
-	index := slices.IndexFunc(sessions, func(session Session) bool {
-		return session.BotID == botID && session.ID == sessionID
-	})
-	if index < 0 || at == "" {
-		return sessions
-	}
-	next := slices.Clone(sessions)
-	next[index].UpdatedAt = at
-	return next
-}
-
 // listSessions reports every conversation of one role, including the implicit default session.
 func (s *chatStore) listSessions(w http.ResponseWriter, r *http.Request) {
 	botID, _, ok := queryBotID(r, false)
@@ -123,8 +108,12 @@ func (s *chatStore) listSessions(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.mu.Lock()
-	sessions := s.sessionsForBotLocked(botID)
+	sessions, e := s.sessionsForBotLocked(botID)
 	s.mu.Unlock()
+	if e != nil {
+		apiError(w, 500, "storage_failed")
+		return
+	}
 	writeJSON(w, 200, map[string]any{"sessions": sessions})
 }
 
@@ -173,10 +162,11 @@ func (s *chatStore) createSession(w http.ResponseWriter, r *http.Request) {
 		now := nowStamp()
 		session := Session{ID: input.ID, BotID: bot.ID, Title: title, CreatedAt: now, UpdatedAt: now}
 		sessions := append(slices.Clone(s.sessions), session)
-		if err := s.commit(sessions, s.messages); err != nil {
+		if err := putRow(s, "session", session); err != nil {
 			apiError(w, 500, "storage_failed")
 			return
 		}
+		s.sessions = sessions
 		writeJSON(w, 201, session)
 	}); code != "" {
 		apiError(w, status, code)
@@ -211,7 +201,12 @@ func (s *chatStore) renameSession(w http.ResponseWriter, r *http.Request) {
 			sessions[index].UpdatedAt = now
 			session = sessions[index]
 		} else if id == defaultSessionID {
-			session = s.defaultSessionLocked(bot.ID)
+			var e error
+			session, e = s.defaultSessionLocked(bot.ID)
+			if e != nil {
+				apiError(w, 500, "storage_failed")
+				return
+			}
 			session.Title = input.Title
 			if session.CreatedAt == "" {
 				session.CreatedAt = now
@@ -222,15 +217,19 @@ func (s *chatStore) renameSession(w http.ResponseWriter, r *http.Request) {
 			apiError(w, 404, "session_not_found")
 			return
 		}
-		if err := s.commit(sessions, s.messages); err != nil {
+		if err := putRow(s, "session", session); err != nil {
 			apiError(w, 500, "storage_failed")
 			return
 		}
+		s.sessions = sessions
 		writeJSON(w, 200, session)
 	}); code != "" {
 		apiError(w, status, code)
 	}
 }
+
+const deleteSessionRowSQL = "DELETE FROM records WHERE kind='session' AND bot=? AND session='' AND id=?"
+const deleteSessionChildrenSQL = "DELETE FROM records INDEXED BY scope_page WHERE kind=? AND bot=? AND session=?"
 
 // deleteSession removes one session and every message it owns in a single atomic write.
 func (s *chatStore) deleteSession(w http.ResponseWriter, r *http.Request) {
@@ -262,22 +261,29 @@ func (s *chatStore) deleteSession(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		sessions := slices.Delete(slices.Clone(s.sessions), index, index+1)
-		messages := make([]Message, 0, len(s.messages))
-		removed := 0
-		for _, m := range s.messages {
-			if m.BotID == bot.ID && m.SessionID == id {
-				removed++
-				continue
+		var removed int64
+		if e := transaction(s.DB, func(tx *sql.Tx) error {
+			r, e := tx.Exec(deleteSessionChildrenSQL, "message", bot.ID, id)
+			if e != nil {
+				return e
 			}
-			messages = append(messages, m)
-		}
-		old := s.extras
-		s.extras.dropSession(bot.ID, id)
-		if err := s.commit(sessions, messages); err != nil {
-			s.extras = old
+			removed, e = r.RowsAffected()
+			if e != nil {
+				return e
+			}
+			for _, kind := range []string{"run", "grant"} {
+				if _, e = tx.Exec(deleteSessionChildrenSQL, kind, bot.ID, id); e != nil {
+					return e
+				}
+			}
+			_, e = tx.Exec(deleteSessionRowSQL, bot.ID, id)
+			return e
+		}); e != nil {
 			apiError(w, 500, "storage_failed")
 			return
 		}
+		s.sessions = sessions
+		s.invalidateAutoMemoryLocked(bot.ID, id, "")
 		writeJSON(w, 200, map[string]any{
 			"deleted": true, "id": id, "botId": bot.ID, "deletedMessages": removed,
 		})

@@ -378,6 +378,10 @@ func (s *Bots) remove(id string) (int, string) {
 		return 503, "storage_unavailable"
 	}
 	s.records = next
+	if err := s.finishPurges(); err != nil {
+		s.pendingDeleteID = id
+		return 503, "storage_unavailable"
+	}
 	if err := s.removeIntentFile(pending); err != nil && !errors.Is(err, os.ErrNotExist) {
 		// The role is gone and every child row is purged, but keep the pending guard active until
 		// recovery clears the file so the same role ID cannot be recreated and later wiped on restart.
@@ -446,6 +450,9 @@ func (s *Bots) RecoverPendingDelete() error {
 			return errors.New("cannot finish the pending bot deletion")
 		}
 		s.records = next
+	}
+	if err := s.finishPurges(); err != nil {
+		return err
 	}
 	if err := s.removeIntentFile(pending); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return errors.New("cannot remove the pending bot deletion")
@@ -592,4 +599,16 @@ func (s *Bots) resolve(w http.ResponseWriter, id string) (Bot, bool) {
 		apiError(w, 404, "bot_not_found")
 	}
 	return b, ok
+}
+
+// Drop the process-local rollback copies only after all child purges committed.
+func (s *Bots) finishPurges() error {
+	for _, hook := range s.deleteHooks {
+		if h, ok := hook.(interface{ FinishBotPurge() error }); ok {
+			if e := h.FinishBotPurge(); e != nil {
+				return e
+			}
+		}
+	}
+	return nil
 }

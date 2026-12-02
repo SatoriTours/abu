@@ -2,6 +2,7 @@ package httpapi
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -46,16 +47,15 @@ type collabGrant struct {
 type runKey struct{ bot, session, id string }
 
 func (r CollaborationRun) key() runKey { return runKey{r.BotID, r.SessionID, r.ID} }
-func (x *chatExtras) runIndex(k runKey) int {
-	return slices.IndexFunc(x.Runs, func(r CollaborationRun) bool { return r.key() == k })
-}
-func (x *chatExtras) grant(bot, session string) (int, collabGrant) {
-	for i, g := range x.Grants {
-		if g.BotID == bot && g.SessionID == session {
-			return i, g
-		}
+func (s *chatStore) grant(bot, session string) (collabGrant, error) {
+	g, e := readOne[collabGrant](s, "kind='grant' AND bot=? AND session=? AND id=''", bot, session)
+	if errors.Is(e, sql.ErrNoRows) {
+		return collabGrant{BotID: bot, SessionID: session}, nil
 	}
-	return -1, collabGrant{BotID: bot, SessionID: session}
+	return g, e
+}
+func (s *chatStore) runRecord(k runKey) (CollaborationRun, error) {
+	return readOne[CollaborationRun](s, "kind='run' AND bot=? AND session=? AND id=?", k.bot, k.session, k.id)
 }
 func (s *chatStore) sessionWorker(bot, session string) bool {
 	for k := range s.workers {
@@ -65,18 +65,29 @@ func (s *chatStore) sessionWorker(bot, session string) bool {
 	}
 	return false
 }
-func (x *chatExtras) state(bot, session string) any {
-	_, g := x.grant(bot, session)
-	runs := []CollaborationRun{}
-	for _, r := range x.Runs {
-		if r.BotID == bot && r.SessionID == session {
-			runs = append(runs, r)
-		}
+func (s *chatStore) state(w http.ResponseWriter, bot, session, before string, limit int) {
+	g, e := s.grant(bot, session)
+	if e != nil {
+		apiError(w, 503, "storage_unavailable")
+		return
 	}
-	return struct {
+	runs, e := scopedPage[CollaborationRun](s.rowStore, "run", bot, session, before, limit+1)
+	if errors.Is(e, sql.ErrNoRows) {
+		apiError(w, 404, "run_not_found")
+		return
+	}
+	if e != nil {
+		apiError(w, 503, "storage_unavailable")
+		return
+	}
+	if len(runs) > limit {
+		runs = runs[1:]
+	}
+	// Keep the exact old response shape. A full page can be followed by its first ID.
+	writeJSON(w, 200, struct {
 		collabGrant
 		Runs []CollaborationRun `json:"runs"`
-	}{g, runs}
+	}{g, runs})
 }
 
 // Do not let a failed revoke/cancel (or a failed worker checkpoint) issue another order.
@@ -86,12 +97,13 @@ func (s *chatStore) blockDispatch() {
 		cancel()
 	}
 }
-func (s *chatStore) saveCollaboration(w http.ResponseWriter, next chatExtras) bool {
-	if !s.saveExtras(w, next) {
-		s.blockDispatch()
-		return false
+func (s *chatStore) collaborationSaved(w http.ResponseWriter, e error) bool {
+	if e == nil {
+		return true
 	}
-	return true
+	s.blockDispatch()
+	apiError(w, 503, "storage_unavailable")
+	return false
 }
 func (s *chatStore) collabAvailable(w http.ResponseWriter) bool {
 	if s.closing || s.collabStorageFailed {
@@ -102,14 +114,15 @@ func (s *chatStore) collabAvailable(w http.ResponseWriter) bool {
 }
 func (s *chatStore) collaboration(w http.ResponseWriter, r *http.Request) {
 	if r.Method == "GET" {
-		bot, session, status, code := queryScope(r)
+		q, status, code := parseHistoryQuery(r)
+		bot, session := q.botID, q.sessionID
 		if code != "" {
 			apiError(w, status, code)
 			return
 		}
 		s.scoped(w, bot, session, func(Bot) {
 			if s.collabAvailable(w) {
-				writeJSON(w, 200, s.extras.state(bot, session))
+				s.state(w, bot, session, q.before, min(q.limit, maxSessionRuns))
 			}
 		})
 		return
@@ -122,30 +135,28 @@ func (s *chatStore) collaboration(w http.ResponseWriter, r *http.Request) {
 		if !s.collabAvailable(w) {
 			return
 		}
-		next := s.extras
-		i, g := next.grant(in.BotID, in.SessionID)
+		g, e := s.grant(in.BotID, in.SessionID)
+		if e != nil {
+			apiError(w, 503, "storage_unavailable")
+			return
+		}
 		if in.Revision != g.Revision || g.Revision >= maxBotRevision {
 			apiError(w, 409, "revision_conflict")
 			return
 		}
 		if in.Enabled != g.Enabled {
 			g.Enabled, g.Revision = in.Enabled, g.Revision+1
-			next.Grants = slices.Clone(next.Grants)
-			if i < 0 {
-				next.Grants = append(next.Grants, g)
-			} else {
-				next.Grants[i] = g
-			}
-			if !g.Enabled {
-				next.Runs = slices.Clone(next.Runs)
-				for i, r := range next.Runs {
-					if r.BotID == g.BotID && r.SessionID == g.SessionID && r.Status == "running" {
-						next.Runs[i].Status = "cancelled"
-						next.Runs[i].Error = "grant_revoked"
-					}
+			e := transaction(s.DB, func(tx *sql.Tx) error {
+				if e := putRow(tx, "grant", g); e != nil {
+					return e
 				}
-			}
-			if !s.saveCollaboration(w, next) {
+				if !g.Enabled {
+					_, e := tx.Exec(`UPDATE records SET data=json_set(data,'$.status','cancelled','$.error','grant_revoked') WHERE kind='run' AND state='running' AND bot=? AND session=?`, g.BotID, g.SessionID)
+					return e
+				}
+				return nil
+			})
+			if !s.collaborationSaved(w, e) {
 				return
 			}
 			if !g.Enabled {
@@ -156,7 +167,7 @@ func (s *chatStore) collaboration(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 		}
-		writeJSON(w, 200, next.state(g.BotID, g.SessionID))
+		s.state(w, g.BotID, g.SessionID, "", maxSessionRuns)
 	})
 }
 
@@ -173,10 +184,10 @@ func (s *chatStore) startCollaboration(w http.ResponseWriter, r *http.Request) {
 		if !s.collabAvailable(w) {
 			return
 		}
-		next := s.extras
+
 		k := runKey{in.BotID, in.SessionID, in.ID}
-		if i := next.runIndex(k); i >= 0 {
-			record := next.Runs[i]
+		record, e := s.runRecord(k)
+		if e == nil {
 			if record.Task != in.Task {
 				apiError(w, 409, "id_conflict")
 				return
@@ -184,7 +195,15 @@ func (s *chatStore) startCollaboration(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, 200, record)
 			return
 		}
-		_, g := next.grant(in.BotID, in.SessionID)
+		if !errors.Is(e, sql.ErrNoRows) {
+			apiError(w, 503, "storage_unavailable")
+			return
+		}
+		g, e := s.grant(in.BotID, in.SessionID)
+		if e != nil {
+			apiError(w, 503, "storage_unavailable")
+			return
+		}
 		if !g.Enabled {
 			apiError(w, 403, "collaboration_disabled")
 			return
@@ -205,16 +224,6 @@ func (s *chatStore) startCollaboration(w http.ResponseWriter, r *http.Request) {
 			apiError(w, 409, "collaboration_busy")
 			return
 		}
-		count := 0
-		for _, r := range next.Runs {
-			if r.BotID == in.BotID && r.SessionID == in.SessionID {
-				count++
-			}
-		}
-		if count >= maxSessionRuns || len(next.Runs) >= maxAccountRuns {
-			apiError(w, 409, "collaboration_limit")
-			return
-		}
 		select {
 		case dispatchSlots <- struct{}{}:
 		default:
@@ -222,8 +231,7 @@ func (s *chatStore) startCollaboration(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		run := CollaborationRun{ID: in.ID, BotID: b.ID, SessionID: in.SessionID, Task: in.Task, Status: "running", Steps: []CollaborationStep{}}
-		next.Runs = append(slices.Clone(next.Runs), run)
-		if !s.saveCollaboration(w, next) {
+		if !s.collaborationSaved(w, putRow(s, "run", run)) {
 			<-dispatchSlots
 			return
 		}
@@ -249,24 +257,28 @@ func (s *chatStore) cancelCollaboration(w http.ResponseWriter, r *http.Request) 
 		if !s.collabAvailable(w) {
 			return
 		}
-		next := s.extras
+
 		k := runKey{in.BotID, in.SessionID, r.PathValue("id")}
-		i := next.runIndex(k)
-		if i < 0 {
+		run, e := s.runRecord(k)
+		if e != nil && !errors.Is(e, sql.ErrNoRows) {
+			apiError(w, 503, "storage_unavailable")
+			return
+		}
+		if errors.Is(e, sql.ErrNoRows) {
 			apiError(w, 404, "run_not_found")
 			return
 		}
-		if next.Runs[i].Status == "running" {
-			next.Runs = slices.Clone(next.Runs)
-			next.Runs[i].Status = "cancelled"
-			if !s.saveCollaboration(w, next) {
+		if run.Status == "running" {
+
+			run.Status = "cancelled"
+			if !s.collaborationSaved(w, putRow(s, "run", run)) {
 				return
 			}
 			if cancel := s.workers[k]; cancel != nil {
 				cancel()
 			}
 		}
-		writeJSON(w, 200, next.Runs[i])
+		writeJSON(w, 200, run)
 	})
 }
 
@@ -320,12 +332,15 @@ func (s *chatStore) collaborate(ctx context.Context, cancel context.CancelFunc, 
 			stop()
 		}
 		s.mu.Lock()
-		i := s.extras.runIndex(k)
-		if i < 0 || s.collabStorageFailed || s.extras.Runs[i].Status != "running" {
+		saved, e := s.runRecord(k)
+		if e != nil {
+			s.blockDispatch()
+		}
+		if s.collabStorageFailed || saved.Status != "running" {
 			s.mu.Unlock()
 			return
 		}
-		run = s.extras.Runs[i]
+		run = saved
 		switch {
 		case s.closing:
 			run.Status = "interrupted"
@@ -356,10 +371,7 @@ func (s *chatStore) collaborate(ctx context.Context, cancel context.CancelFunc, 
 				actor, text = to, instruction
 			}
 		}
-		old := s.extras.Runs[i]
-		s.extras.Runs[i] = run
-		if err := s.save(s.sessions, s.messages); err != nil {
-			s.extras.Runs[i] = old
+		if err := putRow(s, "run", run); err != nil {
 			s.blockDispatch()
 			s.mu.Unlock()
 			return

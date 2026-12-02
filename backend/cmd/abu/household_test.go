@@ -85,14 +85,14 @@ func TestHouseholdServerStartsEmptyAndTwoMembersChat(t *testing.T) {
 	}
 	// Each member owns a directory; the pre-account root stays empty.
 	for _, path := range []string{
-		filepath.Join(dir, "household", "alice", "messages.json"),
-		filepath.Join(dir, "household", "bob", "messages.json"),
+		filepath.Join(dir, "household", "alice", "messages.json.sqlite"),
+		filepath.Join(dir, "household", "bob", "messages.json.sqlite"),
 	} {
 		if _, err := os.Stat(path); err != nil {
 			t.Fatalf("missing member snapshot %s: %v", path, err)
 		}
 	}
-	if _, err := os.Stat(filepath.Join(dir, "messages.json")); err == nil {
+	if _, err := os.Stat(filepath.Join(dir, "messages.json.sqlite")); err == nil {
 		t.Fatal("member data was written into the pre-account root")
 	}
 }
@@ -156,7 +156,7 @@ func TestHouseholdServerRefusesSpaceMissingFromSnapshot(t *testing.T) {
 	alice := registerMemberViaServer(t, web, "alice", "correct horse")
 	devRequest(t, web, "POST", "/api/chat/messages", alice, `{"id":"m1","content":"alice keeps this"}`, 201)
 	aliceDir := filepath.Join(dir, "household", "alice")
-	aliceChat, err := os.ReadFile(filepath.Join(aliceDir, "messages.json"))
+	aliceChat, err := os.ReadFile(filepath.Join(aliceDir, "messages.json.sqlite"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -180,9 +180,9 @@ func TestHouseholdServerRefusesSpaceMissingFromSnapshot(t *testing.T) {
 		t.Fatal("server started although a space directory is missing from the snapshot")
 	}
 	for path, want := range map[string]string{
-		filepath.Join(aliceDir, "messages.json"): string(aliceChat),
-		bobMarker:                                bobData,
-		accountsPath:                             string(accounts),
+		filepath.Join(aliceDir, "messages.json.sqlite"): string(aliceChat),
+		bobMarker:    bobData,
+		accountsPath: string(accounts),
 	} {
 		raw, err := os.ReadFile(path)
 		if err != nil || string(raw) != want {
@@ -279,4 +279,84 @@ func TestHouseholdServerRefusesUnsafeConfiguration(t *testing.T) {
 	if raw, err := os.ReadFile(filepath.Join(dir, "household", "accounts.json")); err != nil || string(raw) != "{broken" {
 		t.Fatal("the damaged snapshot was rewritten")
 	}
+}
+
+func TestLegacyRecoveryBlocksOnlyTheDevelopmentToken(t *testing.T) {
+	dir := t.TempDir()
+	cfg := serverConfig{devToken: fixtureToken, invite: householdInviteFixture, dataDir: dir}
+	const writer = `{"id":"writer","name":"Writer","instructions":"","avatar":"leaf"}`
+	const password = "local synthetic password"
+	// Each phase starts and shuts down the actual production combination before the next.
+	t.Run("healthy", func(t *testing.T) {
+		_, web := startHouseholdServer(t, cfg)
+		registerMemberViaServer(t, web, "alice", password)
+		devRequest(t, web, "POST", "/api/bots", fixtureToken, writer, 201)
+	})
+	intent := filepath.Join(dir, ".bot-delete.pending")
+	const pending = `{"botId":"writer"}`
+	if err := os.WriteFile(intent, []byte(pending), 0600); err != nil {
+		t.Fatal(err)
+	}
+	db := filepath.Join(dir, "tasks.json.sqlite")
+	if err := os.Rename(db, db+".held"); err != nil {
+		t.Fatal(err)
+	}
+	t.Run("legacy-blocked", func(t *testing.T) {
+		srv, web := startHouseholdServer(t, cfg)
+		if srv.legacySpace != nil {
+			t.Fatal("unopened legacy space registered for shutdown")
+		}
+		if got := callStatus(t, web, "GET", "/healthz", "", ""); got != 200 {
+			t.Fatal("health", got)
+		}
+		raw := devRequest(t, web, "POST", "/api/auth/login", "", fmt.Sprintf(`{"username":"alice","password":%q}`, password), 200)
+		var member struct{ Token string }
+		if err := json.Unmarshal([]byte(raw), &member); err != nil || member.Token == "" {
+			t.Fatal("login", err)
+		}
+		devRequest(t, web, "POST", "/api/chat/messages", member.Token, `{"id":"ack","content":"member only"}`, 201)
+		if got := devRequest(t, web, "GET", "/api/chat/messages", member.Token, "", 200); !strings.Contains(got, "member only") {
+			t.Fatal("member write unreachable")
+		}
+		const app = "/api/apps/personal-todo"
+		const data = app + "/data"
+		const asset = app + "/versions/v1/assets/index.html"
+		raw = devRequest(t, web, "POST", app+"/session", member.Token, "", 200)
+		var session struct{ AppToken string }
+		if err := json.Unmarshal([]byte(raw), &session); err != nil || session.AppToken == "" {
+			t.Fatal("app session", err)
+		}
+		devRequest(t, web, "PUT", data, session.AppToken, `{"mutationId":"save","baseRevision":0,"items":[{"id":"m","text":"member todo","done":false}]}`, 200)
+		if got := devRequest(t, web, "GET", data, session.AppToken, "", 200); !strings.Contains(got, "member todo") {
+			t.Fatal("scoped data missing")
+		}
+		if got := callStatus(t, web, "GET", asset, member.Token, ""); got != 200 {
+			t.Fatal("member asset", got)
+		}
+		devRequest(t, web, "GET", "/api/chat/messages", session.AppToken, "", 401)
+		for _, path := range []string{"/api/chat/messages", data, asset, "/api/generated-apps/gen-sample/data"} {
+			if got := devRequest(t, web, "GET", path, fixtureToken, "", 503); !strings.Contains(got, "storage_unavailable") || strings.Contains(got, "member") {
+				t.Fatal("wrong legacy failure", got)
+			}
+			devRequest(t, web, "GET", path, "bad-token", "", 401)
+			devRequest(t, web, "GET", path, "", "", 401)
+		}
+		if got, err := os.ReadFile(intent); err != nil || string(got) != pending {
+			t.Fatal("pending intent changed", err)
+		}
+	})
+	if err := os.Rename(db+".held", db); err != nil {
+		t.Fatal(err)
+	}
+	t.Run("recovered", func(t *testing.T) {
+		srv, web := startHouseholdServer(t, cfg)
+		if srv.legacySpace == nil {
+			t.Fatal("healthy space still refused")
+		}
+		devRequest(t, web, "GET", "/api/tasks", fixtureToken, "", 200)
+		devRequest(t, web, "GET", "/api/chat/messages?botId=writer", fixtureToken, "", 404)
+		if _, err := os.Stat(intent); !os.IsNotExist(err) {
+			t.Fatal("intent not settled", err)
+		}
+	})
 }

@@ -1,6 +1,7 @@
 package httpapi
 
 import (
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"io"
@@ -71,8 +72,7 @@ func (g *Generated) createJob(w http.ResponseWriter, r *http.Request) {
 			genUnavailable(w)
 			return
 		}
-		if i := g.state.job(j.ID); i >= 0 {
-			old := g.state.Jobs[i]
+		if old, ok := g.jobByID(j.ID); ok {
 			if old.Kind != j.Kind || old.BotID != j.BotID || old.AppID != j.AppID || old.Request != j.Request ||
 				old.Name != j.Name || old.BaseVersion != j.BaseVersion || old.BaseRevision != j.BaseRevision {
 				apiError(w, 409, "id_conflict")
@@ -81,39 +81,51 @@ func (g *Generated) createJob(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, 200, old.view())
 			return
 		}
+		if g.broken {
+			genUnavailable(w)
+			return
+		}
 		if g.worker == nil || g.worker.workerCtx.Err() != nil || g.worker.provider == nil {
 			apiError(w, 503, "generation_unavailable")
 			return
 		}
-		if len(g.state.Jobs) >= genMaxJobs {
+		var pending int
+		if e := g.db.QueryRow("SELECT count(*) FROM gen_jobs WHERE status IN ('queued','running')").Scan(&pending); e != nil {
+			g.fail()
+			genUnavailable(w)
+			return
+		}
+		if pending >= genMaxJobs {
 			apiError(w, 409, "generated_job_limit")
 			return
 		}
-		idx := g.state.app(j.AppID)
+		a, exists := g.appByID(j.AppID)
+		if g.broken {
+			genUnavailable(w)
+			return
+		}
 		switch {
 		case j.Kind == "proposal":
-			if idx < 0 {
+			if !exists {
 				genMissing(w)
 				return
 			}
-			record := g.state.Apps[idx].Data
+			record := a.Data
 			if record.Revision != j.BaseRevision {
 				apiError(w, 409, "revision_conflict")
 				return
 			}
 			j.InputDocument = record.Document
 		case j.BaseVersion == 0:
-			if idx >= 0 {
+			if exists {
 				apiError(w, 409, "version_conflict")
 				return
 			}
-		case idx < 0 || g.state.version(g.state.Apps[idx], j.BaseVersion) == nil:
+		case !exists || j.BaseVersion > len(a.Versions):
 			genMissing(w)
 			return
 		}
-		next := g.state
-		next.Jobs = append(slices.Clone(next.Jobs), j)
-		if code := g.save(next); code != "" {
+		if code := g.setJob(j); code != "" {
 			genSaveError(w, code)
 			return
 		}
@@ -124,25 +136,17 @@ func (g *Generated) createJob(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func (g *Generated) jobs(w http.ResponseWriter, _ *http.Request) {
+func (g *Generated) jobs(w http.ResponseWriter, r *http.Request) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	if g.broken {
 		genUnavailable(w)
 		return
 	}
-	// Omit output and bodies from the list. Fetch an individual job to review it.
-	type summary struct {
-		ID     string `json:"id"`
-		BotID  string `json:"botId"`
-		AppID  string `json:"appId"`
-		Kind   string `json:"kind"`
-		Status string `json:"status"`
-		Name   string `json:"name,omitempty"`
-	}
-	out := make([]summary, 0, len(g.state.Jobs))
-	for _, j := range g.state.Jobs {
-		out = append(out, summary{j.ID, j.BotID, j.AppID, j.Kind, j.Status, j.Name})
+	out, e := g.jobPage(strings.TrimPrefix(r.URL.RawQuery, "before="))
+	if !g.found(e) {
+		g.missing(w)
+		return
 	}
 	writeJSON(w, 200, map[string]any{"jobs": out, "modelConfigured": g.worker != nil && g.worker.provider != nil && g.worker.workerCtx.Err() == nil})
 }
@@ -154,11 +158,11 @@ func (g *Generated) job(w http.ResponseWriter, r *http.Request) {
 		genUnavailable(w)
 		return
 	}
-	if i := g.state.job(r.PathValue("id")); i >= 0 {
-		writeJSON(w, 200, g.state.Jobs[i].view())
+	if j, ok := g.jobByID(r.PathValue("id")); ok {
+		writeJSON(w, 200, j.view())
 		return
 	}
-	genMissing(w)
+	g.missing(w)
 }
 
 func genEmpty(w http.ResponseWriter, r *http.Request) bool {
@@ -180,15 +184,15 @@ func (g *Generated) cancelJob(w http.ResponseWriter, r *http.Request) {
 		genUnavailable(w)
 		return
 	}
-	i := g.state.job(r.PathValue("id"))
-	if i < 0 {
-		genMissing(w)
+	j, ok := g.jobByID(r.PathValue("id"))
+	if !ok {
+		g.missing(w)
 		return
 	}
-	j := g.state.Jobs[i]
+
 	if j.Status == "running" || j.Status == "queued" {
 		j.Status = "cancelled"
-		if code := g.setJob(i, j); code != "" {
+		if code := g.setJob(j); code != "" {
 			genSaveError(w, code)
 			return
 		}
@@ -234,12 +238,12 @@ func (g *Generated) publish(w http.ResponseWriter, r *http.Request) {
 		genUnavailable(w)
 		return
 	}
-	i := g.state.job(r.PathValue("id"))
-	if i < 0 {
-		genMissing(w)
+	j, ok := g.jobByID(r.PathValue("id"))
+	if !ok {
+		g.missing(w)
 		return
 	}
-	j := g.state.Jobs[i]
+
 	if j.Status != "ready" || j.Bundle == nil {
 		apiError(w, 409, "draft_not_ready")
 		return
@@ -256,10 +260,13 @@ func (g *Generated) publish(w http.ResponseWriter, r *http.Request) {
 		apiError(w, 409, "draft_hash_conflict")
 		return
 	}
-	path := g.state.app(j.AppID)
-	a := genApp{ID: j.AppID, Data: genData{Document: json.RawMessage("{}")}}
-	if path >= 0 {
-		a = g.state.Apps[path]
+	a, exists := g.appByID(j.AppID)
+	if g.broken {
+		genUnavailable(w)
+		return
+	}
+	if !exists {
+		a = genApp{ID: j.AppID, Data: genData{Document: json.RawMessage("{}")}}
 	}
 	if a.Active != in.ExpectedVersion || a.Revision != in.ExpectedRevision ||
 		j.BaseVersion != in.ExpectedVersion {
@@ -270,7 +277,13 @@ func (g *Generated) publish(w http.ResponseWriter, r *http.Request) {
 		apiError(w, 409, "version_limit")
 		return
 	}
-	if path < 0 && len(g.state.Apps) >= genMaxApps {
+	var count int
+	if e := g.db.QueryRow("SELECT count(*) FROM gen_apps").Scan(&count); e != nil {
+		g.fail()
+		genUnavailable(w)
+		return
+	}
+	if !exists && count >= genMaxApps {
 		apiError(w, 409, "generated_app_limit")
 		return
 	}
@@ -279,16 +292,15 @@ func (g *Generated) publish(w http.ResponseWriter, r *http.Request) {
 	a.Revision++
 	receipt := genPublicationResult{a.ID, a.Active, a.Revision}
 	j.Publication = &genPublication{in, receipt}
-	next := g.state
-	next.Apps = slices.Clone(next.Apps)
-	next.Jobs = slices.Clone(next.Jobs)
-	next.Jobs[i] = j
-	if path < 0 {
-		next.Apps = append(next.Apps, a)
-	} else {
-		next.Apps[path] = a
-	}
-	if code := g.save(next); code != "" {
+	if code := g.write(func(tx *sql.Tx) error {
+		if e := storeJob(tx, j); e != nil {
+			return e
+		}
+		if exists {
+			return updateMeta(tx, a)
+		}
+		return insertGenApp(tx, a)
+	}); code != "" {
 		genSaveError(w, code)
 		return
 	}
@@ -320,12 +332,12 @@ func (g *Generated) activate(w http.ResponseWriter, r *http.Request) {
 		genUnavailable(w)
 		return
 	}
-	i := g.state.app(r.PathValue("app"))
-	if i < 0 {
-		genMissing(w)
+	a, ok := g.appByID(r.PathValue("app"))
+	if !ok {
+		g.missing(w)
 		return
 	}
-	a := g.state.Apps[i]
+
 	if a.Activation != nil && a.Activation.ID == in.ID {
 		if a.Activation.genActivationInput != in {
 			apiError(w, 409, "id_conflict")
@@ -338,17 +350,14 @@ func (g *Generated) activate(w http.ResponseWriter, r *http.Request) {
 		apiError(w, 409, "version_conflict")
 		return
 	}
-	if g.state.version(a, in.Version) == nil {
-		genMissing(w)
+	if _, ok := g.version(a, in.Version); !ok {
+		g.missing(w)
 		return
 	}
 	a.Active, a.Revision = in.Version, a.Revision+1
 	result := genPublicationResult{a.ID, a.Active, a.Revision}
 	a.Activation = &genActivation{in, result}
-	next := g.state
-	next.Apps = slices.Clone(next.Apps)
-	next.Apps[i] = a
-	if code := g.save(next); code != "" {
+	if code := g.write(func(tx *sql.Tx) error { return updateMeta(tx, a) }); code != "" {
 		genSaveError(w, code)
 		return
 	}
@@ -362,20 +371,11 @@ func (g *Generated) catalog(w http.ResponseWriter, _ *http.Request) {
 		genUnavailable(w)
 		return
 	}
-	type catalogApp struct {
-		ID             string `json:"id"`
-		Name           string `json:"name"`
-		CurrentVersion int    `json:"currentVersion"`
-		Revision       int64  `json:"revision"`
-		Versions       []int  `json:"versions"`
-	}
-	out := make([]catalogApp, 0, len(g.state.Apps))
-	for _, a := range g.state.Apps {
-		versions := make([]int, len(a.Versions))
-		for i := range versions {
-			versions[i] = i + 1
-		}
-		out = append(out, catalogApp{a.ID, g.state.version(a, a.Active).Name, a.Active, a.Revision, versions})
+	out, e := readCatalog(g.db)
+	if e != nil {
+		g.fail()
+		genUnavailable(w)
+		return
 	}
 	writeJSON(w, 200, map[string]any{"apps": out})
 }
@@ -387,11 +387,13 @@ func (g *Generated) draftAsset(w http.ResponseWriter, r *http.Request) {
 		genUnavailable(w)
 		return
 	}
-	i := g.state.job(r.PathValue("id"))
-	var bundle *generatedBundle
-	if i >= 0 {
-		bundle = g.state.Jobs[i].Bundle
+	j, ok := g.jobByID(r.PathValue("id"))
+	if !ok {
+		g.missing(w)
+		g.mu.Unlock()
+		return
 	}
+	bundle := j.Bundle
 	g.mu.Unlock()
 	generatedResource(w, bundle, r.PathValue("asset"))
 }
@@ -409,13 +411,19 @@ func (g *Generated) versionResource(w http.ResponseWriter, r *http.Request) {
 		genUnavailable(w)
 		return
 	}
-	i := g.state.app(id)
-	var bundle *generatedBundle
-	if i >= 0 {
-		if j := g.state.version(g.state.Apps[i], version); j != nil {
-			bundle = j.Bundle
-		}
+	a, ok := g.appByID(id)
+	if !ok {
+		g.missing(w)
+		g.mu.Unlock()
+		return
 	}
+	j, ok := g.version(a, version)
+	if !ok {
+		g.missing(w)
+		g.mu.Unlock()
+		return
+	}
+	bundle := j.Bundle
 	g.mu.Unlock()
 	if asset := r.PathValue("asset"); asset != "" {
 		generatedResource(w, bundle, asset)
@@ -450,8 +458,8 @@ func (g *Generated) session(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	id := r.PathValue("app")
-	if g.state.app(id) < 0 {
-		genMissing(w)
+	if _, ok := g.appByID(id); !ok {
+		g.missing(w)
 		return
 	}
 	expires := time.Now().UTC().Add(appSessionTTL).Truncate(time.Second)

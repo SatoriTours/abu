@@ -98,7 +98,7 @@ class MultiBotUiTest {
             TaskRecord("same", "input", status, "", "", null, null, botId = bot)
         val creates = mutableListOf<Triple<String,String,String>>()
         val state = TasksState(
-            loadTasks = { TaskList(listOf(task("a"), task("b")),true,true) },
+            loadTasks = { _, _, _ -> TaskList(listOf(task("a"), task("b")),true,true) },
             createTask = { _, id, content, bot ->
                 creates += Triple(id,content,bot)
                 if (creates.size == 1) throw TaskException("connection_failed")

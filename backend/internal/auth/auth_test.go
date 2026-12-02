@@ -460,3 +460,29 @@ func TestRegisterRefusesExistingSpaceDirectory(t *testing.T) {
 	}
 	assertFile(t, owned, `[{"id":"a","content":"alice data"}]`)
 }
+
+// No public ID is required on disk: existing v1 clients keep their bearer after upgrading.
+func TestSessionInfoForExistingSnapshotNeverExposesVerifierOrExpiredLogins(t *testing.T) {
+	clock := newClock()
+	path := filepath.Join(t.TempDir(), "accounts.json")
+	store := openStore(t, path, Options{Invite: testInvite, SessionTTL: time.Hour}, clock)
+	old := mustRegister(t, store, "alice", "first password")
+	clock.Advance(30 * time.Minute)
+	current, err := store.Login("alice", "first password", "127.0.0.1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	clock.Advance(31 * time.Minute)
+	reopened := openStore(t, path, Options{}, clock)
+	list, err := reopened.Sessions(current.Token)
+	if err != nil || len(list) != 1 || !list[0].Current {
+		t.Fatalf("active sessions: %v %v", len(list), err)
+	}
+	digest, _ := tokenDigest(current.Token)
+	if strings.Contains(list[0].ID, digest) || strings.Contains(list[0].ID, current.Token) {
+		t.Fatal("public id discloses authentication material")
+	}
+	if _, err := reopened.Sessions(old.Token); !errors.Is(err, ErrUnauthorized) {
+		t.Fatal("expired caller considered active")
+	}
+}

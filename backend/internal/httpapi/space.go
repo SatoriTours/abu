@@ -16,10 +16,14 @@ import (
 // and generated drafts. Every store of a space has its own files and locks, so two spaces may
 // hold the same role, session, task and draft identifiers without ever seeing each other.
 type Space struct {
-	Handler http.Handler
-	Tasks   *TaskAPI
-	chat    *chatHandler
+	Handler   http.Handler
+	Tasks     *TaskAPI
+	chat      *chatHandler
+	generated *Generated
 }
+
+// ErrPendingDeleteWithoutTasks means serving writes could acknowledge data that recovery must purge.
+var ErrPendingDeleteWithoutTasks = errors.New("cannot recover pending bot deletion with unavailable task storage")
 
 // NewSpace opens every private store under dir.
 //
@@ -29,8 +33,11 @@ type Space struct {
 //
 // A damaged role, chat or application store fails the whole space, because serving it would
 // silently drop records. A damaged task store only disables tasks: the other endpoints keep the
-// preserved snapshot untouched, and role deletion is refused until a healthy restart loads it.
+// preserved snapshot untouched, unless a pending role deletion makes it unsafe to serve at all.
 func NewSpace(dir, token string, provider model.Completer) (*Space, error) {
+	return newSpace(dir, token, provider, nil)
+}
+func newSpace(dir, token string, provider model.Completer, plans *planRuntime) (*Space, error) {
 	if strings.TrimSpace(dir) == "" {
 		return nil, errors.New("space directory is required")
 	}
@@ -43,14 +50,30 @@ func NewSpace(dir, token string, provider model.Completer) (*Space, error) {
 	if err != nil {
 		return nil, err
 	}
+	var opened bool
+	defer func() {
+		if !opened {
+			chat.(*chatHandler).store.DB.Close()
+		}
+	}()
 	apps, err := NewAppsHandler(dir, token)
 	if err != nil {
 		return nil, err
 	}
 	generated := NewGenerated(filepath.Join(dir, "generated.json"), token, bots)
-	tasks, err := NewTaskAPIWithGenerated(filepath.Join(dir, "tasks.json"), token, provider, model.DefaultCompletionTimeout, 90*time.Second, bots, generated)
+	defer func() {
+		if !opened {
+			generated.closeDB()
+		}
+	}()
+	tasks, err := openTaskStore(filepath.Join(dir, "tasks.json"), token, model.DefaultCompletionTimeout, 90*time.Second, bots, generated, plans)
 	var taskHandler http.Handler = tasks
 	if err != nil {
+		// NewBots read the intent before any child workers or routes were started.
+		// A healthy restart will purge this role, including any later writes we acknowledged.
+		if bots.pendingDeleteID != "" {
+			return nil, errors.Join(ErrPendingDeleteWithoutTasks, err)
+		}
 		log.Print("tasks disabled: task storage could not be initialized; restore the snapshot and restart")
 		taskHandler = NewUnavailableTaskHandler(token)
 		bots.DisableDelete()
@@ -58,17 +81,26 @@ func NewSpace(dir, token string, provider model.Completer) (*Space, error) {
 		// tasks it owns and could overwrite a pending intent. Refuse deletes until a healthy
 		// restart loads every store.
 	}
-	// Roll an interrupted role deletion forward now that every child store has loaded. With the
-	// task store unavailable the intent stays on disk for the next healthy start, so no child
-	// snapshot is left pointing at a removed role.
+	// Roll an interrupted role deletion forward now that every child store has loaded. Never expose a
+	// space until recovery is complete.
 	if err == nil {
 		if err := bots.RecoverPendingDelete(); err != nil {
-			return nil, err
+			close(tasks.done) // recovery failed: neither scheduling nor model workers may start
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			return nil, errors.Join(err, tasks.Shutdown(ctx))
 		}
+		// Recovery may fail or purge queued work. Never dispatch a model request
+		// for a space until all of its storage is ready to serve.
+		tasks.startWorker(provider)
 	}
 	mux.Handle("/api/bots", bots)
 	mux.Handle("/api/bots/", bots)
 	mux.Handle("/api/chat/", chat)
+	if plans != nil {
+		mux.Handle("/api/task-plans", taskHandler)
+		mux.Handle("/api/task-plans/", taskHandler)
+	}
 	mux.Handle("/api/tasks", taskHandler)
 	mux.Handle("/api/tasks/", taskHandler)
 	// Keep the original path for the app asset allowlist; ServeMux can redirect dot segments.
@@ -85,7 +117,8 @@ func NewSpace(dir, token string, provider model.Completer) (*Space, error) {
 		}
 		mux.ServeHTTP(w, r)
 	})
-	return &Space{Handler: handler, Tasks: tasks, chat: chat.(*chatHandler)}, nil
+	opened = true
+	return &Space{Handler: handler, Tasks: tasks, chat: chat.(*chatHandler), generated: generated}, nil
 }
 
 func (s *Space) Shutdown(ctx context.Context) error {
@@ -94,7 +127,9 @@ func (s *Space) Shutdown(ctx context.Context) error {
 		err = s.chat.shutdown(ctx)
 	}
 	if s.Tasks != nil {
-		err = errors.Join(err, s.Tasks.Shutdown(ctx))
+		if e := s.Tasks.Shutdown(ctx); e != nil {
+			return errors.Join(err, e)
+		}
 	}
-	return err
+	return errors.Join(err, s.generated.closeDB())
 }

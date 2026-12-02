@@ -20,18 +20,26 @@ type authAPI struct {
 	store *auth.Store
 }
 
-// NewAuthAPI exposes POST /api/auth/register, POST /api/auth/login, GET /api/auth/me and
-// POST /api/auth/logout.
-func NewAuthAPI(store *auth.Store) http.Handler {
+// AuthAPI exposes household authentication and account security routes.
+func (h *Household) AuthAPI() http.Handler {
+	store := h.accounts
 	api := &authAPI{store: store}
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /api/auth/register", api.register)
 	mux.HandleFunc("POST /api/auth/login", api.login)
 	mux.HandleFunc("GET /api/auth/me", api.me)
 	mux.HandleFunc("POST /api/auth/logout", api.logout)
+	mux.HandleFunc("POST /api/auth/delete-account", h.deleteAccount)
+	mux.HandleFunc("POST /api/auth/password", api.changePassword)
+	mux.HandleFunc("GET /api/auth/sessions", api.sessions)
+	mux.HandleFunc("DELETE /api/auth/sessions/{id}", api.revokeSession)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
 		w.Header().Set("X-Content-Type-Options", "nosniff")
+		if store == nil {
+			apiError(w, 503, "storage_unavailable")
+			return
+		}
 		mux.ServeHTTP(w, r)
 	})
 }
@@ -41,10 +49,6 @@ func (a *authAPI) register(w http.ResponseWriter, r *http.Request) {
 		Username   string `json:"username"`
 		Password   string `json:"password"`
 		InviteCode string `json:"inviteCode"`
-	}
-	if a.store == nil {
-		apiError(w, 503, "storage_unavailable")
-		return
 	}
 	if !decodeAuthBody(w, r, &input) {
 		return
@@ -62,10 +66,6 @@ func (a *authAPI) login(w http.ResponseWriter, r *http.Request) {
 		Username string `json:"username"`
 		Password string `json:"password"`
 	}
-	if a.store == nil {
-		apiError(w, 503, "storage_unavailable")
-		return
-	}
 	if !decodeAuthBody(w, r, &input) {
 		return
 	}
@@ -78,10 +78,6 @@ func (a *authAPI) login(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *authAPI) me(w http.ResponseWriter, r *http.Request) {
-	if a.store == nil {
-		apiError(w, 503, "storage_unavailable")
-		return
-	}
 	username, ok := a.store.Authenticate(bearerToken(r))
 	if !ok {
 		apiError(w, 401, "unauthorized")
@@ -91,11 +87,37 @@ func (a *authAPI) me(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *authAPI) logout(w http.ResponseWriter, r *http.Request) {
-	if a.store == nil {
-		apiError(w, 503, "storage_unavailable")
+	if err := a.store.Logout(bearerToken(r)); err != nil {
+		writeAuthError(w, err)
 		return
 	}
-	if err := a.store.Logout(bearerToken(r)); err != nil {
+	w.WriteHeader(204)
+}
+
+func (a *authAPI) changePassword(w http.ResponseWriter, r *http.Request) {
+	var input struct {
+		CurrentPassword string `json:"currentPassword"`
+		NewPassword     string `json:"newPassword"`
+	}
+	if !decodeAuthBody(w, r, &input) {
+		return
+	}
+	if err := a.store.ChangePassword(bearerToken(r), input.CurrentPassword, input.NewPassword, authClientKey(r)); err != nil {
+		writeAuthError(w, err)
+		return
+	}
+	w.WriteHeader(204)
+}
+func (a *authAPI) sessions(w http.ResponseWriter, r *http.Request) {
+	list, err := a.store.Sessions(bearerToken(r))
+	if err != nil {
+		writeAuthError(w, err)
+		return
+	}
+	writeJSON(w, 200, map[string][]auth.SessionInfo{"sessions": list})
+}
+func (a *authAPI) revokeSession(w http.ResponseWriter, r *http.Request) {
+	if err := a.store.RevokeSession(bearerToken(r), r.PathValue("id")); err != nil {
 		writeAuthError(w, err)
 		return
 	}
@@ -136,6 +158,8 @@ func writeAuthSession(w http.ResponseWriter, status int, session auth.Session) {
 
 func writeAuthError(w http.ResponseWriter, err error) {
 	switch {
+	case errors.Is(err, auth.ErrConfirmation):
+		apiError(w, 400, "confirmation_mismatch")
 	case errors.Is(err, auth.ErrInvalidUsername):
 		apiError(w, 400, "invalid_username")
 	case errors.Is(err, auth.ErrInvalidPassword):
@@ -155,6 +179,8 @@ func writeAuthError(w http.ResponseWriter, err error) {
 	case errors.Is(err, auth.ErrTooManyAttempts):
 		w.Header().Set("Retry-After", "60")
 		apiError(w, 429, "too_many_attempts")
+	case errors.Is(err, auth.ErrSessionNotFound):
+		apiError(w, 404, "session_not_found")
 	case errors.Is(err, auth.ErrUnauthorized):
 		apiError(w, 401, "unauthorized")
 	default:

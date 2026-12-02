@@ -270,7 +270,7 @@ func TestGeneratedCancelledAndInterruptedJobsNeverReplayModel(t *testing.T) {
 	body := `{"id":"cancel","botId":"abu","appId":"gen-one","name":"One","request":"Build once","baseVersion":0}`
 	generatedCall(t, g, "POST", "/api/app-drafts", testToken, body, 201)
 	taskSignal(t, started)
-	copyOfRunning, err := os.ReadFile(path)
+	copyOfRunning, err := os.ReadFile(path + ".sqlite")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -282,7 +282,7 @@ func TestGeneratedCancelledAndInterruptedJobsNeverReplayModel(t *testing.T) {
 	}
 	generatedCall(t, g, "GET", "/api/app-drafts/cancel/assets/index.html", testToken, "", 404)
 	crash := filepath.Join(dir, "crash.json")
-	if err := os.WriteFile(crash, copyOfRunning, 0600); err != nil {
+	if err := os.WriteFile(crash+".sqlite", copyOfRunning, 0600); err != nil {
 		t.Fatal(err)
 	}
 	reopened := NewGenerated(crash, testToken, nil)

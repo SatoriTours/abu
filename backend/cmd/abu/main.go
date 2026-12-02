@@ -35,6 +35,7 @@ const (
 )
 
 func main() {
+	gmailFile := flag.String("gmail-config", "", "owner-private Gmail OAuth configuration JSON")
 	modelEnv := flag.String("model-env", "", "private model configuration file")
 	listen := flag.String("listen", "", "listen address, e.g. 127.0.0.1:8080 (default: ABU_LISTEN_ADDR or 127.0.0.1:8080)")
 	flag.Parse()
@@ -60,7 +61,12 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
+	gmail, gmailErr := httpapi.LoadGmailConfig(*gmailFile)
+	if gmailErr != nil {
+		log.Print("Gmail integration disabled: check the private Gmail configuration")
+	}
 	srv, err := newServer(serverConfig{
+		gmail:    gmail,
 		devToken: os.Getenv("ABU_DEV_TOKEN"),
 		dataDir:  os.Getenv("ABU_DATA_DIR"),
 		invite:   os.Getenv("ABU_HOUSEHOLD_INVITE"),
@@ -129,6 +135,7 @@ type tlsFilesPair struct {
 }
 
 type serverConfig struct {
+	gmail    *httpapi.GmailConfig
 	devToken string
 	dataDir  string
 	invite   string
@@ -166,15 +173,23 @@ func newServer(cfg serverConfig) (*server, error) {
 	}
 	var legacy http.Handler
 	var legacySpace *httpapi.Space
+	var legacyRecoveryBlocked bool
 	if strings.TrimSpace(cfg.devToken) != "" {
 		space, err := httpapi.NewSpace(dir, cfg.devToken, cfg.provider)
-		if err != nil {
+		switch {
+		case errors.Is(err, httpapi.ErrPendingDeleteWithoutTasks):
+			// This root's private writes are unsafe. Independent account directories
+			// can still be served; no legacy worker or app-token signer exists.
+			log.Print("development space unavailable: pending role deletion requires healthy task storage; restore it and restart")
+			legacyRecoveryBlocked = true
+		case err != nil:
 			return nil, err
+		default:
+			legacy, legacySpace = space.Handler, space
 		}
-		legacy, legacySpace = space.Handler, space
 	}
 	household, private, err := httpapi.NewHousehold(httpapi.HouseholdConfig{
-		Dir: dir, Accounts: accounts, Provider: cfg.provider, Legacy: legacy, DevToken: cfg.devToken,
+		Gmail: cfg.gmail, Dir: dir, Now: now, Accounts: accounts, Provider: cfg.provider, Legacy: legacy, DevToken: cfg.devToken, LegacyRecoveryBlocked: legacyRecoveryBlocked,
 	})
 	if err != nil {
 		return nil, err
@@ -187,7 +202,8 @@ func newServer(cfg serverConfig) (*server, error) {
 	}
 	root := http.NewServeMux()
 	root.Handle("/", httpapi.NewHandler())
-	root.Handle("/api/auth/", httpapi.NewAuthAPI(accounts))
+	root.Handle("/api/auth/", household.AuthAPI())
+	root.HandleFunc("GET /oauth/gmail/callback", household.GmailCallback)
 	root.Handle("/api/", private)
 	return &server{handler: root, household: household, legacySpace: legacySpace, tls: cfg.tls}, nil
 }

@@ -143,7 +143,10 @@ func TestFailedDeleteKeepsAnotherRolesTaskProgress(t *testing.T) {
 	stopTaskAPI(t, f.tasks)
 
 	f.tasks.mu.Lock()
-	rows := slices.Clone(f.tasks.tasks)
+	rows, e := readRows[storedTask](f.tasks, "kind='task' ORDER BY seq")
+	if e != nil {
+		t.Fatal(e)
+	}
 	f.tasks.mu.Unlock()
 	leaf := slices.IndexFunc(rows, func(row storedTask) bool { return row.BotID == "leaf" && row.ID == "leaf-task" })
 	if leaf < 0 || rows[leaf].Status != "completed" {
@@ -262,7 +265,7 @@ func TestFailedDeleteKeepsAnotherRolesSettledReply(t *testing.T) {
 
 func readOrEmpty(t *testing.T, path string) string {
 	t.Helper()
-	raw, err := os.ReadFile(path)
+	raw, err := diskRecords(path)
 	if err != nil {
 		t.Fatal(err)
 	}

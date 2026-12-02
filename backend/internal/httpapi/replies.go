@@ -2,12 +2,12 @@ package httpapi
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
-	"slices"
 	"strings"
 	"unicode/utf8"
 
@@ -40,16 +40,17 @@ func optionalRunID(fields map[string]json.RawMessage, runID string) bool {
 
 // replyPlan is the result of the shared precondition stage of both reply variants.
 type replyPlan struct {
-	bot         Bot
-	messageID   string
-	sessionID   string
-	key         [2]string
-	alreadyDone bool
-	message     Message
-	context     []model.Message
-	ctx         context.Context
-	cancel      context.CancelFunc
-	active      *activeReply
+	bot          Bot
+	messageID    string
+	sessionID    string
+	key          [2]string
+	alreadyDone  bool
+	message      Message
+	context      []model.Message
+	ctx          context.Context
+	cancel       context.CancelFunc
+	active       *activeReply
+	autoRevision int64
 }
 
 // planReply validates one reply request and marks the message as running. Every failure is
@@ -92,31 +93,30 @@ func (s *chatStore) planReply(w http.ResponseWriter, r *http.Request) (*replyPla
 			key: [2]string{bot.ID, sessionID}}
 		s.mu.Lock()
 		defer s.mu.Unlock()
+		if s.closing {
+			apiError(w, 503, "shutting_down")
+			return
+		}
 		if !s.hasSessionLocked(bot.ID, sessionID) {
 			apiError(w, 404, "session_not_found")
 			return
 		}
-		index, latest := -1, -1
-		for i, m := range s.messages {
-			if m.BotID == bot.ID && m.SessionID == sessionID {
-				latest = i
-				if m.ID == input.MessageID {
-					index = i
-				}
-			}
-		}
-		if index < 0 {
-			apiError(w, 404, "message_not_found")
+		message, ok := s.message(w, bot.ID, sessionID, input.MessageID)
+		if !ok {
 			return
 		}
-		message := s.messages[index]
 		if !input.Regenerate && message.ReplyStatus == "completed" {
 			p.alreadyDone = true
 			p.message = message
 			plan = p
 			return
 		}
-		if s.generating[p.key] || index != latest {
+		history, e := scopedPage[Message](s.rowStore, "message", bot.ID, sessionID, "", 20)
+		if e != nil || len(history) == 0 {
+			apiError(w, 500, "storage_failed")
+			return
+		}
+		if s.generating[p.key] || history[len(history)-1].ID != input.MessageID {
 			apiError(w, 409, "reply_in_progress_or_not_latest")
 			return
 		}
@@ -126,28 +126,33 @@ func (s *chatStore) planReply(w http.ResponseWriter, r *http.Request) (*replyPla
 			apiError(w, 409, "explicit_retry_required")
 			return
 		}
-		next := slices.Clone(s.messages)
-		next[index].ReplyStatus = "running"
-		if input.Regenerate {
-			// The stored reply must not become assistant context for the run that replaces it.
-			next[index].Reply = ""
-		}
-		sessions := touchSession(s.sessions, bot.ID, sessionID, next[index].CreatedAt)
-		if err := s.commit(sessions, next); err != nil {
+		memory, e := s.memoryContext(bot.ID)
+		if e != nil {
 			apiError(w, 500, "storage_failed")
 			return
 		}
-		s.generating[p.key] = true
-		// Limit to the last 20 turns of this session, not the last 20 global records.
-		history := make([]Message, 0, 20)
-		for i := index; i >= 0 && len(history) < 20; i-- {
-			if next[i].BotID == bot.ID && next[i].SessionID == sessionID {
-				history = append(history, next[i])
+		next := message
+		next.ReplyStatus = "running"
+		if input.Regenerate {
+			next.Reply = ""
+		}
+		history[len(history)-1] = next
+		if e = s.writeTurn(bot.ID, sessionID, next.CreatedAt, func(tx *sql.Tx) error { return putRow(tx, "message", next) }); e != nil {
+			apiError(w, 500, "storage_failed")
+			return
+		}
+		if candidate := s.autoArmed[p.key]; candidate.id == message.ID {
+			delete(s.autoArmed, p.key)
+			if !input.Retry && !input.Regenerate && message.ReplyStatus == "" {
+				p.autoRevision = candidate.revision
 			}
 		}
-		contextMessages := append(rolePrompt(bot.Instructions), s.extras.memoryContext(bot.ID)...)
-		for i := len(history) - 1; i >= 0; i-- {
-			m := history[i]
+		if input.Regenerate {
+			s.cancelAutoMemoryLocked(bot.ID, sessionID, message.ID, "")
+		}
+		s.generating[p.key] = true
+		contextMessages := append(rolePrompt(bot.Instructions), memory...)
+		for _, m := range history {
 			contextMessages = append(contextMessages, model.Message{Role: "user", Content: m.Content})
 			if m.ReplyStatus == "completed" {
 				contextMessages = append(contextMessages, model.Message{Role: "assistant", Content: m.Reply})
@@ -155,6 +160,7 @@ func (s *chatStore) planReply(w http.ResponseWriter, r *http.Request) (*replyPla
 		}
 		ctx, cancel := context.WithTimeout(r.Context(), model.DefaultCompletionTimeout)
 		active := &activeReply{messageID: input.MessageID, runID: input.RunID, cancel: cancel}
+		s.workersDone.Add(1)
 		s.active[p.key] = active
 		p.message, p.context = message, contextMessages
 		p.ctx, p.cancel, p.active = ctx, cancel, active
@@ -176,6 +182,7 @@ func (s *chatStore) planReply(w http.ResponseWriter, r *http.Request) (*replyPla
 // later cancelReply can only see "no active generation". It returns the stored snapshot and
 // one of "completed", "interrupted", "failed" or "storage_failed".
 func (s *chatStore) settleReply(plan *replyPlan, result, partial string, callErr error) (Message, string) {
+	defer s.workersDone.Done()
 	defer plan.cancel()
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -186,36 +193,35 @@ func (s *chatStore) settleReply(plan *replyPlan, result, partial string, callErr
 		delete(s.active, plan.key)
 	}
 	delete(s.generating, plan.key)
-	index := s.locate(plan.bot.ID, plan.sessionID, plan.messageID)
-	if index < 0 {
-		return Message{}, "failed"
-	}
-	next := slices.Clone(s.messages)
+	next := plan.message
 	outcome := "completed"
 	switch {
 	case wasCancelled:
 		// Keep whatever already reached the user instead of discarding a partial answer.
-		next[index].ReplyStatus = "interrupted"
+		next.ReplyStatus = "interrupted"
 		if strings.TrimSpace(partial) != "" {
-			next[index].Reply = partial
+			next.Reply = partial
 		} else {
-			next[index].Reply = ""
+			next.Reply = ""
 		}
 		outcome = "interrupted"
 	case callErr == nil && validReplyText(result):
-		next[index].Reply = result
-		next[index].ReplyStatus = "completed"
+		next.Reply = result
+		next.ReplyStatus = "completed"
 	default:
-		next[index].Reply = ""
-		next[index].ReplyStatus = "failed"
+		next.Reply = ""
+		next.ReplyStatus = "failed"
 		outcome = "failed"
 	}
-	if err := s.commit(s.sessions, next); err != nil {
-		// Keep a visible uncertain state. An explicit retry may incur another model call.
-		s.messages[index].ReplyStatus = "interrupted"
-		return s.messages[index], "storage_failed"
+	if err := putRow(s, "message", next); err != nil {
+		m := plan.message
+		m.ReplyStatus = "interrupted"
+		return m, "storage_failed"
 	}
-	return s.messages[index], outcome
+	if outcome == "completed" {
+		s.startAutoMemoryLocked(plan, next)
+	}
+	return next, outcome
 }
 
 func (s *chatStore) reply(w http.ResponseWriter, r *http.Request) {
@@ -316,9 +322,8 @@ func (s *chatStore) cancelReply(w http.ResponseWriter, r *http.Request) {
 	}
 	s.mu.Lock()
 	key := [2]string{bot.ID, sessionID}
-	if s.locate(bot.ID, sessionID, input.MessageID) < 0 {
+	if _, ok := s.message(w, bot.ID, sessionID, input.MessageID); !ok {
 		s.mu.Unlock()
-		apiError(w, 404, "message_not_found")
 		return
 	}
 	cancelled := false
@@ -328,6 +333,9 @@ func (s *chatStore) cancelReply(w http.ResponseWriter, r *http.Request) {
 		(input.RunID == "" || active.runID == input.RunID) {
 		active.cancelled = true
 		active.cancel()
+		cancelled = true
+	}
+	if s.cancelAutoMemoryLocked(bot.ID, sessionID, input.MessageID, input.RunID) {
 		cancelled = true
 	}
 	s.mu.Unlock()
