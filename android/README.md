@@ -55,6 +55,10 @@ python3 app/src/test/verify-ui-mode.py
 
 APK：`app/build/outputs/apk/debug/app-debug.apk`（Release 未签名包位于 `app/build/outputs/apk/release/app-release-unsigned.apk`）。
 Lint 仍有仓库既有警告（依赖、target SDK、图标、备份规则等），第三方 lifecycle Lint 检查因 API 不兼容而跳过。
+
+### CI 测试包（GitHub Actions）
+推送到 main 或手动运行 `CI` 工作流（`.github/workflows/ci.yml`）后，依次跑后端 build/vet/race 测试、安卓单测、Debug/Release 构建、Lint 和 `python3 app/src/test/verify-ui-mode.py` 打包清单校验；全部通过才会产出 `abu-debug-apk` 构件，下载解压即得到可直接安装的 `app-debug.apk`。Release 仅作构建门槛，不上传未签名包。
+
 家庭账号入口与隔离切片已完成 Ktor `MockEngine` 单测、状态/隔离单测、Debug/Release 构建、Lint 与 Manifest 校验，并在指定设备 `192.168.2.138:5556`（Android 16 / API 36）使用 Debug 构建对接真实 Go 后端通过双账号注册/登录、私有机器人、真实模型回复、进程重启恢复、换号隔离及深浅双主题键盘/提示验收；正式版（Release）对接家庭正式受信 HTTPS 证书环境的实机联调尚未实测。
 
 ## 本机开发连接
