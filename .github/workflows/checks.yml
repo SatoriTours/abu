@@ -39,6 +39,35 @@ jobs:
           go vet ./...
           go test -race -timeout 20m ./...
 
+      - name: 构建 Linux amd64 后端服务
+        working-directory: backend
+        run: |
+          set -euo pipefail
+          OUT_DIR="${RUNNER_TEMP}/abu-backend"
+          mkdir -p "$OUT_DIR"
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 GOAMD64=v1 \
+            go build -mod=readonly -trimpath -o "$OUT_DIR/abu-linux-amd64" ./cmd/abu
+          cd "$OUT_DIR"
+          sha256sum abu-linux-amd64 > SHA256SUMS
+          sha256sum -c SHA256SUMS
+          FILE_INFO="$(LC_ALL=C file -b abu-linux-amd64)"
+          echo "产物信息：$FILE_INFO"
+          case "$FILE_INFO" in
+            "ELF 64-bit LSB executable, x86-64"*"statically linked"*)
+              echo "静态 ELF 检查通过：x86-64 / statically linked" ;;
+            *)
+              echo "后端产物不是 x86-64 静态 ELF：$FILE_INFO" >&2
+              exit 1 ;;
+          esac
+
+      - name: 上传 Linux amd64 后端服务
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: abu-backend-linux-amd64
+          path: ${{ runner.temp }}/abu-backend
+          if-no-files-found: error
+          retention-days: 14
+
       - name: 安装 JDK 21
         uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:

@@ -97,16 +97,31 @@ Lint 仍有仓库既有警告（依赖、target SDK、图标、备份规则等�
    Tag 发布复用本流程时 ref 是 Tag，这两个 job 不会执行。
 
 4. `publish-test-apk`（同样只在 push 到 refs/heads/main 且上游成功时运行）：
-   下载本次 run 的 `abu-debug-apk`，确认是非空的 `local.abu.debug` 测试包后，投到固定**公共预发行**
+   下载本次 run 的 `abu-debug-apk` 与 `abu-backend-linux-amd64` 两个 Actions 工件（同一 run），
+   分别严格校验 Debug 测试包和后端 ELF/`SHA256SUMS` 后，一起投到固定**公共预发行**
    `android-test`（标题「Abu 测试版」，永久预发布、不占 latest）。资产名包含 run 与提交：
-   `Abu-test-debug-run<run id>-a<attempt>-<sha12>.apk`。**首发**用一次
-   `gh release create android-test <APK> --repo … --target <本次 SHA> --prerelease --latest=false`
+   `Abu-test-debug-run<run id>-a<attempt>-<sha12>.apk` 与
+   `Abu-test-backend-linux-amd64-run<run id>-a<attempt>-<sha12>.tar.gz`（只含 `abu-linux-amd64` 与 `SHA256SUMS`）。**首发**用一次
+   `gh release create android-test <APK> <tar.gz> --repo … --target <本次 SHA> --prerelease --latest=false`
    同时创建发行、附带资产并发布（GitHub 侧内部先建草稿再发布），因此不依赖“创建后重新读到草稿”——
    Actions token 按 tag 或列表立即读取刚建的草稿可能看不到（真实 CI 曾因此失败）。
    **已存在的预发行**只追加不可覆盖的版本化资产（同名资产内容一致才跳过），上传成功后才把说明里的
-   下载链接换成最新资产；旧资产保留不删，上传失败则说明继续指向上一次的可用链接。
+   下载链接（顶部两条：APK 与后端归档）换成本次资产；任一件上传失败都不改说明，继续指向上一次的可用链接。
+   **只保留最新一对资产**：两件都上传成功且说明已更新之后，脚本会重读公开的 `android-test` 逐项核对：
+   公开发行 id 必须等于本次上传/编辑用的 `release.id`；`draft` 必须显式为 `false`、
+   `prerelease` 必须显式为 `true`（字段缺失也算不符）；说明**顶部两条链接**必须逐字符等于
+   `[下载最新测试 APK](https://github.com/…/releases/download/android-test/<资产名>)`（与生成说明同一来源）；
+   两件资产各自同名且唯一，且 `state=uploaded`、`size` 精确一致、`digest` 等于 `sha256:<对应本地文件 sha256>`。
+   任一字段缺失或不符、id 变了、说明仍是旧的，都保留旧包并非零退出（可幂等重跑）。
+   核对通过后才用这份已验证的资产列表（不再重查同列表）删除命名符合上述两种格式、且 run/attempt 严格早于本次的旧资产
+   （旧 APK-only 组也会被替换）；当前一对、更高并行构建、未知命名、其它 Release/Tag 一律不动。不使用 `--clobber`。
+   首次发布没有旧资产时无需清扫；本渠道的 Releases 资产与 Actions 工件是两份独立产物（工件仍各自保留），
+   清理只作用于 `android-test` 内的本渠道资产，不涉及 `commit-build` 与正式发行。
    若能看到同名草稿（例如上次中断留下的）会补传资产并发布；创建报错且本 token 看不到可恢复的预发行时
    明确失败，不假装成功。可下载：`gh release download android-test`。
+   下载与校验：`gh release download android-test` 会同时取到 APK 与 `*.tar.gz`；APK 直接安装；
+   后端归档 `tar -xzf` 后得到 `abu-linux-amd64` 与 `SHA256SUMS`，
+   先 `sha256sum -c SHA256SUMS` 再 `chmod +x abu-linux-amd64` 才能运行（见 `docs/backend-build.md`）。
    投递前会读一次 main HEAD：只有本次提交仍是 main 时才更新入口，旧 run 重跑不会覆盖更新的测试入口；
    若同名 `android-test` 不是预发行，或 Tag 已存在却指向别的提交，直接失败，不覆盖、不移动已有 ref。
    该 job 不读任何签名秘密，也不看 `ABU_COMMIT_CHANNEL_ENABLED`。

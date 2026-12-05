@@ -1,0 +1,58 @@
+# 后端服务构建产物（CI Artifacts）
+
+`CI`（`.github/workflows/checks.yml`）在 `go build / vet / test -race` 通过后，用固定参数
+交叉构建 Linux amd64 服务，并在同一个只读 job 里上传成独立 Artifact。它只是**构建产物**，不等于已部署或已安装的服务。
+
+## 产出
+- Artifact 名：`abu-backend-linux-amd64`
+- 内容：`abu-linux-amd64`（静态链接的 ELF 64-bit x86-64 可执行文件）与 `SHA256SUMS`（只记录二进制文件名）
+- 构建参数：
+  `CGO_ENABLED=0 GOOS=linux GOARCH=amd64 GOAMD64=v1 go build -mod=readonly -trimpath -o <runner temp>/abu-linux-amd64 ./cmd/abu`
+- 触发：push 到 main、手动运行 `CI`，以及正式 Tag 复用只读检查（`checks.yml`）都会构建并上传该 Artifact；
+  它只留在 Actions，不进入任何 Release（`android-test` 与正式 `vX.Y.Z` 都不包含它）。
+- 保留期 14 天；Go 测试没过就不会产出该 Artifact（上传步骤在 build/vet/race 之后）。
+- 上传前用 runner 自带的 `file` 断言产物是 `ELF 64-bit LSB executable, x86-64 … statically linked`，
+  不符合就直接失败（不做 `|| true` 式容错），CI 日志会打印断言结果。
+- 只留在 Actions Artifact 里，不进入任何 Release。
+
+## 下载与校验
+```sh
+# 任选其一
+gh run download <run-id> --repo SatoriTours/abu --name abu-backend-linux-amd64 -D abu-backend-linux-amd64
+# 或网页：Actions → 具体 run → Artifacts → abu-backend-linux-amd64
+
+cd abu-backend-linux-amd64
+sha256sum -c SHA256SUMS
+chmod +x abu-linux-amd64
+ABU_DATA_DIR=/path/to/data ./abu-linux-amd64 -listen 127.0.0.1:8080
+```
+
+- `gh run download` 只给 `--name` 时会把文件解包到当前目录；这里用 `-D abu-backend-linux-amd64`
+  指定目录，后面的 `cd abu-backend-linux-amd64` 才成立（网页下载得到的也是同名文件夹）。
+- 只接受从 Actions Artifact 下载的文件；不要用其它来源的同名文件替换。
+- 需要 Linux x86-64（`GOAMD64=v1`）环境，其它架构不支持。
+- 运行前自行准备 `ABU_DATA_DIR` 与监听地址；模型、Gmail 等是**可选连接器**，不配置时服务仍会启动，
+  只是对应功能不可用。构建产物本身不含数据或私有配置。
+- 构建通过不等于已部署、已安装或已验收；部署与生产配置不在本文范围。
+
+## 也在测试预发行 android-test 里（与 APK 同一页）
+
+main push 的 CI 通过后，除 Actions Artifact 外，后端归档还会和 Debug APK 一起发布到固定公共预发行
+`android-test`（标题「Abu 测试版」）。两者来自**同一个 CI run**，文件名带 run/attempt/提交：
+
+- APK：`Abu-test-debug-run<run id>-a<attempt>-<sha12>.apk`
+- 后端：`Abu-test-backend-linux-amd64-run<run id>-a<attempt>-<sha12>.tar.gz`
+
+归档只用固定元数据打包含两件文件：`abu-linux-amd64` 与 `SHA256SUMS`；不含配置、源码或任何秘密，
+重试同一构件字节一致。该预发行只保留最新一对（更早的本渠道资产会在新一对验证通过后删除）；
+Actions Artifact 与 Releases 资产是两份独立产物，各自保留。
+
+```sh
+gh release download android-test --repo SatoriTours/abu --pattern "Abu-test-backend-linux-amd64-*.tar.gz"
+tar -xzf Abu-test-backend-linux-amd64-*.tar.gz
+sha256sum -c SHA256SUMS
+chmod +x abu-linux-amd64
+ABU_DATA_DIR=/path/to/data ./abu-linux-amd64 -listen 127.0.0.1:8080
+```
+
+同上：只接受从 Releases 下载的归档，先校验再运行；这是测试渠道，不是已部署服务。

@@ -102,7 +102,13 @@ class CiWorkflowTest(unittest.TestCase):
         self.assertIn("needs.test-and-package.result == 'success'", publish)
         self.assertIn("actions/download-artifact", publish)
         self.assertIn("name: abu-debug-apk", publish)
+        self.assertIn("name: abu-backend-linux-amd64", publish)
+        self.assertEqual(2, publish.count("uses: actions/download-artifact"))
+        self.assertNotIn("run-id:", publish)
+        self.assertIn("test -f dist-backend/abu-linux-amd64", publish)
+        self.assertIn("test -f dist-backend/SHA256SUMS", publish)
         self.assertIn("python3 scripts/ci_test_apk.py publish", publish)
+        self.assertIn("--backend-folder dist-backend", publish)
         self.assertIn("--run-id", publish)
         self.assertIn("--attempt", publish)
         self.assertNotIn("secrets.", publish)
@@ -162,6 +168,39 @@ class ChecksWorkflowTest(unittest.TestCase):
     def setUp(self):
         self.jobs = job_blocks(CHECKS)
 
+    def test_backend_artifact_is_built_after_go_tests_and_uploaded_separately(self):
+        checks_job = job_blocks(CHECKS)["test-and-package"]
+        self.assertIn("go build ./...", checks_job)
+        self.assertIn("go vet ./...", checks_job)
+        self.assertIn("go test -race", checks_job)
+        self.assertIn("CGO_ENABLED=0", checks_job)
+        self.assertIn("GOOS=linux", checks_job)
+        self.assertIn("GOARCH=amd64", checks_job)
+        self.assertIn("GOAMD64=v1", checks_job)
+        self.assertIn("-mod=readonly", checks_job)
+        self.assertIn("-trimpath", checks_job)
+        self.assertIn("./cmd/abu", checks_job)
+        self.assertIn("abu-backend", checks_job)
+        self.assertIn("SHA256SUMS", checks_job)
+        self.assertIn("name: abu-backend-linux-amd64", checks_job)
+        self.assertIn("if-no-files-found: error", checks_job)
+        self.assertIn("retention-days", checks_job)
+        # race 门禁必须保留真实 CGO，只有交叉构建才关掉 CGO
+        self.assertEqual(1, checks_job.count("CGO_ENABLED=0"))
+        race_step = checks_job.split("go test -race")[0].rsplit("- name:", 1)[-1]
+        self.assertNotIn("CGO_ENABLED", race_step)
+        # 产物检查必须明确断言，不用 || true 假装检查
+        self.assertNotIn("file abu-linux-amd64 || true", checks_job)
+        self.assertIn("ELF 64-bit LSB executable, x86-64", checks_job)
+        self.assertIn("statically linked", checks_job)
+        # 顺序：Go 测试 -> Linux 构建 -> 上传后端工件
+        self.assertLess(checks_job.index("go test -race"), checks_job.index("CGO_ENABLED=0"))
+        self.assertLess(checks_job.index("CGO_ENABLED=0"), checks_job.index("name: abu-backend-linux-amd64"))
+        # 只读、无 secrets，后端工件不进测试预发行也不进正式发布
+        self.assertNotIn("contents: write", CHECKS)
+        self.assertNotIn("secrets.", CHECKS)
+        self.assertEqual(1, CI.count("name: abu-backend-linux-amd64"))
+        self.assertEqual(1, CHECKS.count("name: abu-backend-linux-amd64"))
     def test_only_reusable_and_read_only(self):
         triggers = top_level(CHECKS)["on"]
         self.assertIn("workflow_call:", triggers)

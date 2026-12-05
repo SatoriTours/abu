@@ -19,11 +19,11 @@ jobs:
     with:
       upload_debug_artifact: 'true'
 
-  # 测试 APK 渠道：把本次 main push CI 已验证的 Debug 包投到固定公共预发行 android-test。
+  # 联合测试渠道：把本次 main push CI 已验证的 Debug APK 与后端包投到 android-test。
   # 只读上游测试产物，不用任何签名材料，也不看 ABU_COMMIT_CHANNEL_ENABLED；与正式 vX.Y.Z
   # 和签名 commit-build 渠道分开。本文件只由 main push 或手动触发，Tag 发布改用 checks.yml。
   publish-test-apk:
-    name: 发布测试 APK 预发行
+    name: 发布 Android 与 Go 测试包
     needs: test-and-package
     if: github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.test-and-package.result == 'success'
     runs-on: ubuntu-latest
@@ -43,14 +43,23 @@ jobs:
           name: abu-debug-apk
           path: dist
 
-      - name: 投递到固定测试预发行
+      - name: 下载本次已验证的后端 linux-amd64 产物
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          name: abu-backend-linux-amd64
+          path: dist-backend
+
+      - name: 投递 APK 与后端到固定测试预发行
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           test -f dist/app-debug.apk
+          test -f dist-backend/abu-linux-amd64
+          test -f dist-backend/SHA256SUMS
           python3 scripts/ci_test_apk.py publish \
             --folder dist \
+            --backend-folder dist-backend \
             --repository "$GITHUB_REPOSITORY" \
             --run-id "$GITHUB_RUN_ID" \
             --attempt "$GITHUB_RUN_ATTEMPT" \
