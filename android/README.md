@@ -100,8 +100,8 @@ Lint 仍有仓库既有警告（依赖、target SDK、图标、备份规则等�
    下载本次 run 的 `abu-debug-apk` 与 `abu-backend-linux-amd64` 两个 Actions 工件（同一 run），
    分别严格校验 Debug 测试包和后端 ELF/`SHA256SUMS` 后，一起投到固定**公共预发行**
    `android-test`（标题「Abu 测试版」，永久预发布、不占 latest）。资产名包含 run 与提交：
-   `Abu-test-debug-run<run id>-a<attempt>-<sha12>.apk` 与
-   `Abu-test-backend-linux-amd64-run<run id>-a<attempt>-<sha12>.tar.gz`（只含 `abu-linux-amd64` 与 `SHA256SUMS`）。**首发**用一次
+   `Abu-Android-Test-b<run_number>-r<attempt>.apk`（b 是 CI 构建号，不是 App 版本号）与
+   `Abu-Server-Linux-x86_64-Test-b<run_number>-r<attempt>.tar.gz`（只含 `abu-linux-amd64` 与 `SHA256SUMS`）。**首发**用一次
    `gh release create android-test <APK> <tar.gz> --repo … --target <本次 SHA> --prerelease --latest=false`
    同时创建发行、附带资产并发布（GitHub 侧内部先建草稿再发布），因此不依赖“创建后重新读到草稿”——
    Actions token 按 tag 或列表立即读取刚建的草稿可能看不到（真实 CI 曾因此失败）。
@@ -122,6 +122,8 @@ Lint 仍有仓库既有警告（依赖、target SDK、图标、备份规则等�
    下载与校验：`gh release download android-test` 会同时取到 APK 与 `*.tar.gz`；APK 直接安装；
    后端归档 `tar -xzf` 后得到 `abu-linux-amd64` 与 `SHA256SUMS`，
    先 `sha256sum -c SHA256SUMS` 再 `chmod +x abu-linux-amd64` 才能运行（见 `docs/backend-build.md`）。
+   说明页顶部两条即这两个文件的下载按钮；下面「本次更新」「文件说明」「构建记录」写清改动范围、每个文件用途和构建号/源码链接。
+   改动摘要把旧说明里的源提交当作上一个成功版本，与本次提交做 `gh api compare`；查不到就回退到完整比较链接，不影响发布。
    投递前会读一次 main HEAD：只有本次提交仍是 main 时才更新入口，旧 run 重跑不会覆盖更新的测试入口；
    若同名 `android-test` 不是预发行，或 Tag 已存在却指向别的提交，直接失败，不覆盖、不移动已有 ref。
    该 job 不读任何签名秘密，也不看 `ABU_COMMIT_CHANNEL_ENABLED`。

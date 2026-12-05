@@ -109,6 +109,8 @@ class CiWorkflowTest(unittest.TestCase):
         self.assertIn("test -f dist-backend/SHA256SUMS", publish)
         self.assertIn("python3 scripts/ci_test_apk.py publish", publish)
         self.assertIn("--backend-folder dist-backend", publish)
+        self.assertIn("--build-number", publish)
+        self.assertIn("$GITHUB_RUN_NUMBER", publish)
         self.assertIn("--run-id", publish)
         self.assertIn("--attempt", publish)
         self.assertNotIn("secrets.", publish)

@@ -63,6 +63,7 @@ jobs:
             --repository "$GITHUB_REPOSITORY" \
             --run-id "$GITHUB_RUN_ID" \
             --attempt "$GITHUB_RUN_ATTEMPT" \
+            --build-number "$GITHUB_RUN_NUMBER" \
             --sha "$GITHUB_SHA"
 
   # 提交构建版：默认关闭。只有仓库变量 ABU_COMMIT_CHANNEL_ENABLED == 'true' 且是普通 main push 时才签名，

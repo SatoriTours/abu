@@ -38,17 +38,19 @@ ABU_DATA_DIR=/path/to/data ./abu-linux-amd64 -listen 127.0.0.1:8080
 ## 也在测试预发行 android-test 里（与 APK 同一页）
 
 main push 的 CI 通过后，除 Actions Artifact 外，后端归档还会和 Debug APK 一起发布到固定公共预发行
-`android-test`（标题「Abu 测试版」）。两者来自**同一个 CI run**，文件名带 run/attempt/提交：
+`android-test`（标题「Abu 测试版」）。两者来自**同一个 CI run**，文件名只用构建号与尝试次数：
 
-- APK：`Abu-test-debug-run<run id>-a<attempt>-<sha12>.apk`
-- 后端：`Abu-test-backend-linux-amd64-run<run id>-a<attempt>-<sha12>.tar.gz`
+- APK：`Abu-Android-Test-b<GITHUB_RUN_NUMBER>-r<attempt>.apk`
+- 后端：`Abu-Server-Linux-x86_64-Test-b<GITHUB_RUN_NUMBER>-r<attempt>.tar.gz`
+
+这里的 `b` 是 CI 构建号，不是 App 语义版本；长提交 SHA、Actions run 和改动摘要写在发行说明里。
 
 归档只用固定元数据打包含两件文件：`abu-linux-amd64` 与 `SHA256SUMS`；不含配置、源码或任何秘密，
 重试同一构件字节一致。该预发行只保留最新一对（更早的本渠道资产会在新一对验证通过后删除）；
 Actions Artifact 与 Releases 资产是两份独立产物，各自保留。
 
 ```sh
-gh release download android-test --repo SatoriTours/abu --pattern "Abu-test-backend-linux-amd64-*.tar.gz"
+gh release download android-test --repo SatoriTours/abu --pattern "Abu-Server-Linux-x86_64-Test-*.tar.gz"
 tar -xzf Abu-test-backend-linux-amd64-*.tar.gz
 sha256sum -c SHA256SUMS
 chmod +x abu-linux-amd64

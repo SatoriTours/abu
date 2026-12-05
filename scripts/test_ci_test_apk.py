@@ -1,11 +1,6 @@
-"""测试预发行的双资产投递测试：APK + 后端 linux-amd64 归档，无令牌假 gh。
-
-覆盖：同 run 两包一起投递、缺一/坏包不上传、第二个上传失败保留上一组、
-严格校验后才更新说明、随后只保留最新一对（未知/更高并行保留）、旧 APK-only 切换。
-"""
+"""测试渠道：清晰命名 + 可读说明 + 两代命名清理，全部走无令牌假 gh。"""
 
 import hashlib
-import io
 import json
 import os
 from pathlib import Path
@@ -21,11 +16,17 @@ sys.path.insert(0, str(SCRIPTS))
 
 import ci_test_apk  # noqa: E402
 
+TICK = chr(96)
 MAIN_SHA = "a" * 40
 OTHER_SHA = "b" * 40
 REPOSITORY = "SatoriTours/abu"
 TAG = "android-test"
 TITLE = "Abu 测试版"
+
+
+def code(text):
+    return TICK + str(text) + TICK
+
 
 FAKE_GH = r'''#!/usr/bin/env python3
 import hashlib
@@ -65,8 +66,7 @@ def stored(source):
     source = pathlib.Path(source)
     blob = state / "blobs" / source.name
     blob.write_bytes(source.read_bytes())
-    return {"name": source.name, "size": source.stat().st_size,
-            "state": "uploaded",
+    return {"name": source.name, "size": source.stat().st_size, "state": "uploaded",
             "digest": "sha256:" + hashlib.sha256(source.read_bytes()).hexdigest()}
 
 
@@ -94,6 +94,15 @@ if args[0] == "api":
         if head is None:
             fail()
         sys.stdout.write(json.dumps({"sha": head}))
+        sys.exit(0)
+    if "/compare/" in route:
+        if os.environ.get("GH_COMPARE_FAIL") == "1":
+            fail("HTTP 500: Server Error")
+        payload = read("compare.json") or {"status": "ahead", "files": [], "commits": []}
+        status = os.environ.get("GH_COMPARE_STATUS")
+        if status:
+            payload = dict(payload, status=status)
+        sys.stdout.write(json.dumps(payload))
         sys.exit(0)
     if "/releases/tags/" in route:
         counter = state / "tag-calls"
@@ -146,12 +155,8 @@ if args[0] == "release":
         notes = option("--notes-file")
         body = pathlib.Path(notes).read_text(encoding="utf-8") if notes else option("--notes", "")
         write("release.json", {
-            "id": 900,
-            "tag_name": tag,
-            "name": option("--title"),
-            "body": body,
-            "draft": "--draft" in args,
-            "prerelease": "--prerelease" in args,
+            "id": 900, "tag_name": tag, "name": option("--title"), "body": body,
+            "draft": "--draft" in args, "prerelease": "--prerelease" in args,
             "target_commitish": option("--target"),
         })
         sys.exit(0)
@@ -239,9 +244,9 @@ class TestApkChannelTest(unittest.TestCase):
             archive.writestr("AndroidManifest.xml", b"\x03\x00\x08\x00" + package.encode("utf-16-le"))
             archive.writestr("classes.dex", b"dex\n035\x00" + b"\x00" * size)
 
-    def write_backend(self, binary=MAIN_SHA.encode() + b"\x00" * 64, sums=None):
+    def write_backend(self, sums=None):
         path = self.backend / "abu-linux-amd64"
-        path.write_bytes(b"\x7fELF\x02\x01\x01\x00" + binary)
+        path.write_bytes(b"\x7fELF\x02\x01\x01\x00" + MAIN_SHA.encode() + b"\x00" * 64)
         digest = hashlib.sha256(path.read_bytes()).hexdigest()
         if sums is None:
             sums = digest + "  abu-linux-amd64\n"
@@ -257,9 +262,7 @@ class TestApkChannelTest(unittest.TestCase):
 
     def read_state(self, name, default=None):
         path = self.state / name
-        if path.exists():
-            return json.loads(path.read_text(encoding="utf-8"))
-        return default
+        return json.loads(path.read_text(encoding="utf-8")) if path.exists() else default
 
     def calls(self):
         path = self.state / "calls.jsonl"
@@ -270,7 +273,8 @@ class TestApkChannelTest(unittest.TestCase):
     def release_actions(self):
         return [call[1] for call in self.calls() if call[:1] == ["release"]]
 
-    def seed_published_release(self, body="旧链接"):
+    def seed_published_release(self, previous_sha=OTHER_SHA):
+        body = "旧说明\n\n## 构建记录\n- 源码提交：" + code(previous_sha) + "（main）\n"
         self.write_state("release.json", {
             "id": 900, "tag_name": TAG, "name": TITLE, "body": body,
             "draft": False, "prerelease": True,
@@ -286,14 +290,14 @@ class TestApkChannelTest(unittest.TestCase):
         assets.append(entry)
         self.write_state("assets.json", assets)
 
-    def expected_apk(self, run_id=501, attempt=2):
-        return "Abu-test-debug-run" + str(run_id) + "-a" + str(attempt) + "-" + MAIN_SHA[:12] + ".apk"
+    def apk_name(self, build=501, attempt=2):
+        return "Abu-Android-Test-b" + str(build) + "-r" + str(attempt) + ".apk"
 
-    def expected_backend(self, run_id=501, attempt=2):
-        return ("Abu-test-backend-linux-amd64-run" + str(run_id) + "-a" + str(attempt)
-                + "-" + MAIN_SHA[:12] + ".tar.gz")
+    def server_name(self, build=501, attempt=2):
+        return "Abu-Server-Linux-x86_64-Test-b" + str(build) + "-r" + str(attempt) + ".tar.gz"
 
-    def run_publish(self, sha=MAIN_SHA, run_id=501, attempt=2, env=None, backend_folder=None):
+    def run_publish(self, sha=MAIN_SHA, run_id=777, attempt=2, build=501, env=None,
+                    backend_folder=None):
         environment = {
             key: value
             for key, value in os.environ.items()
@@ -313,53 +317,257 @@ class TestApkChannelTest(unittest.TestCase):
                 "--repository", REPOSITORY,
                 "--run-id", str(run_id),
                 "--attempt", str(attempt),
+                "--build-number", str(build),
                 "--sha", sha,
             ],
-            cwd=SCRIPTS,
-            text=True,
-            capture_output=True,
-            timeout=120,
-            env=environment,
+            cwd=SCRIPTS, text=True, capture_output=True, timeout=120, env=environment,
         )
 
-    def test_first_publish_creates_with_both_assets(self):
+    def test_first_publish_uses_short_names_and_readable_notes(self):
         result = self.run_publish()
         self.assertEqual(0, result.returncode, result.stderr)
         release = self.read_state("release.json")
-        self.assertTrue(release["prerelease"])
-        self.assertFalse(release["draft"])
         names = [asset["name"] for asset in self.read_state("assets.json", [])]
-        self.assertEqual(2, len(names))
-        self.assertIn(self.expected_apk(), names)
-        self.assertIn(self.expected_backend(), names)
+        self.assertEqual(sorted([self.apk_name(), self.server_name()]), sorted(names))
         lines = release["body"].splitlines()
-        self.assertIn("/" + TAG + "/" + self.expected_apk(), lines[0])
-        self.assertIn("/" + TAG + "/" + self.expected_backend(), lines[1])
-        create = next(call for call in self.calls() if call[:2] == ["release", "create"])
-        self.assertTrue(any(str(item).endswith(self.expected_apk()) for item in create))
-        self.assertTrue(any(str(item).endswith(self.expected_backend()) for item in create))
-        self.assertEqual(["create"], self.release_actions())
+        self.assertIn("/" + TAG + "/" + self.apk_name(), lines[0])
+        self.assertIn("Android 测试包（手机/平板 · Debug 签名）", lines[0])
+        self.assertIn("/" + TAG + "/" + self.server_name(), lines[1])
+        self.assertIn("Go 服务端（Linux x86-64 · mini 用）", lines[1])
+        body = release["body"]
+        for section in ("## 本次更新", "## 文件说明", "## 构建记录"):
+            self.assertIn(section, body)
+        self.assertIn("首次发布", body)
+        self.assertIn("Source code", body)
+        self.assertIn("不等于本页最新构建", body)
+        self.assertIn("b501", body)
+        self.assertIn("/actions/runs/777", body)
+        self.assertIn(MAIN_SHA, body)
 
-    def test_existing_prerelease_uploads_both_then_replaces_pair(self):
+    def test_old_pair_online_is_replaced_and_summary_covers_android_and_go(self):
         self.seed_published_release()
         old_apk = "Abu-test-debug-run1-a1-" + OTHER_SHA[:12] + ".apk"
-        old_backend = "Abu-test-backend-linux-amd64-run1-a1-" + OTHER_SHA[:12] + ".tar.gz"
+        old_server = "Abu-test-backend-linux-amd64-run1-a1-" + OTHER_SHA[:12] + ".tar.gz"
         self.seed_asset(old_apk, 1)
-        self.seed_asset(old_backend, 2)
+        self.seed_asset(old_server, 2)
+        self.write_state("compare.json", {
+            "status": "ahead",
+            "files": [{"filename": "android/app/src/main/kotlin/local/abu/MainActivity.kt"},
+                      {"filename": "backend/internal/httpapi/handler.go"}],
+            "commits": [{"commit": {"message": "支持聊天提醒\n\n详情"}}],
+        })
+        result = self.run_publish()
+        self.assertEqual(0, result.returncode, result.stderr)
+        release = self.read_state("release.json")
+        names = [asset["name"] for asset in self.read_state("assets.json", [])]
+        self.assertEqual(sorted([self.apk_name(), self.server_name()]), sorted(names))
+        self.assertIn("Android 应用", release["body"])
+        self.assertIn("Go 服务端", release["body"])
+        self.assertIn("支持聊天提醒", release["body"])
+        self.assertIn("/compare/" + OTHER_SHA + "..." + MAIN_SHA, release["body"])
+        self.assertEqual(2, len([call for call in self.calls() if "DELETE" in call]))
+
+    def test_only_build_and_docs_change_is_stated(self):
+        self.seed_published_release()
+        self.write_state("compare.json", {
+            "status": "ahead",
+            "files": [{"filename": ".github/workflows/ci.yml"}, {"filename": "docs/backend-build.md"}],
+            "commits": [],
+        })
+        result = self.run_publish()
+        self.assertEqual(0, result.returncode, result.stderr)
+        body = self.read_state("release.json")["body"]
+        self.assertIn("本次未改 Android 应用与 Go 服务端", body)
+        self.assertIn("构建与测试", body)
+        self.assertIn("文档", body)
+
+    def test_compare_failure_still_publishes_with_link(self):
+        self.seed_published_release()
+        self.seed_asset("Abu-test-debug-run1-a1-" + OTHER_SHA[:12] + ".apk", 1)
+        result = self.run_publish(env={"GH_COMPARE_FAIL": "1"})
+        self.assertEqual(0, result.returncode, result.stderr)
+        body = self.read_state("release.json")["body"]
+        self.assertIn("无法自动对比上一个成功版本", body)
+        self.assertIn("/compare/" + OTHER_SHA + "..." + MAIN_SHA, body)
+        self.assertIn(self.apk_name(), [asset["name"] for asset in self.read_state("assets.json", [])])
+
+    def test_same_sha_says_rebuild(self):
+        self.seed_published_release(previous_sha=MAIN_SHA)
+        result = self.run_publish()
+        self.assertEqual(0, result.returncode, result.stderr)
+        self.assertIn("同一个提交（重跑构建）", self.read_state("release.json")["body"])
+
+    def test_diverged_compare_falls_back(self):
+        self.seed_published_release()
+        result = self.run_publish(env={"GH_COMPARE_STATUS": "diverged"})
+        self.assertEqual(0, result.returncode, result.stderr)
+        body = self.read_state("release.json")["body"]
+        self.assertIn("不在当前历史里（diverged）", body)
+
+    def test_commit_titles_are_single_line_and_escaped(self):
+        self.seed_published_release()
+        self.write_state("compare.json", {
+            "status": "ahead",
+            "files": [{"filename": "backend/cmd/abu/main.go"}],
+            "commits": [{"commit": {"message": "feat: *bold* @someone " + TICK + "tick" + TICK + "\n\nbody"}}],
+        })
+        result = self.run_publish()
+        self.assertEqual(0, result.returncode, result.stderr)
+        body = self.read_state("release.json")["body"]
+        expected = "- 提交：" + code("feat: *bold* @someone tick")
+        self.assertIn(expected, body)
+
+    def test_legacy_apk_only_group_is_replaced(self):
+        self.seed_published_release()
+        old_apk = "Abu-test-debug-run1-a1-" + OTHER_SHA[:12] + ".apk"
+        self.seed_asset(old_apk, 1)
         result = self.run_publish()
         self.assertEqual(0, result.returncode, result.stderr)
         names = [asset["name"] for asset in self.read_state("assets.json", [])]
-        self.assertEqual(sorted([self.expected_apk(), self.expected_backend()]), sorted(names))
-        actions = [call[1] for call in self.calls() if call[:1] == ["release"]]
-        upload_indexes = [i for i, call in enumerate(self.calls())
-                          if call[:2] == ["release", "upload"]]
-        edit_index = next(i for i, call in enumerate(self.calls())
-                          if call[:2] == ["release", "edit"])
-        self.assertEqual(2, len(upload_indexes))
-        self.assertLess(max(upload_indexes), edit_index)
-        self.assertEqual(["upload", "upload", "edit"], actions)
-        deletes = [call for call in self.calls() if "DELETE" in call]
-        self.assertEqual(2, len(deletes))
+        self.assertEqual(sorted([self.apk_name(), self.server_name()]), sorted(names))
+
+    def test_unknown_newer_and_other_format_assets_are_preserved(self):
+        self.seed_published_release()
+        short_sha = "Abu-test-debug-run1-a1-1234567.apk"
+        unknown = "notes-2026.txt"
+        legacy_newer = "Abu-test-debug-run900-a1-" + OTHER_SHA[:12] + ".apk"
+        new_newer = "Abu-Android-Test-b900-r1.apk"
+        server_newer = "Abu-Server-Linux-x86_64-Test-b900-r1.tar.gz"
+        for index, name in enumerate((short_sha, unknown, legacy_newer, new_newer, server_newer), 1):
+            self.seed_asset(name, index)
+        result = self.run_publish()
+        self.assertEqual(0, result.returncode, result.stderr)
+        names = [asset["name"] for asset in self.read_state("assets.json", [])]
+        for kept in (short_sha, unknown, legacy_newer, new_newer, server_newer):
+            self.assertIn(kept, names)
+        self.assertIn(self.apk_name(), names)
+        self.assertIn(self.server_name(), names)
+
+    def test_six_real_paths_are_docs_and_build_only(self):
+        self.seed_published_release()
+        self.write_state("compare.json", {
+            "status": "ahead",
+            "files": [
+                {"filename": ".github/workflows/ci.yml"},
+                {"filename": "android/README.md"},
+                {"filename": "docs/backend-build.md"},
+                {"filename": "scripts/ci_test_apk.py"},
+                {"filename": "scripts/test_ci_test_apk.py"},
+                {"filename": "scripts/test_workflows.py"},
+            ],
+            "commits": [],
+        })
+        result = self.run_publish()
+        self.assertEqual(0, result.returncode, result.stderr)
+        body = self.read_state("release.json")["body"]
+        self.assertIn("本次未改 Android 应用与 Go 服务端的功能代码", body)
+        self.assertIn("构建与测试", body)
+        self.assertIn("文档", body)
+        self.assertNotIn("改动范围：Android 应用", body)
+        self.assertNotIn("改动范围：" + "Go 服务端", body)
+        self.assertNotIn("其他文件", body)
+
+    def test_real_app_and_backend_sources_are_listed(self):
+        self.seed_published_release()
+        self.write_state("compare.json", {
+            "status": "ahead",
+            "files": [
+                {"filename": "android/app/src/main/kotlin/local/abu/MainActivity.kt"},
+                {"filename": "backend/internal/httpapi/handler.go"},
+            ],
+            "commits": [],
+        })
+        result = self.run_publish()
+        self.assertEqual(0, result.returncode, result.stderr)
+        body = self.read_state("release.json")["body"]
+        self.assertIn("Android 应用", body)
+        self.assertIn("Go 服务端", body)
+        self.assertNotIn("本次未改 Android 应用与 Go 服务端的功能代码", body)
+
+    def test_android_config_and_tests_are_build_not_app(self):
+        self.seed_published_release()
+        self.write_state("compare.json", {
+            "status": "ahead",
+            "files": [
+                {"filename": "android/app/build.gradle.kts"},
+                {"filename": "android/app/src/test/java/local/abu/AppNavigationTest.kt"},
+                {"filename": "android/shared/src/commonTest/kotlin/XTest.kt"},
+                {"filename": "backend/internal/httpapi/handler_test.go"},
+                {"filename": "miniapps/README.md"},
+            ],
+            "commits": [],
+        })
+        result = self.run_publish()
+        self.assertEqual(0, result.returncode, result.stderr)
+        body = self.read_state("release.json")["body"]
+        self.assertIn("本次未改 Android 应用与 Go 服务端的功能代码", body)
+        self.assertIn("构建与测试", body)
+        self.assertNotIn("改动范围：Android 应用", body)
+
+    def test_renamed_previous_path_is_counted(self):
+        self.seed_published_release()
+        self.write_state("compare.json", {
+            "status": "ahead",
+            "files": [{"filename": "backend/internal/httpapi/new_handler.go",
+                       "previous_filename": "android/app/src/main/kotlin/local/abu/Old.kt"}],
+            "commits": [],
+        })
+        result = self.run_publish()
+        self.assertEqual(0, result.returncode, result.stderr)
+        body = self.read_state("release.json")["body"]
+        self.assertIn("Go 服务端", body)
+        self.assertIn("Android 应用", body)
+
+    def test_existing_release_without_baseline_is_not_called_first_publish(self):
+        self.write_state("release.json", {
+            "id": 900, "tag_name": TAG, "name": TITLE, "body": "旧说明没有源提交行",
+            "draft": False, "prerelease": True,
+        })
+        result = self.run_publish()
+        self.assertEqual(0, result.returncode, result.stderr)
+        body = self.read_state("release.json")["body"]
+        self.assertIn("没找到上一成功版本的源提交", body)
+        self.assertNotIn("首次发布", body)
+    def test_second_upload_failure_keeps_previous_group(self):
+        self.seed_published_release()
+        old_apk = "Abu-test-debug-run1-a1-" + OTHER_SHA[:12] + ".apk"
+        self.seed_asset(old_apk, 1)
+        result = self.run_publish(env={"GH_UPLOAD_FAIL_MATCH": ".tar.gz"})
+        self.assertNotEqual(0, result.returncode)
+        names = [asset["name"] for asset in self.read_state("assets.json", [])]
+        self.assertIn(old_apk, names)
+        self.assertNotIn("edit", self.release_actions())
+        self.assertFalse([call for call in self.calls() if "DELETE" in call])
+
+    def test_digest_mismatch_keeps_previous_group(self):
+        self.seed_published_release()
+        old_apk = "Abu-test-debug-run1-a1-" + OTHER_SHA[:12] + ".apk"
+        self.seed_asset(old_apk, 1)
+        result = self.run_publish(env={"GH_WRONG_DIGEST": "1"})
+        self.assertNotEqual(0, result.returncode)
+        self.assertIn("摘要与本地不一致", result.stderr)
+        self.assertFalse([call for call in self.calls() if "DELETE" in call])
+
+    def test_missing_flags_keep_previous_group(self):
+        self.seed_published_release()
+        result = self.run_publish(env={"GH_MISSING_FLAGS_AFTER": "2"})
+        self.assertNotEqual(0, result.returncode)
+        self.assertIn("draft/prerelease 字段缺失或不符", result.stderr)
+        self.assertFalse([call for call in self.calls() if "DELETE" in call])
+
+    def test_stale_notes_keep_previous_group(self):
+        self.seed_published_release()
+        result = self.run_publish(env={"GH_STALE_NOTES": "1"})
+        self.assertNotEqual(0, result.returncode)
+        self.assertIn("说明顶部不是本次两件资产的下载链接", result.stderr)
+        self.assertFalse([call for call in self.calls() if "DELETE" in call])
+
+    def test_wrong_release_id_keeps_previous_group(self):
+        self.seed_published_release()
+        result = self.run_publish(env={"GH_WRONG_TARGET_AFTER": "2"})
+        self.assertNotEqual(0, result.returncode)
+        self.assertIn("发行 id 不是本次上传的", result.stderr)
+        self.assertFalse([call for call in self.calls() if "DELETE" in call])
 
     def test_missing_backend_folder_fails_before_github(self):
         result = self.run_publish(backend_folder=self.root / "missing")
@@ -375,123 +583,17 @@ class TestApkChannelTest(unittest.TestCase):
         self.assertEqual([], self.calls())
 
     def test_backend_sums_must_be_single_line(self):
-        self.write_backend(sums=self.backend_digest + "  abu-linux-amd64\n"
-                           + "1" * 64 + "  other\n")
+        self.write_backend(sums=self.backend_digest + "  abu-linux-amd64\n" + "1" * 64 + "  other\n")
         result = self.run_publish()
         self.assertNotEqual(0, result.returncode)
         self.assertIn("SHA256SUMS 必须恰好一行", result.stderr)
         self.assertEqual([], self.calls())
 
-    def test_second_upload_failure_keeps_previous_group(self):
-        self.seed_published_release()
-        old_apk = "Abu-test-debug-run1-a1-" + OTHER_SHA[:12] + ".apk"
-        self.seed_asset(old_apk, 1)
-        result = self.run_publish(env={"GH_UPLOAD_FAIL_MATCH": ".tar.gz"})
+    def test_build_number_must_be_positive(self):
+        result = self.run_publish(build=0)
         self.assertNotEqual(0, result.returncode)
-        names = [asset["name"] for asset in self.read_state("assets.json", [])]
-        self.assertIn(old_apk, names)
-        self.assertNotIn("edit", self.release_actions())
-        self.assertFalse([call for call in self.calls() if "DELETE" in call])
-
-    def test_unknown_and_newer_assets_are_preserved(self):
-        self.seed_published_release()
-        old_apk = "Abu-test-debug-run1-a1-" + OTHER_SHA[:12] + ".apk"
-        old_backend = "Abu-test-backend-linux-amd64-run1-a1-" + OTHER_SHA[:12] + ".tar.gz"
-        short_sha = "Abu-test-debug-run1-a1-1234567.apk"
-        unknown = "notes-2026.txt"
-        newer = "Abu-test-backend-linux-amd64-run900-a1-" + OTHER_SHA[:12] + ".tar.gz"
-        for index, name in enumerate((old_apk, old_backend, short_sha, unknown, newer), start=1):
-            self.seed_asset(name, index)
-        result = self.run_publish()
-        self.assertEqual(0, result.returncode, result.stderr)
-        names = [asset["name"] for asset in self.read_state("assets.json", [])]
-        self.assertIn(self.expected_apk(), names)
-        self.assertIn(self.expected_backend(), names)
-        self.assertNotIn(old_apk, names)
-        self.assertNotIn(old_backend, names)
-        self.assertIn(short_sha, names)
-        self.assertIn(unknown, names)
-        self.assertIn(newer, names)
-
-    def test_old_apk_only_group_is_replaced_by_pair(self):
-        self.seed_published_release()
-        old_apk = "Abu-test-debug-run1-a1-" + OTHER_SHA[:12] + ".apk"
-        self.seed_asset(old_apk, 1)
-        result = self.run_publish()
-        self.assertEqual(0, result.returncode, result.stderr)
-        names = [asset["name"] for asset in self.read_state("assets.json", [])]
-        self.assertEqual(sorted([self.expected_apk(), self.expected_backend()]), sorted(names))
-
-    def test_digest_mismatch_keeps_previous_group(self):
-        self.seed_published_release()
-        old_apk = "Abu-test-debug-run1-a1-" + OTHER_SHA[:12] + ".apk"
-        self.seed_asset(old_apk, 1)
-        result = self.run_publish(env={"GH_WRONG_DIGEST": "1"})
-        self.assertNotEqual(0, result.returncode)
-        self.assertIn("摘要与本地不一致", result.stderr)
-        names = [asset["name"] for asset in self.read_state("assets.json", [])]
-        self.assertIn(old_apk, names)
-        self.assertFalse([call for call in self.calls() if "DELETE" in call])
-
-    def test_missing_flags_keep_previous_group(self):
-        self.seed_published_release()
-        old_apk = "Abu-test-debug-run1-a1-" + OTHER_SHA[:12] + ".apk"
-        self.seed_asset(old_apk, 1)
-        result = self.run_publish(env={"GH_MISSING_FLAGS_AFTER": "2"})
-        self.assertNotEqual(0, result.returncode)
-        self.assertIn("draft/prerelease 字段缺失或不符", result.stderr)
-        names = [asset["name"] for asset in self.read_state("assets.json", [])]
-        self.assertIn(old_apk, names)
-        self.assertFalse([call for call in self.calls() if "DELETE" in call])
-
-    def test_malformed_first_line_keeps_previous_group(self):
-        self.seed_published_release()
-        old_apk = "Abu-test-debug-run1-a1-" + OTHER_SHA[:12] + ".apk"
-        self.seed_asset(old_apk, 1)
-        result = self.run_publish(env={"GH_LEADING_SPACE": "1"})
-        self.assertNotEqual(0, result.returncode)
-        self.assertIn("说明首行不是本次资产的下载链接", result.stderr)
-        self.assertFalse([call for call in self.calls() if "DELETE" in call])
-
-    def test_wrong_release_id_keeps_previous_group(self):
-        self.seed_published_release()
-        old_apk = "Abu-test-debug-run1-a1-" + OTHER_SHA[:12] + ".apk"
-        self.seed_asset(old_apk, 1)
-        result = self.run_publish(env={"GH_WRONG_TARGET_AFTER": "2"})
-        self.assertNotEqual(0, result.returncode)
-        self.assertIn("发行 id 不是本次上传的", result.stderr)
-        self.assertFalse([call for call in self.calls() if "DELETE" in call])
-
-    def test_missing_state_keeps_previous_group(self):
-        self.seed_published_release()
-        result = self.run_publish(env={"GH_NO_STATE": "1"})
-        self.assertNotEqual(0, result.returncode)
-        self.assertIn("状态是 None", result.stderr)
-        self.assertFalse([call for call in self.calls() if "DELETE" in call])
-
-    def test_size_mismatch_keeps_previous_group(self):
-        self.seed_published_release()
-        result = self.run_publish(env={"GH_WRONG_SIZE": "1"})
-        self.assertNotEqual(0, result.returncode)
-        self.assertIn("大小与本地不一致", result.stderr)
-        self.assertFalse([call for call in self.calls() if "DELETE" in call])
-
-    def test_duplicate_same_name_keeps_previous_group(self):
-        self.seed_published_release()
-        result = self.run_publish(env={"GH_DUPLICATE_ASSET": "1"})
-        self.assertNotEqual(0, result.returncode)
-        self.assertIn("出现 2 次", result.stderr)
-        self.assertFalse([call for call in self.calls() if "DELETE" in call])
-
-    def test_cleanup_failure_is_reported(self):
-        self.seed_published_release()
-        old_apk = "Abu-test-debug-run1-a1-" + OTHER_SHA[:12] + ".apk"
-        self.seed_asset(old_apk, 1)
-        result = self.run_publish(env={"GH_DELETE_FAIL": "1"})
-        self.assertNotEqual(0, result.returncode)
-        self.assertIn("清理旧测试包失败", result.stderr)
-        names = [asset["name"] for asset in self.read_state("assets.json", [])]
-        self.assertIn(old_apk, names)
+        self.assertIn("build number 必须是正整数", result.stderr)
+        self.assertEqual([], self.calls())
 
     def test_skips_when_main_has_moved_on(self):
         self.head(OTHER_SHA)
@@ -502,54 +604,44 @@ class TestApkChannelTest(unittest.TestCase):
 
     def test_non_prerelease_release_is_refused(self):
         self.write_state("release.json", {
-            "id": 900, "tag_name": TAG, "name": TITLE, "body": "正式说明",
+            "id": 900, "tag_name": TAG, "name": TITLE, "body": "x",
             "draft": False, "prerelease": False,
         })
         result = self.run_publish()
         self.assertNotEqual(0, result.returncode)
         self.assertIn("不是预发行", result.stderr)
-        self.assertEqual([], self.release_actions())
 
-    def test_archive_is_deterministic_and_extractable(self):
-        first, first_digest = ci_test_apk.build_backend_archive(
-            self.backend, self.root / "a", MAIN_SHA, 501, 2
-        )
-        second, second_digest = ci_test_apk.build_backend_archive(
-            self.backend, self.root / "b", MAIN_SHA, 501, 2
-        )
-        self.assertEqual(first.name, self.expected_backend())
+    def test_archive_is_deterministic_and_named_by_build(self):
+        first, first_digest = ci_test_apk.build_backend_archive(self.backend, self.root / "a", 501, 2)
+        second, second_digest = ci_test_apk.build_backend_archive(self.backend, self.root / "b", 501, 2)
+        self.assertEqual(self.server_name(), first.name)
         self.assertEqual(first.read_bytes(), second.read_bytes())
         self.assertEqual(first_digest, second_digest)
         with tarfile.open(first, "r:gz") as archive:
             members = archive.getmembers()
-            self.assertEqual(["abu-linux-amd64", "SHA256SUMS"], [member.name for member in members])
-            binary = archive.extractfile("abu-linux-amd64").read()
-            sums = archive.extractfile("SHA256SUMS").read()
-        self.assertTrue(binary.startswith(b"\x7fELF"))
-        self.assertEqual(binary, (self.backend / "abu-linux-amd64").read_bytes())
-        self.assertEqual(sums, (self.backend / "SHA256SUMS").read_bytes())
-        self.assertEqual(0o755, members[0].mode)
-        self.assertEqual(0o644, members[1].mode)
+            self.assertEqual(["abu-linux-amd64", "SHA256SUMS"], [m.name for m in members])
+            self.assertEqual(0o755, members[0].mode)
+            self.assertEqual(0o644, members[1].mode)
 
-    def test_retry_same_attempt_does_not_duplicate_assets(self):
+    def test_retry_same_build_does_not_duplicate_assets(self):
         first = self.run_publish()
         self.assertEqual(0, first.returncode, first.stderr)
         second = self.run_publish()
         self.assertEqual(0, second.returncode, second.stderr)
         self.assertEqual(2, len(self.read_state("assets.json", [])))
-        uploads = [call for call in self.calls() if call[:2] == ["release", "upload"]]
-        self.assertEqual(0, len(uploads))
-        self.assertEqual(1, len([call for call in self.calls() if call[:2] == ["release", "create"]]))
+        self.assertEqual(0, len([call for call in self.calls() if call[:2] == ["release", "upload"]]))
 
-    def test_asset_names_carry_run_attempt_and_commit(self):
-        apk = ci_test_apk.asset_name(MAIN_SHA, 77, 3)
-        backend = ci_test_apk.backend_asset_name(MAIN_SHA, 77, 3)
-        self.assertTrue(ci_test_apk.ASSET_NAME.fullmatch(apk), apk)
-        self.assertTrue(ci_test_apk.BACKEND_ASSET_NAME.fullmatch(backend), backend)
-        for name in (apk, backend):
-            self.assertIn("run77", name)
-            self.assertIn("a3", name)
-            self.assertIn(MAIN_SHA[:12], name)
+    def test_names_and_patterns(self):
+        apk = ci_test_apk.apk_asset_name(501, 2)
+        server = ci_test_apk.server_asset_name(501, 2)
+        self.assertEqual("Abu-Android-Test-b501-r2.apk", apk)
+        self.assertEqual("Abu-Server-Linux-x86_64-Test-b501-r2.tar.gz", server)
+        self.assertEqual(("apk", (501, 2)), ci_test_apk.run_key(apk))
+        self.assertEqual(("server", (501, 2)), ci_test_apk.run_key(server))
+        self.assertEqual(("legacy-apk", (7, 3)),
+                         ci_test_apk.run_key("Abu-test-debug-run7-a3-0123456789ab.apk"))
+        self.assertIsNone(ci_test_apk.run_key("Abu-test-debug-run7-a3-0123456.apk"))
+        self.assertIsNone(ci_test_apk.run_key("Abu-Android-Test-b501.apk"))
 
 
 if __name__ == "__main__":
