@@ -99,8 +99,14 @@ Lint 仍有仓库既有警告（依赖、target SDK、图标、备份规则等�
 4. `publish-test-apk`（同样只在 push 到 refs/heads/main 且上游成功时运行）：
    下载本次 run 的 `abu-debug-apk`，确认是非空的 `local.abu.debug` 测试包后，投到固定**公共预发行**
    `android-test`（标题「Abu 测试版」，永久预发布、不占 latest）。资产名包含 run 与提交：
-   `Abu-test-debug-run<run id>-a<attempt>-<sha12>.apk`；先上传资产、成功后才把说明里的下载链接换成最新资产，
-   旧资产保留不删，上传失败则说明继续指向上一次的可用链接。可下载：`gh release download android-test`。
+   `Abu-test-debug-run<run id>-a<attempt>-<sha12>.apk`。**首发**用一次
+   `gh release create android-test <APK> --repo … --target <本次 SHA> --prerelease --latest=false`
+   同时创建发行、附带资产并发布（GitHub 侧内部先建草稿再发布），因此不依赖“创建后重新读到草稿”——
+   Actions token 按 tag 或列表立即读取刚建的草稿可能看不到（真实 CI 曾因此失败）。
+   **已存在的预发行**只追加不可覆盖的版本化资产（同名资产内容一致才跳过），上传成功后才把说明里的
+   下载链接换成最新资产；旧资产保留不删，上传失败则说明继续指向上一次的可用链接。
+   若能看到同名草稿（例如上次中断留下的）会补传资产并发布；创建报错且本 token 看不到可恢复的预发行时
+   明确失败，不假装成功。可下载：`gh release download android-test`。
    投递前会读一次 main HEAD：只有本次提交仍是 main 时才更新入口，旧 run 重跑不会覆盖更新的测试入口；
    若同名 `android-test` 不是预发行，或 Tag 已存在却指向别的提交，直接失败，不覆盖、不移动已有 ref。
    该 job 不读任何签名秘密，也不看 `ABU_COMMIT_CHANNEL_ENABLED`。

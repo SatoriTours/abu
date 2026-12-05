@@ -3,12 +3,16 @@
 只做三件事：确认产物是本次 main 提交的 Debug 测试包、按 run 版本化资产名上传、
 上传成功后更新说明里的最新下载链接。不签名、不建签名渠道、不移动已有 Tag、
 不删除既有资产，也不碰正式发行（vX.Y.Z）和 commit-build 渠道。
+
+首发用一次 gh release create <tag> <apk> ... --prerelease 完成创建、上传与发布，
+不再依赖“创建后重新发现草稿”：Actions token 按 tag/列表立即读取草稿可能看不到。
 """
 
 import argparse
 import json
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
 import zipfile
@@ -53,6 +57,14 @@ def validate_apk(path):
         raise ValueError("APK 清单里没有测试包名 " + DEBUG_PACKAGE)
 
 
+def validate_arguments(run_id, attempt, commit_sha):
+    if not COMMIT_SHA.fullmatch(commit_sha or ""):
+        raise ValueError("提交 SHA 不合法：" + str(commit_sha))
+    for value, label in ((run_id, "run id"), (attempt, "run attempt")):
+        if not isinstance(value, int) or isinstance(value, bool) or value < 1:
+            raise ValueError(label + " 必须是正整数")
+
+
 def main_head(repository):
     result = ci_release.run_quiet("gh", "api", "repos/" + repository + "/commits/main")
     if result.returncode != 0:
@@ -61,7 +73,7 @@ def main_head(repository):
 
 
 def find_release(repository, tag=TEST_RELEASE_TAG):
-    """先走 Tag 路由（只返回已发布发行），再翻列表，兼容上次中断留下的草稿。"""
+    """先走 Tag 路由（只返回已发布发行），再翻列表，兼容可见的草稿。"""
     release = ci_release.release_by_tag(repository, tag)
     if release is not None:
         return release
@@ -106,15 +118,16 @@ def render_notes(repository, name, commit_sha, run_id, attempt):
     )
 
 
+def write_notes(folder, repository, name, commit_sha, run_id, attempt):
+    path = Path(folder) / "notes-test-apk.md"
+    path.write_text(render_notes(repository, name, commit_sha, run_id, attempt), encoding="utf-8")
+    return path
+
+
 def publish(repository, folder, run_id, attempt, commit_sha):
     folder = Path(folder)
     folder.mkdir(parents=True, exist_ok=True)
-    if not COMMIT_SHA.fullmatch(commit_sha or ""):
-        raise ValueError("提交 SHA 不合法：" + str(commit_sha))
-    for value, label in ((run_id, "run id"), (attempt, "run attempt")):
-        if not isinstance(value, int) or isinstance(value, bool) or value < 1:
-            raise ValueError(label + " 必须是正整数")
-
+    validate_arguments(run_id, attempt, commit_sha)
     apk = folder / DEBUG_APK
     validate_apk(apk)
 
@@ -125,32 +138,42 @@ def publish(repository, folder, run_id, attempt, commit_sha):
 
     name = asset_name(commit_sha, run_id, attempt)
     release = find_release(repository)
+    if release is not None and not release.get("prerelease"):
+        raise ValueError("同名 " + TEST_RELEASE_TAG + " 不是预发行（可能是正式发行），拒绝覆盖。")
+
     if release is None:
         existing = tag_ref_commit(repository)
         if existing is not None and existing != commit_sha:
             raise ValueError(
                 "已存在 " + TEST_RELEASE_TAG + " Tag 但指向其它提交，不移动已有 ref。"
             )
-        ci_release.run(
-            "gh", "release", "create", TEST_RELEASE_TAG,
-            "--repo", repository,
-            "--target", commit_sha,
-            "--draft",
-            "--prerelease",
-            "--title", TEST_RELEASE_TITLE,
-            "--notes", "Abu 测试版：正在上传本次测试 APK。",
-        )
-        release = find_release(repository)
-        if release is None:
-            raise RuntimeError("创建测试预发行后读不到该 Release，拒绝继续上传")
-        print("已创建测试预发行 " + TEST_RELEASE_TAG + "。")
-    elif not release.get("prerelease"):
-        raise ValueError("同名 " + TEST_RELEASE_TAG + " 不是预发行（可能是正式发行），拒绝覆盖。")
+        payload = folder / name
+        shutil.copyfile(apk, payload)
+        notes_path = write_notes(folder, repository, name, commit_sha, run_id, attempt)
+        try:
+            ci_release.run(
+                "gh", "release", "create", TEST_RELEASE_TAG, str(payload),
+                "--repo", repository,
+                "--target", commit_sha,
+                "--prerelease",
+                "--latest=false",
+                "--title", TEST_RELEASE_TITLE,
+                "--notes-file", str(notes_path),
+            )
+        except subprocess.CalledProcessError as error:
+            # 创建失败时只补一次查询：能看到的草稿仍可恢复，看不到就明确失败，不假装成功。
+            release = find_release(repository)
+            if release is None or not release.get("prerelease"):
+                raise ValueError(
+                    "创建测试预发行失败，且本 token 看不到可恢复的同名预发行，拒绝继续：" + str(error)
+                )
+            print("创建返回错误，但发现可恢复的预发行草稿，改为补传资产。")
+        else:
+            print("已用一次调用创建测试预发行并附带资产：" + name)
+            return {"asset": name, "commitSha": commit_sha, "runId": run_id, "attempt": attempt}
 
     uploaded = ci_release.upload_immutable(repository, release, folder, name, apk)
-
-    notes_path = folder / "notes-test-apk.md"
-    notes_path.write_text(render_notes(repository, name, commit_sha, run_id, attempt), encoding="utf-8")
+    notes_path = write_notes(folder, repository, name, commit_sha, run_id, attempt)
     ci_release.run(
         "gh", "release", "edit", TEST_RELEASE_TAG,
         "--repo", repository,

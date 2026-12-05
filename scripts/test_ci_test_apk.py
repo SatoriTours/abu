@@ -1,7 +1,8 @@
 """测试 APK 渠道的隔离桩测试：不联网、不需要 gh 登录。
 
-用假 gh 覆盖首建、已有预发行、同签名正式发行拒绝、main 已前进、Tag 指向别处、
-上传失败保留上次说明、非法产物和重试幂等这些边界。
+假 gh 会模拟“创建后按 tag/列表立即读不到草稿”的真实情况（GH_HIDE_RELEASE），
+用来证明首发不再依赖重新发现草稿；同时覆盖已有预发行追加、可见草稿恢复、
+非预发行拒绝、main 已前进、Tag 指向别处、上传失败保留旧说明、非法产物与重试幂等。
 """
 
 import json
@@ -35,6 +36,8 @@ state = pathlib.Path(os.environ["GH_STATE"])
 with (state / "calls.jsonl").open("a", encoding="utf-8") as stream:
     stream.write(json.dumps(args) + "\n")
 
+hidden = os.environ.get("GH_HIDE_RELEASE") == "1"
+
 
 def read(name, default=None):
     path = state / name
@@ -55,6 +58,16 @@ def option(name, default=None):
     return rest[0] if rest else default
 
 
+def list_hidden():
+    """模拟草稿刚建好时列表还看不到：只有第一次列表调用被隐藏。"""
+    if os.environ.get("GH_HIDE_FIRST_LIST") != "1":
+        return False
+    counter = state / "list-calls"
+    times = int(counter.read_text()) if counter.exists() else 0
+    counter.write_text(str(times + 1))
+    return times == 0
+
+
 if args[0] == "api":
     rest = [item for item in args[1:] if item not in ("--paginate", "--slurp")]
     route = rest[0]
@@ -66,20 +79,23 @@ if args[0] == "api":
         sys.exit(0)
     if "/releases/tags/" in route:
         release = read("release.json")
-        if release is None or release.get("draft"):
+        if hidden or release is None or release.get("draft"):
             fail()
         sys.stdout.write(json.dumps(release))
         sys.exit(0)
     if route.endswith("/releases?per_page=100"):
         release = read("release.json")
-        sys.stdout.write(json.dumps([[release] if release else []]))
+        if hidden or list_hidden() or release is None:
+            sys.stdout.write(json.dumps([[]]))
+        else:
+            sys.stdout.write(json.dumps([[release]]))
         sys.exit(0)
     if route.endswith("/assets?per_page=100"):
         sys.stdout.write(json.dumps([read("assets.json", [])]))
         sys.exit(0)
     if "/git/ref/tags/" in route:
         ref = read("ref.json")
-        if ref is None:
+        if hidden or ref is None:
             fail()
         sys.stdout.write(json.dumps(ref))
         sys.exit(0)
@@ -91,16 +107,25 @@ if args[0] == "release":
     if action == "create":
         if os.environ.get("GH_CREATE_FAIL") == "1":
             fail("HTTP 422: Validation Failed")
-        release = {
+        assets = []
+        payload = next((item for item in args[3:] if item.endswith(".apk")), None)
+        if payload is not None:
+            source = pathlib.Path(payload)
+            blob = state / "blobs" / source.name
+            blob.write_bytes(source.read_bytes())
+            assets.append({"id": 1000, "name": source.name, "size": source.stat().st_size})
+            write("assets.json", assets)
+        notes = option("--notes-file")
+        body = pathlib.Path(notes).read_text(encoding="utf-8") if notes else option("--notes", "")
+        write("release.json", {
             "id": 900,
             "tag_name": tag,
             "name": option("--title"),
-            "body": option("--notes", ""),
+            "body": body,
             "draft": "--draft" in args,
             "prerelease": "--prerelease" in args,
             "target_commitish": option("--target"),
-        }
-        write("release.json", release)
+        })
         sys.exit(0)
     if action == "upload":
         if os.environ.get("GH_UPLOAD_FAIL") == "1":
@@ -191,6 +216,21 @@ class TestApkChannelTest(unittest.TestCase):
     def release_actions(self):
         return [call[1] for call in self.calls() if call[:1] == ["release"]]
 
+    def expected_asset(self, run_id=501, attempt=2):
+        return "Abu-test-debug-run" + str(run_id) + "-a" + str(attempt) + "-" + MAIN_SHA[:12] + ".apk"
+
+    def seed_published_release(self, body="旧链接"):
+        self.write_state("release.json", {
+            "id": 900, "tag_name": TAG, "name": TITLE, "body": body,
+            "draft": False, "prerelease": True,
+        })
+
+    def seed_draft_release(self, body="旧草稿"):
+        self.write_state("release.json", {
+            "id": 900, "tag_name": TAG, "name": TITLE, "body": body,
+            "draft": True, "prerelease": True,
+        })
+
     def run_publish(self, sha=MAIN_SHA, run_id=501, attempt=2, env=None, folder=None):
         environment = {
             key: value
@@ -219,37 +259,35 @@ class TestApkChannelTest(unittest.TestCase):
             env=environment,
         )
 
-    def test_first_publish_creates_prerelease_then_updates_notes(self):
-        result = self.run_publish()
+    def test_first_publish_is_one_create_call_with_the_asset(self):
+        # GH_HIDE_RELEASE：建完立刻按 tag/列表都读不到（真实失败现场），首发仍必须成功。
+        result = self.run_publish(env={"GH_HIDE_RELEASE": "1"})
         self.assertEqual(0, result.returncode, result.stderr)
+        calls = self.calls()
+        self.assertEqual(["create"], [call[1] for call in calls if call[:1] == ["release"]])
+        create = next(call for call in calls if call[:2] == ["release", "create"])
+        self.assertTrue(
+            any(str(item).endswith(self.expected_asset()) for item in create),
+            create,
+        )
+        self.assertIn("--prerelease", create)
+        self.assertIn("--latest=false", create)
+        self.assertIn("--target", create)
+        self.assertEqual(MAIN_SHA, create[create.index("--target") + 1])
+        self.assertIn("--notes-file", create)
+        self.assertEqual(["create"], [call[1] for call in calls if call[:1] == ["release"]])
+        self.assertEqual(["release", "create"], calls[-1][:2], "创建后不应再读草稿")
         release = self.read_state("release.json")
         self.assertEqual(TAG, release["tag_name"])
-        self.assertEqual(TITLE, release["name"])
         self.assertTrue(release["prerelease"])
         self.assertFalse(release["draft"])
-        self.assertEqual(MAIN_SHA, release["target_commitish"])
-        expected = "Abu-test-debug-run501-a2-" + MAIN_SHA[:12] + ".apk"
         assets = self.read_state("assets.json", [])
-        self.assertEqual([expected], [asset["name"] for asset in assets])
-        self.assertIn("/releases/download/" + TAG + "/" + expected, release["body"])
-        self.assertIn(MAIN_SHA, release["body"])
+        self.assertEqual([self.expected_asset()], [asset["name"] for asset in assets])
+        self.assertIn("/releases/download/" + TAG + "/" + self.expected_asset(), release["body"])
         self.assertIn("不提供应用内更新", release["body"])
-        create = next(call for call in self.calls() if call[:2] == ["release", "create"])
-        self.assertIn("--prerelease", create)
-        self.assertIn("--draft", create)
-        self.assertNotIn("--latest", create)
-        edit = next(call for call in self.calls() if call[:2] == ["release", "edit"])
-        self.assertIn("--latest=false", edit)
-        self.assertIn("--prerelease", edit)
-        self.assertIn("--draft=false", edit)
-        actions = self.release_actions()
-        self.assertLess(actions.index("upload"), actions.index("edit"))
 
-    def test_existing_prerelease_keeps_assets_and_points_notes_to_latest(self):
-        self.write_state("release.json", {
-            "id": 900, "tag_name": TAG, "name": TITLE, "body": "旧链接",
-            "draft": False, "prerelease": True,
-        })
+    def test_existing_prerelease_appends_asset_and_updates_notes(self):
+        self.seed_published_release()
         old = "Abu-test-debug-run1-a1-" + OTHER_SHA[:12] + ".apk"
         self.write_state("assets.json", [{"id": 1, "name": old, "size": 10}])
         result = self.run_publish()
@@ -257,11 +295,35 @@ class TestApkChannelTest(unittest.TestCase):
         names = [asset["name"] for asset in self.read_state("assets.json", [])]
         self.assertEqual(2, len(names))
         self.assertIn(old, names)
-        latest = "Abu-test-debug-run501-a2-" + MAIN_SHA[:12] + ".apk"
-        self.assertIn(latest, names)
-        self.assertIn(latest, self.read_state("release.json")["body"])
+        self.assertIn(self.expected_asset(), names)
+        self.assertIn(self.expected_asset(), self.read_state("release.json")["body"])
         self.assertNotIn("create", self.release_actions())
-        self.assertFalse(any(call[:1] == ["api"] and "DELETE" in call for call in self.calls()))
+        self.assertEqual(["upload", "edit"], [call[1] for call in self.calls() if call[:1] == ["release"]])
+
+    def test_visible_draft_is_recovered_by_upload_and_edit(self):
+        self.seed_draft_release()
+        result = self.run_publish()
+        self.assertEqual(0, result.returncode, result.stderr)
+        self.assertNotIn("create", self.release_actions())
+        self.assertEqual(["upload", "edit"], [call[1] for call in self.calls() if call[:1] == ["release"]])
+        release = self.read_state("release.json")
+        self.assertFalse(release["draft"])
+        self.assertTrue(release["prerelease"])
+        self.assertIn(self.expected_asset(), release["body"])
+
+    def test_create_conflict_recovers_a_late_visible_draft(self):
+        self.seed_draft_release()
+        result = self.run_publish(env={"GH_HIDE_FIRST_LIST": "1", "GH_CREATE_FAIL": "1"})
+        self.assertEqual(0, result.returncode, result.stderr)
+        self.assertIn("可恢复的预发行草稿", result.stdout)
+        self.assertEqual(["create", "upload", "edit"], [call[1] for call in self.calls() if call[:1] == ["release"]])
+        self.assertFalse(self.read_state("release.json")["draft"])
+
+    def test_create_failure_without_recovery_fails_loudly(self):
+        result = self.run_publish(env={"GH_HIDE_RELEASE": "1", "GH_CREATE_FAIL": "1"})
+        self.assertNotEqual(0, result.returncode)
+        self.assertIn("看不到可恢复的同名预发行", result.stderr)
+        self.assertEqual(["create"], self.release_actions())
 
     def test_refuses_to_overwrite_non_prerelease_release(self):
         self.write_state("release.json", {
@@ -291,10 +353,7 @@ class TestApkChannelTest(unittest.TestCase):
         self.assertNotIn("create", self.release_actions())
 
     def test_upload_failure_keeps_previous_notes(self):
-        self.write_state("release.json", {
-            "id": 900, "tag_name": TAG, "name": TITLE, "body": "旧链接",
-            "draft": False, "prerelease": True,
-        })
+        self.seed_published_release()
         result = self.run_publish(env={"GH_UPLOAD_FAIL": "1"})
         self.assertNotEqual(0, result.returncode)
         self.assertNotIn("edit", self.release_actions())
@@ -314,14 +373,15 @@ class TestApkChannelTest(unittest.TestCase):
         self.assertIn("不在允许范围", result.stderr)
         self.assertEqual([], self.calls())
 
-    def test_retry_with_same_attempt_does_not_duplicate_the_asset(self):
+    def test_retry_after_publish_reuses_existing_asset(self):
         first = self.run_publish()
         self.assertEqual(0, first.returncode, first.stderr)
         second = self.run_publish()
         self.assertEqual(0, second.returncode, second.stderr)
         self.assertEqual(1, len(self.read_state("assets.json", [])))
-        self.assertEqual(1, self.release_actions().count("upload"))
-        self.assertEqual(2, self.release_actions().count("edit"))
+        actions = [call[1] for call in self.calls() if call[:1] == ["release"]]
+        self.assertEqual(["create", "download", "edit"], actions)
+        self.assertNotIn("upload", actions)
 
     def test_asset_name_carries_run_attempt_and_commit(self):
         name = ci_test_apk.asset_name(MAIN_SHA, 77, 3)
