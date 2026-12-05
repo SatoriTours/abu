@@ -5,7 +5,12 @@ import io.ktor.client.engine.mock.*
 import io.ktor.http.*
 import io.ktor.http.content.TextContent
 import io.ktor.utils.io.ByteChannel
+import io.ktor.utils.io.ByteReadChannel
 import io.ktor.utils.io.writeStringUtf8
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.async
+import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.runBlocking
 import kotlinx.io.IOException
 import kotlin.coroutines.cancellation.CancellationException
@@ -331,14 +336,31 @@ class ChatClientTest {
     }
 
     @Test fun replyStreamDoesNotSwallowCancellationOfAnErrorBody() = runBlocking<Unit> {
-        // A non-200 response whose error body can no longer be read must still report the
-        // cancellation to the caller instead of a chat error.
-        val channel = ByteChannel(autoFlush = true)
-        channel.cancel(CancellationException("error body cancelled"))
+        // 确定性夹具：错误体一直读不完，等客户端确实卡在“读错误体”上之后，再让错误体以取消结束。
+        // 调用方协程全程不被取消，所以一旦产品把取消吞成 ChatException，这里会直接看到 ChatException
+        // 而不是 CancellationException（用旧的“预先取消源通道”夹具会让引擎包装/时序决定结果）。
+        @OptIn(io.ktor.utils.io.InternalAPI::class)
+        val delegate = ByteChannel(autoFlush = true)
+        val readingErrorBody = CompletableDeferred<Unit>()
+        @OptIn(io.ktor.utils.io.InternalAPI::class)
+        val body = object : ByteReadChannel {
+            override val closedCause: Throwable? get() = delegate.closedCause
+            override val isClosedForRead: Boolean get() = delegate.isClosedForRead
+            override val readBuffer get() = delegate.readBuffer
+            override suspend fun awaitContent(min: Int): Boolean {
+                readingErrorBody.complete(Unit)
+                return delegate.awaitContent(min)
+            }
+            override fun cancel(cause: Throwable?) = delegate.cancel(cause)
+        }
         HttpClient(MockEngine {
-            respond(channel, HttpStatusCode.Conflict, headersOf(HttpHeaders.ContentType, "application/json"))
-        }).use {
-            assertFailsWith<CancellationException> { ChatClient(it).replyStream("t", "1", false) {} }
+            respond(body, HttpStatusCode.Conflict, headersOf(HttpHeaders.ContentType, "application/json"))
+        }).use { client ->
+            val call = async { ChatClient(client).replyStream("t", "1", false) {} }
+            withTimeout(5_000) { readingErrorBody.await() }
+            body.cancel(CancellationException("error body cancelled"))
+            val failure = runCatching { call.await() }.exceptionOrNull()
+            assertIs<CancellationException>(failure)
         }
     }
     private val jsonHeaders = headersOf(HttpHeaders.ContentType, "application/json")
