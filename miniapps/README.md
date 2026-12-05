@@ -40,12 +40,12 @@ Go 内置 `backend/internal/httpapi/builtinapps/personal-todo/{v1,v2,v3}/index.h
 
 ```sh
 adb -s <设备> install -r app/build/outputs/apk/debug/app-debug.apk
-adb -s <设备> shell am start -W -n local.abu/.miniapps.probe.MiniAppProbeActivity
+adb -s <设备> shell am start -W -n local.abu.debug/local.abu.miniapps.probe.MiniAppProbeActivity
 adb -s <设备> shell dumpsys activity activities | grep topResumedActivity
 adb -s <设备> logcat -d -s AbuMiniProbe:I '*:S'
 ```
 
-确认实验 Activity 在前台。它不接收 URL、读取凭据或连接后端。依次点 **B → A v2 → A v1 → Close WebView → B**；每步等待页面输出。重启独立的 `local.abu:miniapps_probe` 进程后，重新显式启动实验 Activity，分别查看 A 和 B 的 `prior`、`peer` 和 Worker 结果。点 **Test popup / Test navigation / Choose File**，应保留当前页面且日志记录拒绝。API 28 以下不启用探针（无法使用独立数据目录）。不要用真实站点或文件替换固定目标。
+确认实验 Activity 在前台。它不接收 URL、读取凭据或连接后端。依次点 **B → A v2 → A v1 → Close WebView → B**；每步等待页面输出。重启独立的 `local.abu.debug:miniapps_probe` 进程后，重新显式启动实验 Activity，分别查看 A 和 B 的 `prior`、`peer` 和 Worker 结果。点 **Test popup / Test navigation / Choose File**，应保留当前页面且日志记录拒绝。API 28 以下不启用探针（无法使用独立数据目录）。不要用真实站点或文件替换固定目标。
 
 ### 已验证与限制
 - Android 16（API 36）、WebView `com.google.android.webview 133.0.6943.137` 模拟器：A/B 的虚拟 HTTPS 页面为安全上下文，值分别保存在 localStorage、IndexedDB；切换、销毁 WebView、重启实验进程后仍保留，另一应用的标记不可读。A-v1 → A-v2 → A-v1 在同一个 URL 切换打包 HTML，不清用户数据。

@@ -1,0 +1,195 @@
+name: 发布安卓正式签名包
+
+on:
+  push:
+    tags:
+      - 'v*.*.*'
+
+# 默认只读；只有发布 job 提升为 contents: write。
+permissions:
+  contents: read
+
+concurrency:
+  group: abu-android-release
+  cancel-in-progress: false
+
+jobs:
+  validate:
+    name: 校验发布 Tag 与版本基线
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    outputs:
+      version_code: ${{ steps.prepare.outputs.versionCode }}
+      version_name: ${{ steps.prepare.outputs.versionName }}
+      sha: ${{ steps.prepare.outputs.commitSha }}
+    steps:
+      - name: 拉取源码与全部历史
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: 校验 Tag 名称、提交归属 main 与 versionName
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          if [ "${GITHUB_REF_TYPE}" != "tag" ]; then
+            echo "发布流程只能由 Tag 触发。"
+            exit 1
+          fi
+          if ! printf '%s' "$TAG" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$'; then
+            echo "Tag 必须严格为 vMAJOR.MINOR.PATCH，当前为 $TAG"
+            exit 1
+          fi
+
+          TAG_COMMIT="$(git rev-parse "refs/tags/$TAG^{commit}")"
+          if [ "$TAG_COMMIT" != "$(git rev-parse HEAD)" ]; then
+            echo "Tag $TAG 指向 $TAG_COMMIT，与检出提交不一致。"
+            exit 1
+          fi
+          # 以 Tag 提交为 base、main 为 head：main 领先（ahead）或相同（identical）才说明
+          # Tag 在 main 历史上；反方向会把 main 之后的不可信提交当成合法发布点。
+          if ! COMPARE_STATUS="$(gh api "repos/${GITHUB_REPOSITORY}/compare/${TAG_COMMIT}...main" --jq '.status')"; then
+            echo "无法通过 gh api compare 确认 Tag 提交属于 main，拒绝发布。"
+            exit 1
+          fi
+          case "$COMPARE_STATUS" in
+            ahead|identical) echo "Tag 提交属于 main 历史（compare=$COMPARE_STATUS）。" ;;
+            *) echo "Tag 提交不在 main 历史（compare=$COMPARE_STATUS），拒绝发布。"; exit 1 ;;
+          esac
+
+      - name: 分配正式版 versionCode（main first-parent 序号 ×2 +1）
+        id: prepare
+        env:
+          TAG: ${{ github.ref_name }}
+        run: python3 scripts/ci_release.py prepare --channel stable --tag "$TAG" --folder dist
+
+      - name: 核对已发布正式版的 versionCode 基线
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/ci_release.py verify-baseline --folder dist
+
+      - name: 上传构建信息
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: abu-release-info
+          path: dist/build-info.json
+          if-no-files-found: error
+          retention-days: 7
+
+  checks:
+    name: 复用 CI 质量门槛
+    needs: validate
+    uses: ./.github/workflows/ci.yml
+    secrets: inherit
+    with:
+      upload_debug_artifact: 'false'
+
+  build:
+    name: 正式签名构建与验签
+    needs: [validate, checks]
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    outputs:
+      sha256: ${{ steps.sign.outputs.sha256 }}
+      apk_name: ${{ steps.sign.outputs.apk_name }}
+    env:
+      EXPECTED_TAG_SHA: ${{ needs.validate.outputs.sha }}
+    steps:
+      - name: 拉取源码
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: 确认签名前的提交与校验一致
+        run: |
+          set -euo pipefail
+          ACTUAL_SHA="$(git rev-parse HEAD)"
+          if [ "$ACTUAL_SHA" != "$EXPECTED_TAG_SHA" ]; then
+            echo "签名前提交 $ACTUAL_SHA 与校验提交 $EXPECTED_TAG_SHA 不一致，拒绝签名。"
+            exit 1
+          fi
+          echo "签名前提交与校验一致：$ACTUAL_SHA"
+
+      - name: 下载构建信息
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          name: abu-release-info
+          path: dist
+
+      - name: 构建、校验并生成发布资产
+        id: sign
+        uses: ./.github/actions/build-signed-apk
+        with:
+          channel: stable
+          version_code: ${{ needs.validate.outputs.version_code }}
+          version_name: ${{ needs.validate.outputs.version_name }}
+          keystore_base64: ${{ secrets.ABU_RELEASE_KEYSTORE_BASE64 }}
+          keystore_password: ${{ secrets.ABU_RELEASE_KEYSTORE_PASSWORD }}
+          cert_sha256: ${{ vars.ABU_RELEASE_CERT_SHA256 }}
+          output_dir: dist
+
+      - name: 上传待发布资产
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: abu-release-dist
+          path: dist
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    name: 发布 GitHub Release
+    needs: [validate, build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    # 写入权限只在这一步：构建与测试 job 都是只读。
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ needs.validate.outputs.version_name }}
+      TAG: ${{ github.ref_name }}
+      GH_REPO: ${{ github.repository }}
+      EXPECTED_TAG_SHA: ${{ needs.validate.outputs.sha }}
+    steps:
+      - name: 拉取源码
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: 下载待发布资产
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          name: abu-release-dist
+          path: dist
+
+      - name: 确认 Tag 仍指向校验过的提交
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          TAG_REF="$(gh api "repos/${GH_REPO}/git/ref/tags/${TAG}" --jq '.object.type + " " + .object.sha')"
+          TAG_TYPE="${TAG_REF%% *}"
+          TAG_OBJECT="${TAG_REF##* }"
+          if [ -z "$TAG_TYPE" ] || [ -z "$TAG_OBJECT" ]; then
+            echo "无法读取 Tag $TAG 的当前指向（gh api 返回 $TAG_REF），拒绝发布。"
+            exit 1
+          fi
+          if [ "$TAG_TYPE" = "tag" ]; then
+            TAG_COMMIT="$(gh api "repos/${GH_REPO}/git/tags/${TAG_OBJECT}" --jq '.object.sha')"
+          else
+            TAG_COMMIT="$TAG_OBJECT"
+          fi
+          if [ "$TAG_COMMIT" != "$EXPECTED_TAG_SHA" ]; then
+            echo "发布期间 Tag 被移动：当前 $TAG_COMMIT，校验时为 $EXPECTED_TAG_SHA，拒绝发布。"
+            exit 1
+          fi
+          echo "Tag 未移动：$TAG_COMMIT"
+
+      - name: 发布正式 Release（不覆盖已有发行）
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/ci_release.py publish --folder dist

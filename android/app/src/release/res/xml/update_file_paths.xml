@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<paths>
+    <!-- 只暴露应用私有 cache/update 下的更新包，不含外部存储或其它目录。 -->
+    <cache-path name="update" path="update/" />
+</paths>

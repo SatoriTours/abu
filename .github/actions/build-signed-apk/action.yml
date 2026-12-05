@@ -1,0 +1,151 @@
+name: 构建并校验签名 APK
+description: 用固定发布证书构建 Release APK，校验包名/版本/安装权限/单签名证书，并生成 update.json 与发布资产。正式发布与提交构建共用本模块，不复制签名逻辑。
+
+inputs:
+  channel:
+    description: stable 或 commit
+    required: true
+  version_code:
+    description: 由 scripts/ci_release.py 分配的 versionCode
+    required: true
+  version_name:
+    description: 与渠道一致的 versionName
+    required: true
+  keystore_base64:
+    description: PKCS12 密钥库的 base64
+    required: true
+  keystore_password:
+    description: 密钥库口令（store 与 key 相同）
+    required: true
+  cert_sha256:
+    description: 固定发布证书的 SHA-256（仓库 variable ABU_RELEASE_CERT_SHA256）
+    required: true
+  output_dir:
+    description: 发布资产目录
+    required: false
+    default: dist
+
+outputs:
+  sha256:
+    description: APK 的 SHA-256
+    value: ${{ steps.package.outputs.sha256 }}
+  apk_name:
+    description: 与 update.json 一致的 APK 资产名
+    value: ${{ steps.package.outputs.apkName }}
+  size:
+    description: APK 字节数
+    value: ${{ steps.package.outputs.size }}
+
+runs:
+  using: composite
+  steps:
+    - name: 校验签名材料与期望证书
+      shell: bash
+      env:
+        KEYSTORE_BASE64: ${{ inputs.keystore_base64 }}
+        KEYSTORE_PASSWORD: ${{ inputs.keystore_password }}
+        CERT_SHA256: ${{ inputs.cert_sha256 }}
+        CHANNEL: ${{ inputs.channel }}
+      run: |
+        set -euo pipefail
+        if [ -z "$KEYSTORE_BASE64" ]; then
+          echo "缺少 Actions secret ABU_RELEASE_KEYSTORE_BASE64。" >&2
+          exit 1
+        fi
+        if [ -z "$KEYSTORE_PASSWORD" ]; then
+          echo "缺少 Actions secret ABU_RELEASE_KEYSTORE_PASSWORD。" >&2
+          exit 1
+        fi
+        if [ -z "$CERT_SHA256" ]; then
+          echo "缺少 repository variable ABU_RELEASE_CERT_SHA256。" >&2
+          exit 1
+        fi
+        case "$CHANNEL" in
+          stable|commit) ;;
+          *) echo "channel 只能是 stable 或 commit，收到 $CHANNEL。" >&2; exit 1 ;;
+        esac
+
+    - name: 写入一次性临时密钥库
+      shell: bash
+      env:
+        KEYSTORE_BASE64: ${{ inputs.keystore_base64 }}
+      run: |
+        set -euo pipefail
+        umask 077
+        KEYSTORE="${RUNNER_TEMP}/abu-release.p12"
+        printf '%s' "$KEYSTORE_BASE64" | base64 --decode > "$KEYSTORE"
+        test -s "$KEYSTORE"
+        echo "ABU_RELEASE_KEYSTORE_FILE=$KEYSTORE" >> "$GITHUB_ENV"
+
+    - name: 安装 JDK 21
+      uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+      with:
+        distribution: temurin
+        java-version: "21"
+
+    - name: 准备 Android SDK 平台 37.0 与 build-tools 37.0.0
+      shell: bash
+      run: |
+        set -eu
+        SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+        echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
+        if [ -d "$SDK_ROOT/platforms/android-37.0" ] && [ -d "$SDK_ROOT/build-tools/37.0.0" ]; then
+          echo "运行镜像已自带 platforms;android-37.0 与 build-tools;37.0.0"
+        else
+          SDKMANAGER="$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager"
+          if [ ! -x "$SDKMANAGER" ]; then
+            echo "未找到 sdkmanager：$SDKMANAGER" >&2
+            exit 1
+          fi
+          yes | "$SDKMANAGER" --sdk_root="$SDK_ROOT" --install "platforms;android-37.0" "build-tools;37.0.0"
+        fi
+        test -d "$SDK_ROOT/platforms/android-37.0"
+        test -d "$SDK_ROOT/build-tools/37.0.0"
+
+    - name: 构建签名 Release APK
+      shell: bash
+      working-directory: android
+      env:
+        ABU_RELEASE_KEYSTORE_PASSWORD: ${{ inputs.keystore_password }}
+        VERSION_CODE: ${{ inputs.version_code }}
+        VERSION_NAME: ${{ inputs.version_name }}
+        CHANNEL: ${{ inputs.channel }}
+      run: |
+        set -euo pipefail
+        ./gradlew --no-daemon :app:assembleRelease \
+          -PabuVersionCode="$VERSION_CODE" \
+          -PabuVersionName="$VERSION_NAME" \
+          -PabuVersionChannel="$CHANNEL"
+
+    - name: 校验包名、版本、安装权限与固定签名证书
+      shell: bash
+      env:
+        ABU_RELEASE_CERT_SHA256: ${{ inputs.cert_sha256 }}
+        VERSION_CODE: ${{ inputs.version_code }}
+        VERSION_NAME: ${{ inputs.version_name }}
+        OUTPUT_DIR: ${{ inputs.output_dir }}
+      run: |
+        set -euo pipefail
+        python3 scripts/ci_release.py verify-apk \
+          --apk android/app/build/outputs/apk/release/app-release.apk \
+          --folder "$OUTPUT_DIR"
+
+    - name: 生成 update.json 与发布资产
+      id: package
+      shell: bash
+      env:
+        OUTPUT_DIR: ${{ inputs.output_dir }}
+        GITHUB_REPOSITORY: ${{ github.repository }}
+      run: |
+        set -euo pipefail
+        python3 scripts/ci_release.py package \
+          --apk android/app/build/outputs/apk/release/app-release.apk \
+          --folder "$OUTPUT_DIR"
+
+    - name: 清理临时密钥库
+      if: always()
+      shell: bash
+      run: |
+        if [ -n "${ABU_RELEASE_KEYSTORE_FILE:-}" ]; then
+          rm -f "$ABU_RELEASE_KEYSTORE_FILE"
+        fi

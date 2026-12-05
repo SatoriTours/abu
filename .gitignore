@@ -10,6 +10,9 @@
 .kotlin/
 *.log
 
+# Python 缓存
+__pycache__/
+
 # Android / IDE
 .gradle/
 **/build/

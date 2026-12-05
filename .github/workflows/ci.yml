@@ -4,6 +4,13 @@ on:
   push:
     branches: [main]
   workflow_dispatch:
+  workflow_call:
+    inputs:
+      upload_debug_artifact:
+        description: 是否上传可安装的测试 Debug APK；发布 Tag 复用本流程时传 false
+        type: string
+        required: false
+        default: 'true'
 
 permissions:
   contents: read
@@ -17,6 +24,8 @@ jobs:
     name: 测试与 Debug APK 打包
     runs-on: ubuntu-latest
     timeout-minutes: 60
+    env:
+      ABU_UPLOAD_DEBUG_APK: ${{ inputs.upload_debug_artifact || 'true' }}
     steps:
       - name: 拉取源码
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -61,19 +70,107 @@ jobs:
           test -d "$SDK_ROOT/platforms/android-37.0"
           test -d "$SDK_ROOT/build-tools/37.0.0"
 
+      - name: 发布脚本单元测试
+        run: python3 -m unittest discover -s scripts -p 'test_*.py'
+
       - name: 安卓单测、Debug/Release 构建与 Lint
         working-directory: android
         run: |
           ./gradlew --no-daemon :shared:testDebugUnitTest :app:testDebugUnitTest :app:assembleDebug :app:assembleRelease :app:lintDebug
 
-      - name: 校验 Debug/Release 打包清单的窗口模式契约
+      - name: 校验 Debug/Release 打包清单的窗口模式、包名与更新安装契约
         working-directory: android
         run: python3 app/src/test/verify-ui-mode.py
 
-      - name: 上传 Debug APK
+      - name: 上传 Debug 测试 APK
+        if: env.ABU_UPLOAD_DEBUG_APK == 'true'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: abu-debug-apk
           path: android/app/build/outputs/apk/debug/app-debug.apk
           if-no-files-found: error
           retention-days: 14
+
+  # 提交构建版：默认关闭。只有仓库变量 ABU_COMMIT_CHANNEL_ENABLED == 'true' 且是普通 main push 时才签名，
+  # 避免还没接设置页的底座在每次 main push 就对外产生签名测试 prerelease。
+  # 未配置该变量即保持关闭（不改远端、不自动补变量）；Tag 发布复用本流程时 ref 是 Tag，这两个 job 也不会执行。
+  commit-build:
+    name: 提交构建版签名包
+    needs: test-and-package
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.ABU_COMMIT_CHANNEL_ENABLED == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    outputs:
+      version_code: ${{ steps.prepare.outputs.versionCode }}
+      version_name: ${{ steps.prepare.outputs.versionName }}
+      sha: ${{ steps.prepare.outputs.commitSha }}
+      sha256: ${{ steps.sign.outputs.sha256 }}
+    steps:
+      - name: 拉取源码与全部历史
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: 分配提交构建版本号
+        id: prepare
+        run: python3 scripts/ci_release.py prepare --channel commit --folder dist
+
+      - name: 构建并校验签名包
+        id: sign
+        uses: ./.github/actions/build-signed-apk
+        with:
+          channel: commit
+          version_code: ${{ steps.prepare.outputs.versionCode }}
+          version_name: ${{ steps.prepare.outputs.versionName }}
+          keystore_base64: ${{ secrets.ABU_RELEASE_KEYSTORE_BASE64 }}
+          keystore_password: ${{ secrets.ABU_RELEASE_KEYSTORE_PASSWORD }}
+          cert_sha256: ${{ vars.ABU_RELEASE_CERT_SHA256 }}
+          output_dir: dist
+
+      - name: 上传待发布提交构建资产
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: abu-commit-build-dist
+          path: dist
+          if-no-files-found: error
+          retention-days: 7
+
+  publish-commit-build:
+    name: 发布提交构建预发行
+    needs: commit-build
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.ABU_COMMIT_CHANNEL_ENABLED == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    # 写权限只给最终发布 job；构建与测试 job 全部只读。
+    permissions:
+      contents: write
+    steps:
+      - name: 拉取源码
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: 下载待发布资产
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          name: abu-commit-build-dist
+          path: dist
+
+      - name: 确认构建提交与本流程一致
+        env:
+          EXPECTED_SHA: ${{ needs.commit-build.outputs.sha }}
+        run: |
+          set -euo pipefail
+          ACTUAL_SHA="$(git rev-parse HEAD)"
+          if [ "$ACTUAL_SHA" != "$EXPECTED_SHA" ]; then
+            echo "发布提交 $ACTUAL_SHA 与构建提交 $EXPECTED_SHA 不一致，拒绝发布。"
+            exit 1
+          fi
+
+      - name: 发布滚动测试渠道（只升不降）
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/ci_release.py publish --folder dist

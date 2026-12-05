@@ -53,13 +53,152 @@ export ANDROID_HOME="$HOME/Android/Sdk"
 python3 app/src/test/verify-ui-mode.py
 ```
 
-APK：`app/build/outputs/apk/debug/app-debug.apk`（Release 未签名包位于 `app/build/outputs/apk/release/app-release-unsigned.apk`）。
+APK：`app/build/outputs/apk/debug/app-debug.apk`（测试包，包名 `local.abu.debug`）；
+未注入签名材料时的正式包为 `app/build/outputs/apk/release/app-release-unsigned.apk`；
+注入签名材料后为已签名的 `app/build/outputs/apk/release/app-release.apk`。
+版本号、签名与发布规则见下文“版本、签名与发布”。
 Lint 仍有仓库既有警告（依赖、target SDK、图标、备份规则等），第三方 lifecycle Lint 检查因 API 不兼容而跳过。
 
-### CI 测试包（GitHub Actions）
-推送到 main 或手动运行 `CI` 工作流（`.github/workflows/ci.yml`）后，依次跑后端 build/vet/race 测试、安卓单测、Debug/Release 构建、Lint 和 `python3 app/src/test/verify-ui-mode.py` 打包清单校验；全部通过才会产出 `abu-debug-apk` 构件，下载解压即得到可直接安装的 `app-debug.apk`。Release 仅作构建门槛，不上传未签名包。
+## 版本、签名与发布
+
+### 安装形态与包名
+- 正式包：`applicationId = local.abu`，桌面名称 `Abu`，只由发布流程用固定正式证书签名。
+- 测试包：Debug 构建使用 `applicationIdSuffix = ".debug"`（`local.abu.debug`），桌面名称 `Abu 测试版`，用调试证书签名。
+- 两者 applicationId 不同，可同时安装、互不覆盖本地数据。此前以 `local.abu` 装过的测试包不会被新的测试包或正式包覆盖；要换成新包需先按需备份并卸载原安装（卸载会清掉该包本地数据）。这是有意隔离，不是缺陷。
+- 小程序资源、WebView 白名单、分享 Intent、通知和 WorkManager 都不依赖固定 applicationId；Manifest 的 authority 与 taskAffinity 跟随 `${applicationId}`。`python3 app/src/test/verify-ui-mode.py` 会核对 Debug/Release 打包清单的包名与 Activity 约定。
+
+### 版本号规则
+- 两条渠道共用一个只增序列，由 `scripts/ci_release.py` 从 main first-parent 提交序号推导：
+  `versionCode = 序号 × 2`（测试版 `commit`），同一提交的正式版再加 1（`序号 × 2 + 1`）。
+  因此「同提交的正式版」高于「同提交的测试版」，且下一提交的测试版高于上一提交的正式版，不会出现降级。
+- `versionName`：正式版就是 `android/app/build.gradle.kts` 里的 `MAJOR.MINOR.PATCH`（必须与 Tag 完全一致）；
+  测试版由脚本生成为 `X.Y.Z-commit.<versionCode>`。本地开发不传属性时仍是 `versionCode = 1` /
+  `versionName = "0.1.0-dev"`，但 `-dev` 不会被当成发布基线。
+- 发布 Tag 必须严格为 `vMAJOR.MINOR.PATCH`，指向 main 历史中的提交，且与本仓库 versionName 完全一致。
+- 正式版基线只读元数据，并用同一个 Release 的资产元数据对账：除 `update.json` 外，该发行还必须有且只有一个 APK 资产，
+  名字等于 `apkName`、`size` 与 `sha256` 与 `update.json` 一致（用 GitHub 资产的 `digest` 字段，不下载历史 APK）；
+  读不到 Release 列表、缺少或解析不了 `update.json`、缺 APK 资产/多 APK 资产/名或大小或 digest 不符、渠道标记不对，
+  都直接失败，不会把错误当成空基线。
+- 版本号只在构建时注入（`-PabuVersionCode` / `-PabuVersionName` / `-PabuVersionChannel`），不写回 git。
+
+### 测试包与提交构建渠道（main push CI）
+推送到 main（或手动触发）`CI` 工作流（`.github/workflows/ci.yml`）后依次执行：
+1. `test-and-package`：后端 build/vet/race、`python3 -m unittest discover -s scripts`（发布脚本 + 工作流静态契约 +
+   合成 GitHub 链路）、安卓单测、Debug/Release 构建、Lint、`python3 app/src/test/verify-ui-mode.py`（含更新安装契约）；
+   通过后上传 `abu-debug-apk`，解压即得到可安装的 `app-debug.apk`（`local.abu.debug`，名称“Abu 测试版”）。
+2. `commit-build`（仅 push 到 refs/heads/main）：分配测试版 versionCode/versionName，用**同一固定正式证书**签名构建，
+   校验包名/版本/非 debuggable/安装权限/单签名证书后产出 `dist/`（APK + `update.json`）。
+3. `publish-commit-build`（唯一带 `contents: write` 的 job）：把资产发到固定 Tag `commit-build` 的预发行，
+   只升不降（候选 versionCode 低于已有最高成对版本就整次跳过），并 `--latest=false`。
+   每版资产不可变：先传 `Abu-commit-<code>.apk`，再传 `update-<code>.json`，都不用 `--clobber`；
+   任一上传中断时上一对资产仍然完整可用，下一次运行核对同名资产内容一致后继续收尾（不覆盖已被引用的文件），
+   发布成功后只保留当前与上一版这一对资产（只动本应用命名的文件）。正式版仍用固定的 `update.json`。
+   Tag 发布复用本流程时 ref 是 Tag，这两个 job 不会执行。
+
+Debug 测试包与提交构建包不是一回事：前者用调试证书、包名 `local.abu.debug`、不参与更新渠道；
+后者是正式包名与正式证书的测试渠道。
+
+**当前状态与上线闸门**：设置页的“应用更新”入口还没有接线，所以签名测试渠道默认**关闭**——只有仓库变量
+`ABU_COMMIT_CHANNEL_ENABLED` 设为 `true`（且是普通 main push）时，`commit-build` /
+`publish-commit-build` 才会签名并发布 `commit-build` 预发行；未配置该变量时普通 CI 照常跑全量检查，
+并照常上传独立的 `abu-debug-apk`（`local.abu.debug`，不参与更新渠道）。本次提交不设置该变量、不改远端，
+批准上线后再由有权限的人启用。正式版本仍只由 `vX.Y.Z` Tag 触发，行为不变。
+
+### 正式发布流程（由有权限的人操作）
+1. 在 main 上把 `versionName` 改成正式版本 `MAJOR.MINOR.PATCH`（不要再手改 `versionCode`），提交推送并等 CI 通过。
+2. 推严格格式的 Tag，例如 `git tag v0.1.0 && git push origin v0.1.0`。没有其它发布入口，不接受 PR 或非 Tag 触发。
+3. `.github/workflows/android-release.yml` 依次执行：
+   - `validate`：Tag 格式、Tag 提交 == 检出提交、Tag 提交属于 main 历史（`gh api compare`）、分配正式版 versionCode
+     （`prepare --channel stable --tag "$TAG"`，versionName 必须恰好等于 Tag）、核对已发布正式版的 `update.json` 基线；
+   - `checks`：复用 `ci.yml` 全量门槛（`secrets: inherit`，不上传 Debug 包）；
+   - `build`：只用固定正式证书签名构建，校验包名 `local.abu`、versionName/versionCode、非 debuggable、
+     `REQUEST_INSTALL_PACKAGES` 存在、签名者恰好 1 个且证书 SHA-256 等于 `ABU_RELEASE_CERT_SHA256`（即仓库内固定证书）；
+   - `publish`：用 `gh release create --verify-tag` 只认已存在的 Tag（不自动创建、不移动正式 Tag），
+     先建 draft Release，再上传 APK 与 `update.json`，最后才 `--draft=false` 并决定是否 `--latest`；
+     已有同名发行时：内容完全相同视为已发布（幂等重跑不写入），内容不同直接失败，绝不覆盖。
+4. 两条渠道共用 `.github/actions/build-signed-apk`，签名、校验与 `update.json` 只有一份实现。
+
+### 发布期间的一致性边界
+- 流程在签名前、发布前各核一次同一提交 SHA，并给 `gh release create` 加 `--verify-tag`，只发布已存在的 Tag。
+- 但“核对”与“GitHub 发布”不是原子操作：同一个 Tag 不得并发移动，也不得复用给新提交。未配置服务器侧不可移动 Tag 规则时，不保证原子性。
+- 不创建、不调整 GitHub 规则集、Tag 保护或分支保护（未经授权）。需要更强保证时有权限的人另行决定，不在本仓库工作流里做。
+- `concurrency` 只串行化本工作流的发布 job，不阻止其他人移动或删除 Tag。
+
+### 签名材料与续用风险
+- 仓库 Actions secrets：`ABU_RELEASE_KEYSTORE_BASE64`（PKCS12 密钥库 base64）与 `ABU_RELEASE_KEYSTORE_PASSWORD`（store 与 key 同口令，别名固定 `abu-release`），只有发布 job 读取；普通 CI 不映射。
+- 仓库 Actions variable：`ABU_RELEASE_CERT_SHA256`，为正式证书的公开 SHA-256 指纹（小写、无冒号）。证书变化必须同步更新，否则发布直接失败。
+- 密钥只在 runner 临时目录落盘（`umask 077`），签名后立即删除；不进仓库、不进缓存、不打印内容。
+- 未注入这两个环境变量时（本地构建、普通 CI）只产出未签名包，不会用 Debug 证书兜底。
+- 密钥库与口令必须离线备份。丢失后无法签发可覆盖升级的 APK：只能换新证书，用户须卸载重装并丢本地数据，同时要更新 `ABU_RELEASE_CERT_SHA256` 与本文档。
+- 同一证书指纹是可升级的前提。仓库里只允许这一条应用内更新链路，不要添加第二个更新器、老密钥副本或额外签名通道；两条渠道必须使用同一证书。轮换证书属于破坏性变更：先在 Release 说明中提示卸载重装，再改 secrets/variable 与 `local/abu/update/UpdateProtocol.kt` 里的固定指纹（`scripts/test_ci_release.py` 会核对两处一致）。
+
+### 本地带签名验证（可选）
+```sh
+cd android
+export JAVA_HOME=/usr/lib/jvm/java-21-openjdk
+export ANDROID_HOME="$HOME/Android/Sdk"
+export ABU_RELEASE_KEYSTORE_FILE=/path/to/abu-release.p12
+export ABU_RELEASE_KEYSTORE_PASSWORD=******
+export ABU_RELEASE_CERT_SHA256=<正式证书的 SHA-256>
+./gradlew --no-daemon :app:assembleRelease -PabuVersionCode=2301 \
+  -PabuVersionName=0.1.0 -PabuVersionChannel=stable
+python3 ../scripts/ci_release.py verify-apk \
+  --apk app/build/outputs/apk/release/app-release.apk --folder ../dist
+"$ANDROID_HOME/build-tools/37.0.0/aapt2" dump badging app/build/outputs/apk/release/app-release.apk
+"$ANDROID_HOME/build-tools/37.0.0/apksigner" verify --print-certs app/build/outputs/apk/release/app-release.apk
+```
 
 家庭账号入口与隔离切片已完成 Ktor `MockEngine` 单测、状态/隔离单测、Debug/Release 构建、Lint 与 Manifest 校验，并在指定设备 `192.168.2.138:5556`（Android 16 / API 36）使用 Debug 构建对接真实 Go 后端通过双账号注册/登录、私有机器人、真实模型回复、进程重启恢复、换号隔离及深浅双主题键盘/提示验收；正式版（Release）对接家庭正式受信 HTTPS 证书环境的实机联调尚未实测。
+
+## 应用内更新
+
+### 渠道
+- `stable`：GitHub `SatoriTours/abu` 的最新正式发行（`releases/latest`，draft 与预发行都不算）。
+- `commit`：固定 Tag `commit-build` 的滚动预发行（每次 main push 替换；只保留当前与上一版的成对资产）。
+- 首发中断会留下草稿：GitHub 的“按 Tag 查发行”只返回已发布发行，草稿只能从发行列表（含草稿）里找；
+  草稿还没有 Tag 时发布端只更新草稿的 `target_commitish`，已发布后才移动滚动 Tag。客户端只认已发布发行，草稿期间显示“还没有可用版本”。
+- 渠道与自动检查开关持久化在 `app_updates` SharedPreferences；切换渠道立即生效，并作废在途检查/下载结果。
+
+### 协议（update.json，schema = 1）
+字段固定为 `schema`、`channel`、`versionCode`、`versionName`、`commitSha`（40 位小写 hex）、
+`packageName`（`local.abu`）、`apkName`、`size`、`sha256`（64 位小写 hex）；字段集合严格相等，多一个少一个都拒绝。
+`apkName` 由渠道与版本唯一决定：正式版 `Abu-vX.Y.Z.apk`、测试版 `Abu-commit-<versionCode>.apk`。
+客户端走两步，都不接受任意 URL：
+1. 取发行索引 `https://api.github.com/repos/SatoriTours/abu/releases/{latest|tags/commit-build}`，要求 draft=false、
+   正式渠道 prerelease=false、测试渠道 prerelease=true、Tag 形如 `vX.Y.Z` / `commit-build`，
+   并在资产列表中按预期文件名定位 `update.json`；
+2. 元数据文件名：正式版固定 `update.json`，测试版是每版唯一的 `update-<versionCode>.json`；
+   测试渠道只在 `update-<code>.json` 与 `Abu-commit-<code>.apk` 成对存在、地址都指向
+   `https://github.com/SatoriTours/abu/releases/download/commit-build/<文件名>` 时才算可用版本，
+   取其中 code 最高的一对（不认旧的 `update.json`、不认未配对的半成品）；没有成对资产就当作“该渠道还没有可用版本”。
+   最后校验元数据里的 `versionCode` 与所选 code 一致、`apkName` 资产存在且 `size` 一致。
+任何一跳重定向都要重新校验主机与路径（只允许 `api.github.com`、`github.com` 与 GitHub 资产 CDN）。
+
+### 客户端行为（app/src/main/kotlin/local/abu/update/）
+- 只在 App 前台且开关打开时自动检查：成功 6 小时节流，失败从 15 分钟起翻倍、上限 2 小时；手动检查不受节流限制。
+- 检查/下载有超时与字节上限（元数据 64 KiB、APK 256 MiB，发布脚本与客户端同一上限），下载流式写入应用私有
+  `cache/update`，有进度、可取消。下载分两步：先写“本次请求唯一所有”的临时文件（`File.createTempFile`）
+  并核对长度与 SHA-256，再由控制器在“仍持有当前代数”的同一短临界区里原子改名成成品；失败/取消（包括卡在 EOF 读取时取消）
+  只删自己的临时文件，不轮扫、不删除其它临时文件或成品，因此旧下载不会破坏新下载，也不会留下可安装的残留。
+- 检查结果、下载进度/完成、失败与节流记录都在同一把锁内和代数（generation）一起提交：切换渠道或取消后，
+  已经跑起来的旧请求即使迟到，也不会改写新渠道的状态、节流或待安装结果。
+- 安装前核对：包名、versionCode/versionName 与 `update.json` 一致、签名者恰好 1 个且等于固定证书指纹、
+  已安装包证书同样是固定证书、版本必须更高（防降级）。任一不符就拒绝，不进入系统安装。
+- APK 只经 `FileProvider`（`local.abu.update.fileprovider`，仅暴露 `cache/update/`）以一次性读权限交给系统安装器；
+  系统未允许“安装未知来源应用”时只打开本应用的设置页，用户回来后再主动触发安装。
+- 校验失败、取消、渠道切换都会删除半成品；不使用 WebView、不持有家庭令牌、不连 Abu Go，也不在后台静默下载或安装。
+- Debug 测试包（`local.abu.debug`）不声明 `REQUEST_INSTALL_PACKAGES`、不带 FileProvider、`ABU_UPDATER_ENABLED=false`，
+  控制器拒绝下载与安装；`python3 app/src/test/verify-ui-mode.py` 会核对这条边界。
+
+### 已验与未验
+- 已验（本地）：`scripts/` 下 88 个用例（发布脚本、工作流静态契约、假 gh 合成链路，含两页分页、
+  “元数据上传中断后旧一对仍可用、下一轮恢复”、首发中断后从草稿续发、草稿无 Tag 不 PATCH ref、
+  历史 APK 资产 digest 不符拒发）、安卓 61 个更新模块单测（含 256 MiB 双边界、显式放行的迟到回调、EOF 取消与并发下载交错、调度器窗口内取消不残留临时文件）、
+  打包清单更新安装契约、真实签名 APK 的包名/版本/安装权限/单签名证书检查（临时自签证书），并确认
+  `verify-apk` 会拒绝非固定证书的 APK。
+- 未验：设置页 UI 接线（由 UI 负责人接入，契约见 `local/abu/update/UpdateController.kt` 的 `UpdateState` / `UpdatePhase`）；
+  固定设备上的渠道切换、下载与系统安装确认；真实 GitHub API/CDN 拉取；`commit-build` 预发行与 `vX.Y.Z` 正式发行的实际发布
+  （本轮只做静态与合成执行，未触发任何 GitHub 写入或真实签名）。
 
 ## 本机开发连接
 

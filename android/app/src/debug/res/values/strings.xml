@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- 测试包与正式包可同时安装，桌面名称必须能区分。 -->
+    <string name="app_name">Abu 测试版</string>
+</resources>
