@@ -5,6 +5,7 @@ import unittest
 
 ROOT = Path(__file__).resolve().parent.parent
 CI = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+CHECKS = (ROOT / ".github/workflows/checks.yml").read_text(encoding="utf-8")
 RELEASE = (ROOT / ".github/workflows/android-release.yml").read_text(encoding="utf-8")
 ACTION = (ROOT / ".github/actions/build-signed-apk/action.yml").read_text(encoding="utf-8")
 MAIN_GUARD = "if: github.event_name == 'push' && github.ref == 'refs/heads/main'"
@@ -46,20 +47,23 @@ class CiWorkflowTest(unittest.TestCase):
         self.jobs = job_blocks(CI)
 
     def test_debug_artifact_is_still_produced_on_main_push(self):
-        package_job = self.jobs["test-and-package"]
-        self.assertIn("name: abu-debug-apk", package_job)
-        self.assertIn("if: env.ABU_UPLOAD_DEBUG_APK == 'true'", package_job)
-        self.assertIn("path: android/app/build/outputs/apk/debug/app-debug.apk", package_job)
-        self.assertIn("workflow_call", top_level(CI)["on"])
-        self.assertIn("upload_debug_artifact", CI)
+        call = self.jobs["test-and-package"]
+        self.assertIn("uses: ./.github/workflows/checks.yml", call)
+        self.assertIn("upload_debug_artifact: 'true'", call)
+        checks = job_blocks(CHECKS)["test-and-package"]
+        self.assertIn("name: abu-debug-apk", checks)
+        self.assertIn("if: env.ABU_UPLOAD_DEBUG_APK == 'true'", checks)
+        self.assertIn("path: android/app/build/outputs/apk/debug/app-debug.apk", checks)
+        self.assertIn("workflow_call", top_level(CHECKS)["on"])
+        self.assertIn("upload_debug_artifact", CHECKS)
 
     def test_quality_gate_runs_script_and_manifest_contracts(self):
-        package_job = self.jobs["test-and-package"]
-        self.assertIn("python3 -m unittest discover -s scripts", package_job)
-        self.assertIn("verify-ui-mode.py", package_job)
-        self.assertIn(":app:testDebugUnitTest", package_job)
-        self.assertIn(":app:assembleDebug", package_job)
-        self.assertIn(":app:assembleRelease", package_job)
+        checks_job = job_blocks(CHECKS)["test-and-package"]
+        self.assertIn("python3 -m unittest discover -s scripts", checks_job)
+        self.assertIn("verify-ui-mode.py", checks_job)
+        self.assertIn(":app:testDebugUnitTest", checks_job)
+        self.assertIn(":app:assembleDebug", checks_job)
+        self.assertIn(":app:assembleRelease", checks_job)
 
     def test_commit_build_only_runs_for_main_pushes_with_the_rollout_variable(self):
         self.assertIn(COMMIT_GATE, self.jobs["commit-build"])
@@ -77,15 +81,39 @@ class CiWorkflowTest(unittest.TestCase):
         self.assertNotIn("ABU_COMMIT_CHANNEL_ENABLED", RELEASE)
 
     def test_normal_ci_still_tests_and_publishes_the_debug_artifact(self):
-        package_job = self.jobs["test-and-package"]
-        self.assertIn("name: abu-debug-apk", package_job)
-        self.assertIn("path: android/app/build/outputs/apk/debug/app-debug.apk", package_job)
-        self.assertNotIn(COMMIT_GATE, package_job)
+        call = self.jobs["test-and-package"]
+        self.assertIn("uses: ./.github/workflows/checks.yml", call)
+        checks = job_blocks(CHECKS)["test-and-package"]
+        self.assertIn("name: abu-debug-apk", checks)
+        self.assertIn("path: android/app/build/outputs/apk/debug/app-debug.apk", checks)
+        self.assertNotIn(COMMIT_GATE, call)
 
-    def test_only_the_publish_job_can_write(self):
+    def test_only_the_publish_jobs_can_write(self):
         writers = [name for name, body in self.jobs.items() if "contents: write" in body]
-        self.assertEqual(["publish-commit-build"], writers)
+        self.assertEqual(["publish-test-apk", "publish-commit-build"], writers)
         self.assertIn("permissions:\n  contents: read", CI)
+        self.assertIn("permissions:\n  contents: read", CHECKS)
+        self.assertNotIn("contents: write", CHECKS)
+
+    def test_test_apk_channel_only_publishes_verified_main_pushes(self):
+        publish = self.jobs["publish-test-apk"]
+        self.assertIn("needs: test-and-package", publish)
+        self.assertIn(MAIN_GUARD, publish)
+        self.assertIn("needs.test-and-package.result == 'success'", publish)
+        self.assertIn("actions/download-artifact", publish)
+        self.assertIn("name: abu-debug-apk", publish)
+        self.assertIn("python3 scripts/ci_test_apk.py publish", publish)
+        self.assertIn("--run-id", publish)
+        self.assertIn("--attempt", publish)
+        self.assertNotIn("secrets.", publish)
+        self.assertNotIn("vars.", publish)
+        self.assertIn("contents: write", publish)
+
+    def test_ci_is_push_only_and_not_a_reusable_entry(self):
+        triggers = top_level(CI)["on"]
+        self.assertNotIn("workflow_call", CI)
+        self.assertIn("push:", triggers)
+        self.assertIn("workflow_dispatch:", triggers)
 
     def test_commit_build_reuses_the_shared_signing_action(self):
         build = self.jobs["commit-build"]
@@ -122,16 +150,32 @@ class ReleaseWorkflowTest(unittest.TestCase):
         self.assertEqual(["publish"], writers)
         self.assertIn("python3 scripts/ci_release.py publish --folder dist", self.jobs["publish"])
         self.assertIn("gh api", self.jobs["publish"])
-        self.assertIn("uses: ./.github/workflows/ci.yml", self.jobs["checks"])
+        self.assertIn("uses: ./.github/workflows/checks.yml", self.jobs["checks"])
         self.assertIn("upload_debug_artifact: 'false'", self.jobs["checks"])
 
-    def test_release_gate_passes_repo_secrets_to_the_called_workflow(self):
-        self.assertIn("secrets: inherit", self.jobs["checks"])
+    def test_release_gate_uses_the_read_only_checks_workflow(self):
+        self.assertIn("uses: ./.github/workflows/checks.yml", self.jobs["checks"])
+        self.assertNotIn("secrets: inherit", RELEASE)
+
+
+class ChecksWorkflowTest(unittest.TestCase):
+    def setUp(self):
+        self.jobs = job_blocks(CHECKS)
+
+    def test_only_reusable_and_read_only(self):
+        triggers = top_level(CHECKS)["on"]
+        self.assertIn("workflow_call:", triggers)
+        self.assertNotIn("push:", triggers)
+        self.assertNotIn("workflow_dispatch", triggers)
+        self.assertEqual(["test-and-package"], list(self.jobs))
+        self.assertIn("permissions:\n  contents: read", CHECKS)
+        self.assertNotIn("contents: write", CHECKS)
+        self.assertNotIn("secrets.", CHECKS)
 
 
 class SigningContractTest(unittest.TestCase):
     def test_signing_material_only_reaches_steps_not_workflow_env(self):
-        for text in (CI, RELEASE):
+        for text in (CI, CHECKS, RELEASE):
             self.assertNotIn("ABU_RELEASE_KEYSTORE_BASE64:", text)
             self.assertNotRegex(text, r"\n\s+env:\s*\n\s+ABU_RELEASE_KEYSTORE_BASE64")
 

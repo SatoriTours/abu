@@ -13,7 +13,7 @@ import tempfile
 import unittest
 
 SCRIPTS = Path(__file__).resolve().parent
-MODULES = ["test_ci_release", "test_release_pipeline", "test_workflows"]
+MODULES = ["test_ci_release", "test_ci_test_apk", "test_release_pipeline", "test_workflows"]
 TOKEN_VARIABLES = ("GH_TOKEN", "GITHUB_TOKEN", "GH_CONFIG_DIR", "GITHUB_ENTERPRISE_TOKEN", "GH_HOST")
 FAKE_GH = """#!/bin/sh
 echo "FAKE_GH_CALLED $*" >> "$ABU_GH_MARKER"

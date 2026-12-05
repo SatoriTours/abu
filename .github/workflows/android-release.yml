@@ -80,10 +80,9 @@ jobs:
           retention-days: 7
 
   checks:
-    name: 复用 CI 质量门槛
+    name: 复用只读质量门槛
     needs: validate
-    uses: ./.github/workflows/ci.yml
-    secrets: inherit
+    uses: ./.github/workflows/checks.yml
     with:
       upload_debug_artifact: 'false'
 

@@ -82,8 +82,9 @@ Lint 仍有仓库既有警告（依赖、target SDK、图标、备份规则等�
 - 版本号只在构建时注入（`-PabuVersionCode` / `-PabuVersionName` / `-PabuVersionChannel`），不写回 git。
 
 ### 测试包与提交构建渠道（main push CI）
-推送到 main（或手动触发）`CI` 工作流（`.github/workflows/ci.yml`）后依次执行：
-1. `test-and-package`：后端 build/vet/race、`python3 -m unittest discover -s scripts`（发布脚本 + 工作流静态契约 +
+推送到 main（或手动触发）`CI` 工作流（`.github/workflows/ci.yml`）后依次执行
+（只读检查抽在 `.github/workflows/checks.yml`，由 `ci.yml` 与正式发布流程共同复用，调用方不会因此拿到写权限）：
+1. `test-and-package`（调用只读 `checks.yml`）：后端 build/vet/race、`python3 -m unittest discover -s scripts`（发布脚本 + 工作流静态契约 +
    合成 GitHub 链路）、安卓单测、Debug/Release 构建、Lint、`python3 app/src/test/verify-ui-mode.py`（含更新安装契约）；
    通过后上传 `abu-debug-apk`，解压即得到可安装的 `app-debug.apk`（`local.abu.debug`，名称“Abu 测试版”）。
 2. `commit-build`（仅 push 到 refs/heads/main）：分配测试版 versionCode/versionName，用**同一固定正式证书**签名构建，
@@ -95,8 +96,18 @@ Lint 仍有仓库既有警告（依赖、target SDK、图标、备份规则等�
    发布成功后只保留当前与上一版这一对资产（只动本应用命名的文件）。正式版仍用固定的 `update.json`。
    Tag 发布复用本流程时 ref 是 Tag，这两个 job 不会执行。
 
-Debug 测试包与提交构建包不是一回事：前者用调试证书、包名 `local.abu.debug`、不参与更新渠道；
-后者是正式包名与正式证书的测试渠道。
+4. `publish-test-apk`（同样只在 push 到 refs/heads/main 且上游成功时运行）：
+   下载本次 run 的 `abu-debug-apk`，确认是非空的 `local.abu.debug` 测试包后，投到固定**公共预发行**
+   `android-test`（标题「Abu 测试版」，永久预发布、不占 latest）。资产名包含 run 与提交：
+   `Abu-test-debug-run<run id>-a<attempt>-<sha12>.apk`；先上传资产、成功后才把说明里的下载链接换成最新资产，
+   旧资产保留不删，上传失败则说明继续指向上一次的可用链接。可下载：`gh release download android-test`。
+   投递前会读一次 main HEAD：只有本次提交仍是 main 时才更新入口，旧 run 重跑不会覆盖更新的测试入口；
+   若同名 `android-test` 不是预发行，或 Tag 已存在却指向别的提交，直接失败，不覆盖、不移动已有 ref。
+   该 job 不读任何签名秘密，也不看 `ABU_COMMIT_CHANNEL_ENABLED`。
+
+Debug 测试包、`android-test` 公共预发行和提交构建包是三件不同的事：`android-test` 是给测试者下载的
+调试签名包（`local.abu.debug`），只来自 CI 已验证产物，不参与应用内更新；`commit-build` 是正式包名、
+正式证书的签名测试渠道（上面第 2、3 步）；正式渠道仍只在 `vX.Y.Z` Tag 上发布。
 
 **当前状态与上线闸门**：设置页的“应用更新”入口还没有接线，所以签名测试渠道默认**关闭**——只有仓库变量
 `ABU_COMMIT_CHANNEL_ENABLED` 设为 `true`（且是普通 main push）时，`commit-build` /
@@ -110,7 +121,7 @@ Debug 测试包与提交构建包不是一回事：前者用调试证书、包�
 3. `.github/workflows/android-release.yml` 依次执行：
    - `validate`：Tag 格式、Tag 提交 == 检出提交、Tag 提交属于 main 历史（`gh api compare`）、分配正式版 versionCode
      （`prepare --channel stable --tag "$TAG"`，versionName 必须恰好等于 Tag）、核对已发布正式版的 `update.json` 基线；
-   - `checks`：复用 `ci.yml` 全量门槛（`secrets: inherit`，不上传 Debug 包）；
+   - `checks`：复用只读 `checks.yml` 全量门槛（不传 `secrets`、不上传 Debug 包）；
    - `build`：只用固定正式证书签名构建，校验包名 `local.abu`、versionName/versionCode、非 debuggable、
      `REQUEST_INSTALL_PACKAGES` 存在、签名者恰好 1 个且证书 SHA-256 等于 `ABU_RELEASE_CERT_SHA256`（即仓库内固定证书）；
    - `publish`：用 `gh release create --verify-tag` 只认已存在的 Tag（不自动创建、不移动正式 Tag），
