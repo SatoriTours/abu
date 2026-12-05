@@ -19,6 +19,34 @@ from ci_release import (
 
 SHA = "a" * 40
 
+def _guard_gh_calls(original):
+    """只拦截 gh 的可执行调用；aapt2/apksigner/git 等仍交给原实现。"""
+
+    def guarded(*args, **kwargs):
+        if args and os.path.basename(str(args[0])) == "gh":
+            raise AssertionError("测试未模拟 gh 调用，CI 无 gh 登录会失败：" + " ".join(str(part) for part in args))
+        return original(*args, **kwargs)
+
+    return guarded
+
+
+_GUARDED_PATCHERS = []
+
+
+def setUpModule():
+    """整个模块都禁止真实 gh：本机已登录也不能掩盖没模拟的调用。"""
+    for name in ("run", "run_quiet"):
+        patcher = patch("ci_release." + name, side_effect=_guard_gh_calls(getattr(ci_release, name)))
+        patcher.start()
+        _GUARDED_PATCHERS.append(patcher)
+
+
+def tearDownModule():
+    while _GUARDED_PATCHERS:
+        _GUARDED_PATCHERS.pop().stop()
+
+
+
 
 def info_for(channel="commit", count=1200, base="0.1.0", sha=SHA):
     return build_info(base, count, channel, sha)
@@ -252,10 +280,17 @@ class CommitChannelTest(unittest.TestCase):
     def publish(self, assets=(), existing=True, calls=None, verify=None):
         calls = calls if calls is not None else []
         release = {"id": 42, "tag_name": COMMIT_BUILD_TAG, "draft": False}
+
+        def quiet(*args):
+            calls.append(args)
+            return subprocess.CompletedProcess([], 0, "", "")
+
         with patch("ci_release.release_by_tag", return_value=release if existing else None), \
              patch("ci_release.release_assets", return_value=list(assets)), \
+             patch("ci_release.ref_exists", return_value=True), \
              patch("ci_release.verify_asset_identical", side_effect=verify) as verify_mock, \
-             patch("ci_release.run", side_effect=lambda *a: calls.append(a) or ""):
+             patch("ci_release.run", side_effect=lambda *a: calls.append(a) or ""), \
+             patch("ci_release.run_quiet", side_effect=quiet):
             result = publish_commit("SatoriTours/abu", self.dist, self.manifest(), self.notes)
         return result, calls, verify_mock
 
