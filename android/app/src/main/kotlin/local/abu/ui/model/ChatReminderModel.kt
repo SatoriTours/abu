@@ -11,6 +11,8 @@ import local.abu.data.ChatException
 import local.abu.data.ReminderDraft
 import local.abu.data.TaskException
 import local.abu.data.TaskPlan
+import local.abu.data.ChatMessage
+import local.abu.data.TaskScheduleClient
 import local.abu.data.TaskPlanInput
 import java.time.Instant
 import java.time.LocalDate
@@ -83,11 +85,13 @@ internal data class ReminderConfirmForm(
     val weeklyTime: String = "",
     val timeZone: String = defaultIanaTimeZone(),
     val editing: Boolean = false,
+    val kind: PlanKind = PlanKind.REMINDER,
+    val sessionId: String? = null,
 ) {
     fun missingOrInvalidReasons(now: Instant = Instant.now()): List<String> {
         val reasons = mutableListOf<String>()
         if (content.trimChatSpace().isEmpty()) {
-            reasons += "请填写提醒事项"
+            reasons += if (kind == PlanKind.AI_TASK) "请填写要执行的内容" else "请填写提醒事项"
         } else if (content.codePointCount(0, content.length) > TaskTextLimit) {
             reasons += "提醒事项最多 $TaskTextLimit 字符"
         }
@@ -132,7 +136,8 @@ internal data class ReminderConfirmForm(
                     id = planId,
                     botId = botId,
                     content = trimmedContent,
-                    kind = PlanKind.REMINDER.wire,
+                    kind = kind.wire,
+                    sessionId = sessionId,
                     frequency = PlanFrequency.ONCE.wire,
                     timeZone = tz,
                     runAt = instant.toString(),
@@ -144,7 +149,8 @@ internal data class ReminderConfirmForm(
                 id = planId,
                 botId = botId,
                 content = trimmedContent,
-                kind = PlanKind.REMINDER.wire,
+                kind = kind.wire,
+                sessionId = sessionId,
                 frequency = PlanFrequency.WEEKLY.wire,
                 timeZone = tz,
                 runAt = null,
@@ -155,7 +161,12 @@ internal data class ReminderConfirmForm(
     }
 
     companion object {
-        fun fromDraft(draft: ReminderDraft, timeZone: String, now: Instant = Instant.now()): ReminderConfirmForm {
+        fun fromDraft(
+            draft: ReminderDraft,
+            timeZone: String,
+            now: Instant = Instant.now(),
+            sessionId: String? = null,
+        ): ReminderConfirmForm {
             val tz = timeZone.takeIf(::isValidIanaTimeZone) ?: defaultIanaTimeZone()
             val zone = ZoneId.of(tz)
             val freq = when (draft.frequency) {
@@ -182,6 +193,7 @@ internal data class ReminderConfirmForm(
                 weeklyTime = weeklyTime,
                 timeZone = tz,
                 editing = false,
+                sessionId = sessionId,
             )
             // Automatically open inline editing when any required field is ambiguous or incomplete.
             return initial.copy(editing = initial.missingOrInvalidReasons(now).isNotEmpty())
@@ -192,7 +204,10 @@ internal data class ReminderConfirmForm(
 internal sealed class ReminderCardPhase {
     data object Loading : ReminderCardPhase()
     data class DraftReady(val form: ReminderConfirmForm) : ReminderCardPhase()
-    data class Confirmed(val plan: TaskPlan) : ReminderCardPhase()
+    data class Confirmed(val plan: TaskPlan) : ReminderCardPhase() {
+        val isAiTask: Boolean get() = plan.input.kind == PlanKind.AI_TASK.wire
+        val title: String get() = if (isAiTask) PlanKind.AI_TASK.label else "定时提醒"
+    }
     data object Deleted : ReminderCardPhase()
     data class FamilyAccountRequired(val message: String) : ReminderCardPhase()
     data class Error(val message: String, val allowManualDraft: Boolean = false) : ReminderCardPhase()
@@ -221,14 +236,87 @@ internal class ChatReminderCoordinator(
     private val clock: () -> Instant = { Instant.now() },
     private val defaultTimeZone: () -> String = { defaultIanaTimeZone() },
     private val onUnauthorized: () -> Unit = {},
+    private val currentSessionId: () -> String? = { null },
 ) {
     private val entries = mutableStateMapOf<String, ReminderCardEntry>()
     private var generation = 0L
+    private var lastDeliveryId = ""
+    private val checkedPlans = mutableSetOf<String>()
+
+    suspend fun reconcileDelivery(
+        token: String,
+        botId: String,
+        sessionId: String,
+        delivery: ChatMessage,
+        schedules: TaskScheduleClient,
+    ) {
+        if (token.isBlank() || !familyAccountEnabled() || delivery.taskDeliveryId.isEmpty() ||
+            delivery.botId != botId || delivery.sessionId != sessionId
+        ) return
+        val deliveredAt = parseRfc3339OrNull(delivery.createdAt) ?: return
+        if (lastDeliveryId != delivery.taskDeliveryId) {
+            lastDeliveryId = delivery.taskDeliveryId
+            checkedPlans.clear()
+        }
+        val gen = generation
+        // A delivery only signals that a due plan may have advanced. The exact scoped GET
+        // is authoritative; an active weekly plan need not finish when a result arrives.
+        for (entry in entries.values.toList()) {
+            if (generation != gen || lastDeliveryId != delivery.taskDeliveryId) return
+            val before = (entry.phase as? ReminderCardPhase.Confirmed)?.plan ?: continue
+            val next = parseRfc3339OrNull(before.nextAt.orEmpty()) ?: continue
+            if (entry.busy || before.status != "active" || before.input.kind != PlanKind.AI_TASK.wire ||
+                before.input.botId != botId || before.input.sessionId != sessionId || next > deliveredAt
+            ) continue
+            fun sameDelivery() = generation == gen && lastDeliveryId == delivery.taskDeliveryId
+            fun current() = sameDelivery() && entries[entry.planId] === entry
+            fun releaseCheck() {
+                if (sameDelivery()) checkedPlans.remove(entry.planId)
+            }
+            if (!current() || !checkedPlans.add(entry.planId)) continue
+            try {
+                val updated = schedules.get(token, botId, entry.planId, sessionId)
+                currentCoroutineContext().ensureActive()
+                if (!current()) {
+                    releaseCheck()
+                    continue
+                }
+                if (updated?.input != before.input) {
+                    entries[entry.planId] = entry.copy(error = "未能核对原定时计划，请刷新卡片。")
+                } else if (updated != before) {
+                    entries[entry.planId] = entry.copy(
+                        phase = ReminderCardPhase.Confirmed(updated), notice = null, error = null,
+                    )
+                }
+            } catch (e: CancellationException) {
+                releaseCheck()
+                throw e
+            } catch (e: TaskException) {
+                currentCoroutineContext().ensureActive()
+                if (!current()) {
+                    releaseCheck()
+                    continue
+                }
+                when {
+                    e.statusCode == 401 || e.code == "unauthorized" -> {
+                        onUnauthorized()
+                        return
+                    }
+                    e.code == "plan_deleted" -> entries[entry.planId] = ReminderCardEntry(
+                        entry.planId, ReminderCardPhase.Deleted,
+                    )
+                    else -> entries[entry.planId] = entry.copy(error = "暂时无法自动核对计划，请刷新卡片。")
+                }
+            }
+        }
+    }
 
     fun entryOf(planId: String): ReminderCardEntry = entries[planId] ?: ReminderCardEntry(planId)
 
     fun invalidate() {
         generation++
+        lastDeliveryId = ""
+        checkedPlans.clear()
         entries.clear()
     }
 
@@ -289,13 +377,14 @@ internal class ChatReminderCoordinator(
                 val draft = fetchDraft(token, botId, sessionId, messageId, tz)
                 currentCoroutineContext().ensureActive()
                 if (gen != generation) return
-                ReminderConfirmForm.fromDraft(draft, tz, clock())
+                ReminderConfirmForm.fromDraft(draft, tz, clock(), sessionId)
             } else {
                 ReminderConfirmForm(
                     content = fallbackContent,
                     frequency = null,
                     timeZone = tz,
                     editing = true,
+                    sessionId = sessionId,
                 )
             }
             entries[planId] = ReminderCardEntry(
@@ -349,7 +438,7 @@ internal class ChatReminderCoordinator(
         }
     }
 
-    fun openManualDraft(planId: String, initialContent: String) {
+    fun openManualDraft(planId: String, initialContent: String, sessionId: String? = currentSessionId()) {
         entries[planId] = ReminderCardEntry(
             planId = planId,
             phase = ReminderCardPhase.DraftReady(
@@ -358,6 +447,7 @@ internal class ChatReminderCoordinator(
                     frequency = PlanFrequency.ONCE,
                     timeZone = defaultTimeZone(),
                     editing = true,
+                    sessionId = sessionId,
                 ),
             ),
         )
@@ -399,10 +489,12 @@ internal class ChatReminderCoordinator(
             val created = createPlan(token, input)
             currentCoroutineContext().ensureActive()
             if (gen != generation) return null
+            val confirmed = ReminderCardPhase.Confirmed(created)
             entries[planId] = ReminderCardEntry(
                 planId = planId,
-                phase = ReminderCardPhase.Confirmed(created),
-                notice = "提醒已创建，到点将记录提醒并支持系统通知。",
+                phase = confirmed,
+                notice = if (confirmed.isAiTask) "AI 定时任务已创建，到点执行并把成功结果发回本会话。"
+                else "提醒已创建，到点将记录提醒并支持系统通知。",
             )
             created
         } catch (cancelled: CancellationException) {
@@ -458,7 +550,7 @@ internal class ChatReminderCoordinator(
                 ReminderCardEntry(
                     planId = planId,
                     phase = ReminderCardPhase.Confirmed(existing),
-                    notice = "该提醒计划已存在，未重复创建。",
+                    notice = "该计划已存在，未重复创建。",
                 )
             } else {
                 fallback.copy(busy = false, error = "提醒编号冲突，请刷新核对。")
@@ -489,7 +581,7 @@ internal class ChatReminderCoordinator(
             entries[planId] = ReminderCardEntry(
                 planId = planId,
                 phase = ReminderCardPhase.Deleted,
-                notice = "已取消该提醒。",
+                notice = "已取消该计划。",
             )
             true
         } catch (cancelled: CancellationException) {

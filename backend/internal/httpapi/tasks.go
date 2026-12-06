@@ -28,14 +28,20 @@ const (
 var taskIDPattern = regexp.MustCompile(`^[A-Za-z0-9_-]{1,128}$`)
 
 type task struct {
-	ID        string    `json:"id"`
-	BotID     string    `json:"botId"`
-	Content   string    `json:"content"`
-	Status    string    `json:"status"`
-	Result    string    `json:"result,omitempty"`
-	Error     string    `json:"error,omitempty"`
-	CreatedAt time.Time `json:"createdAt"`
-	UpdatedAt time.Time `json:"updatedAt"`
+	ID    string `json:"id"`
+	BotID string `json:"botId"`
+	// SessionID is set only for plan occurrences started from one conversation; the result is
+	// delivered back into that same session by the chat store.
+	SessionID string `json:"sessionId,omitempty"`
+	// DeliveryState exposes the chat handoff outcome separately from execution success.
+	DeliveryState string    `json:"deliveryState,omitempty"`
+	DeliveryError string    `json:"deliveryError,omitempty"`
+	Content       string    `json:"content"`
+	Status        string    `json:"status"`
+	Result        string    `json:"result,omitempty"`
+	Error         string    `json:"error,omitempty"`
+	CreatedAt     time.Time `json:"createdAt"`
+	UpdatedAt     time.Time `json:"updatedAt"`
 }
 
 type storedTask struct {
@@ -68,19 +74,61 @@ type TaskAPI struct {
 	mu    sync.Mutex
 	plans *planRuntime
 	*rowStore
-	bots          *Bots
-	provider      model.Completer
-	timeout       time.Duration
-	draftTimeout  time.Duration
-	handler       http.Handler
-	wake          chan struct{}
-	planWake      chan struct{}
-	done          chan struct{}
-	workerCtx     context.Context
-	stop          context.CancelFunc
-	flight        *taskFlight
-	storageFailed bool
-	generated     *Generated
+	bots              *Bots
+	provider          model.Completer
+	timeout           time.Duration
+	draftTimeout      time.Duration
+	handler           http.Handler
+	wake              chan struct{}
+	planWake          chan struct{}
+	done              chan struct{}
+	workerCtx         context.Context
+	stop              context.CancelFunc
+	flight            *taskFlight
+	storageFailed     bool
+	generated         *Generated
+	resultSink        taskResultSink
+	sessionExists     func(botID, sessionID string) bool
+	deliveryCursor    int64
+	deliveryScanLimit int
+}
+
+// setDeliveryScanLimitForTest bounds one delivery batch; the sweep continues across batches.
+func (s *TaskAPI) setDeliveryScanLimitForTest(n int) {
+	if n < 1 {
+		n = 1
+	}
+	s.mu.Lock()
+	s.deliveryScanLimit = n
+	s.mu.Unlock()
+}
+
+const deliverySweepCap = 1024
+
+// taskResultSink lets the scheduler hand a finished occurrence back to the conversation that
+// created it without coupling the task store to chat storage internals.
+type taskResultSink interface {
+	DeliverTaskResult(botID, sessionID, taskID, content string) error
+}
+
+func (s *TaskAPI) resultSinkSnapshot() taskResultSink {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.resultSink
+}
+
+func (s *TaskAPI) SetResultSink(sink taskResultSink) {
+	s.mu.Lock()
+	s.resultSink = sink
+	s.mu.Unlock()
+	// A restart re-inherits finished runs whose handoff never committed; retry via the existing
+	// worker wake-up instead of adding a polling process.
+	s.notify()
+}
+
+// SetSessionLookup binds plan validation to the chat store of the same private space.
+func (s *TaskAPI) SetSessionLookup(exists func(botID, sessionID string) bool) {
+	s.sessionExists = exists
 }
 
 func NewTaskAPI(path, token string, provider model.Completer, timeout time.Duration) (*TaskAPI, error) {
@@ -239,6 +287,15 @@ func (s *TaskAPI) list(w http.ResponseWriter, r *http.Request) {
 		}
 		q.Del("before")
 	}
+	sessionID := q.Get("sessionId")
+	legacy := q.Get("legacy") == "true"
+	if q.Has("legacy") && q.Get("legacy") != "true" || q.Has("sessionId") && !taskIDPattern.MatchString(sessionID) ||
+		sessionID != "" && q.Has("legacy") {
+		apiError(w, 400, "invalid_task")
+		return
+	}
+	q.Del("sessionId")
+	q.Del("legacy")
 	scope := r.Clone(r.Context())
 	scope.URL.RawQuery = q.Encode()
 	id, all, ok := queryBotID(scope, true)
@@ -255,8 +312,15 @@ func (s *TaskAPI) list(w http.ResponseWriter, r *http.Request) {
 	where := "kind='task'"
 	args := []any{}
 	if !all {
-		where += " AND bot=? AND session=''"
+		where += " AND bot=?"
 		args = append(args, id)
+	}
+	// Task rows carry their conversation in the scope column, so filtering happens before paging.
+	if sessionID != "" {
+		where += " AND session=?"
+		args = append(args, sessionID)
+	} else if legacy {
+		where += " AND session=''"
 	}
 	if before > 0 {
 		where += " AND seq<?"
@@ -299,6 +363,8 @@ func (s *TaskAPI) list(w http.ResponseWriter, r *http.Request) {
 		NextBefore string `json:"nextBefore,omitempty"`
 	}{s.availability(), tasks, cursor}
 	s.mu.Unlock()
+	// Loading the task list also reconciles a finished occurrence whose chat handoff is pending.
+	s.notify()
 	writeJSON(w, http.StatusOK, response)
 }
 
@@ -311,16 +377,21 @@ func (s *TaskAPI) create(w http.ResponseWriter, r *http.Request) {
 		badTaskBody(w, err)
 		return
 	}
-	fields, ok := scopedBody(raw, []string{"id", "content"}, nil)
+	fields, ok := scopedBody(raw, []string{"id", "content"}, []string{"sessionId"})
 	var input task
-	if !ok || json.Unmarshal(raw, &input) != nil || !taskIDPattern.MatchString(input.ID) || !validTaskText(input.Content) {
+	if !ok || json.Unmarshal(raw, &input) != nil || !taskIDPattern.MatchString(input.ID) || !validTaskText(input.Content) ||
+		(input.SessionID != "" && !taskIDPattern.MatchString(input.SessionID)) {
 		taskError(w, http.StatusBadRequest, "invalid_task")
+		return
+	}
+	if input.SessionID != "" && s.sessionExists != nil && !s.sessionExists(bodyBotID(fields), input.SessionID) {
+		taskError(w, http.StatusNotFound, "session_not_found")
 		return
 	}
 	// The role read lock is held across the persisted task row, so a concurrent role deletion
 	// cannot remove the role between the existence check and this write.
 	if status, code := s.bots.withBotReadLock(bodyBotID(fields), func(bot Bot) {
-		response, status, code := s.submit(bot, input.ID, input.Content)
+		response, status, code := s.submit(bot, input.ID, input.Content, input.SessionID)
 		if code != "" {
 			taskError(w, status, code)
 			return
@@ -331,12 +402,12 @@ func (s *TaskAPI) create(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func (s *TaskAPI) submit(bot Bot, id, content string) (taskResponse, int, string) {
+func (s *TaskAPI) submit(bot Bot, id, content, sessionID string) (taskResponse, int, string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	row, e := s.get(bot.ID, id)
 	if e == nil {
-		if row.Content != content {
+		if row.Content != content || row.SessionID != sessionID {
 			return taskResponse{}, http.StatusConflict, "id_conflict"
 		}
 		return taskResponse{s.availability(), s.visible(row).task}, http.StatusOK, ""
@@ -357,7 +428,7 @@ func (s *TaskAPI) submit(bot Bot, id, content string) (taskResponse, int, string
 		return taskResponse{}, 409, "task_limit"
 	}
 	now := time.Now().UTC()
-	entry := task{ID: id, BotID: bot.ID, Content: content, Status: "queued", CreatedAt: now, UpdatedAt: now}
+	entry := task{ID: id, BotID: bot.ID, SessionID: sessionID, Content: content, Status: "queued", CreatedAt: now, UpdatedAt: now}
 	if !s.persist(storedTask{task: entry, Instructions: bot.Instructions}) {
 		return taskResponse{}, http.StatusServiceUnavailable, "storage_unavailable"
 	}
@@ -542,8 +613,9 @@ func (s *TaskAPI) notify() {
 func (s *TaskAPI) run() {
 	for s.workerCtx.Err() == nil && (s.plans == nil || s.plans.active()) {
 		text := s.runNext()
+		delivered := s.deliverPending()
 		generated := (s.plans == nil || s.plans.foreground.Load() && s.plans.active()) && s.generated.runNext(s.workerCtx, s.provider, s.timeout, s.draftTimeout)
-		if text || generated {
+		if text || delivered || generated {
 			continue
 		}
 		select {
@@ -590,7 +662,13 @@ func (s *TaskAPI) runNext() bool {
 	timedOut := errors.Is(ctx.Err(), context.DeadlineExceeded) || errors.Is(err, context.DeadlineExceeded)
 
 	s.mu.Lock()
-	defer s.mu.Unlock()
+	var deliverBot, deliverSession, deliverTask, deliverText string
+	defer func() {
+		s.mu.Unlock()
+		if deliverTask != "" {
+			s.persistDelivery(deliverBot, deliverTask, deliverSession, deliverText)
+		}
+	}()
 	defer cancel()
 	defer func() { s.flight = nil }()
 	row, e = readOne[storedTask](s, "kind='task' AND seq=? AND bot=? AND id=?", f.seq, f.bot, f.id)
@@ -623,9 +701,120 @@ func (s *TaskAPI) runNext() bool {
 		}
 		if strings.TrimSpace(output) == "" {
 			s.change(&row, "failed", "", "model_failed")
-		} else {
-			s.change(&row, "completed", output, "")
+		} else if s.change(&row, "completed", output, "") && row.SessionID != "" {
+			deliverBot, deliverSession, deliverTask, deliverText = row.BotID, row.SessionID, row.ID, output
 		}
 	}
 	return true
+}
+
+// persistDelivery writes the chat handoff and durably records its outcome. A temporary sink error
+// keeps the completed result retryable; a permanent one is terminal so it cannot block others.
+func (s *TaskAPI) persistDelivery(botID, taskID, sessionID, text string) {
+	sink := s.resultSinkSnapshot()
+	if sink == nil {
+		return
+	}
+	s.recordDelivery(botID, taskID, sink.DeliverTaskResult(botID, sessionID, taskID, text))
+}
+
+// recordDelivery persists one handoff outcome without executing it.
+func (s *TaskAPI) recordDelivery(botID, taskID string, err error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	row, e := readOne[storedTask](s, "kind='task' AND bot=? AND id=?", botID, taskID)
+	if e != nil {
+		return
+	}
+	switch {
+	case err == nil:
+		row.DeliveryState, row.DeliveryError = "delivered", ""
+	case errors.Is(err, errTaskDeliveryPermanent):
+		row.DeliveryState, row.DeliveryError = "undeliverable", "permanent"
+	default:
+		row.DeliveryState, row.DeliveryError = "failed", "temporary"
+	}
+	s.persist(row)
+}
+
+type pendingDelivery struct {
+	seq int64
+	row storedTask
+}
+
+func (s *TaskAPI) pendingDeliveryBatch(cursor int64) ([]pendingDelivery, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	limit := s.deliveryScanLimit
+	if limit < 1 {
+		limit = 64
+	}
+	rs, e := s.Query("SELECT seq,data FROM records WHERE kind='task' AND state='completed' AND session != '' "+
+		"AND coalesce(json_extract(data,'$.deliveryState'),'') NOT IN ('delivered','undeliverable') "+
+		"AND seq>? ORDER BY seq LIMIT ?", cursor, limit)
+	if e != nil {
+		return nil, e
+	}
+	defer rs.Close()
+	out := []pendingDelivery{}
+	for rs.Next() {
+		var seq int64
+		var raw []byte
+		if e := rs.Scan(&seq, &raw); e != nil {
+			return nil, e
+		}
+		var row storedTask
+		if e := json.Unmarshal(raw, &row); e != nil {
+			return nil, e
+		}
+		out = append(out, pendingDelivery{seq: seq, row: row})
+	}
+	return out, rs.Err()
+}
+
+// deliverPending sweeps finished occurrences whose handoff is not final. It advances a bounded
+// cursor across batches, attempts each row at most once per call, marks permanent failures terminal,
+// and leaves temporary ones retryable for the next wake (startup, task-list load, new work).
+func (s *TaskAPI) deliverPending() bool {
+	sink := s.resultSinkSnapshot()
+	if sink == nil {
+		return false
+	}
+	s.mu.Lock()
+	cursor := s.deliveryCursor
+	disabled := s.storageFailed || s.workerCtx.Err() != nil
+	s.mu.Unlock()
+	if disabled {
+		return false
+	}
+	attempted := 0
+	deliveredAny := false
+	reachedEnd := false
+	for attempted < deliverySweepCap {
+		rows, e := s.pendingDeliveryBatch(cursor)
+		if e != nil {
+			break
+		}
+		if len(rows) == 0 {
+			reachedEnd = true
+			break
+		}
+		for _, pending := range rows {
+			err := sink.DeliverTaskResult(pending.row.BotID, pending.row.SessionID, pending.row.ID, pending.row.Result)
+			if err == nil {
+				deliveredAny = true
+			}
+			s.recordDelivery(pending.row.BotID, pending.row.ID, err)
+			cursor = pending.seq
+			attempted++
+		}
+	}
+	s.mu.Lock()
+	if reachedEnd {
+		s.deliveryCursor = 0
+	} else {
+		s.deliveryCursor = cursor
+	}
+	s.mu.Unlock()
+	return deliveredAny || attempted > 0 && !reachedEnd
 }

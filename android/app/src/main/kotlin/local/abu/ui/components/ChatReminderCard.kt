@@ -24,6 +24,7 @@ import kotlinx.coroutines.launch
 import local.abu.data.ChatMessage
 import local.abu.ui.model.ChatReminderCoordinator
 import local.abu.ui.model.PlanFrequency
+import local.abu.ui.model.PlanKind
 import local.abu.ui.model.ReminderCardEntry
 import local.abu.ui.model.ReminderCardPhase
 import local.abu.ui.model.ReminderConfirmForm
@@ -154,13 +155,22 @@ private fun ReminderCardSurface(
     val colors = MaterialTheme.colorScheme
     var confirmCancel by remember(entry.planId) { mutableStateOf(false) }
 
+    val confirmedIsAiTask = (entry.phase as? ReminderCardPhase.Confirmed)?.isAiTask == true
     if (confirmCancel) {
         AlertDialog(
             onDismissRequest = { confirmCancel = false },
             containerColor = colors.surface,
             shape = RoundedCornerShape(22.dp),
-            title = { Text("取消这条提醒？", fontWeight = FontWeight.SemiBold) },
-            text = { Text("取消后将删除该定时提醒计划，到点不再触发通知。", color = colors.onSurfaceVariant) },
+            title = {
+                Text(if (confirmedIsAiTask) "取消这个 AI 定时任务？" else "取消这条提醒？", fontWeight = FontWeight.SemiBold)
+            },
+            text = {
+                Text(
+                    if (confirmedIsAiTask) "取消后将删除该计划，不再触发后续执行。"
+                    else "取消后将删除该定时提醒计划，到点不再触发通知。",
+                    color = colors.onSurfaceVariant,
+                )
+            },
             dismissButton = { TextButton(onClick = { confirmCancel = false }) { Text("保留") } },
             confirmButton = {
                 TextButton(
@@ -224,13 +234,13 @@ private fun ReminderCardSurface(
                     ) {
                         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                             Text(
-                                "提醒已取消",
+                                "计划已取消",
                                 style = MaterialTheme.typography.titleSmall,
                                 fontWeight = FontWeight.SemiBold,
                                 color = colors.onSurfaceVariant,
                             )
                             Text(
-                                "原提醒计划已删除，不会再触发通知。",
+                                "原计划已删除，不会再触发。",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = colors.onSurfaceVariant,
                             )
@@ -296,7 +306,7 @@ private fun ReminderCardSurface(
                             horizontalArrangement = Arrangement.spacedBy(6.dp),
                         ) {
                             Text(
-                                "定时提醒",
+                                phase.title,
                                 style = MaterialTheme.typography.titleSmall,
                                 fontWeight = FontWeight.SemiBold,
                                 color = colors.onSurface,
@@ -341,15 +351,16 @@ private fun ReminderCardSurface(
                         color = colors.onSurfaceVariant,
                     )
                     plan.nextAt?.let { next ->
+                        val nextLabel = if (phase.isAiTask) "下次执行" else "下次提醒"
                         Text(
-                            "下次提醒：${formatPlanInstant(next, plan.input.timeZone)}",
+                            "$nextLabel：${formatPlanInstant(next, plan.input.timeZone)}",
                             style = MaterialTheme.typography.labelMedium,
                             color = colors.primary,
                         )
                     }
                     entry.notice?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = colors.primary) }
                     entry.error?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = colors.error) }
-                    if (plan.status == "active" && (!notificationsEnabled || !notificationsSystemAllowed)) {
+                    if (!phase.isAiTask && plan.status == "active" && (!notificationsEnabled || !notificationsSystemAllowed)) {
                         Surface(
                             shape = RoundedCornerShape(12.dp),
                             color = colors.secondaryContainer.copy(alpha = 0.65f),
@@ -383,7 +394,12 @@ private fun ReminderCardSurface(
                             TextButton(
                                 enabled = !entry.busy && token.isNotBlank(),
                                 onClick = { confirmCancel = true },
-                            ) { Text(if (entry.busy) "取消中…" else "取消提醒", color = colors.error) }
+                            ) {
+                                Text(
+                                    if (entry.busy) "取消中…" else if (phase.isAiTask) "取消计划" else "取消提醒",
+                                    color = colors.error,
+                                )
+                            }
                         }
                     }
                 }
@@ -427,7 +443,8 @@ private fun ReminderCardSurface(
 
                     if (!showEditor) {
                         Text(
-                            "事项：${form.content.trim()}",
+                            if (form.kind == PlanKind.AI_TASK) "执行内容：${form.content.trim()}"
+                            else "事项：${form.content.trim()}",
                             style = MaterialTheme.typography.bodyMedium,
                             color = colors.onSurface,
                         )
@@ -442,7 +459,11 @@ private fun ReminderCardSurface(
                             color = colors.onSurfaceVariant,
                         )
                         Text(
-                            "时区：${form.timeZone}（到点仅提醒，不调用模型）",
+                            if (form.kind == PlanKind.AI_TASK) {
+                                "时区：${form.timeZone}（到点执行一次，并把结果发回本会话）"
+                            } else {
+                                "时区：${form.timeZone}（到点仅提醒，不调用模型）"
+                            },
                             style = MaterialTheme.typography.bodySmall,
                             color = colors.onSurfaceVariant,
                         )
@@ -533,11 +554,50 @@ private fun ReminderDraftEditorFields(
 ) {
     val colors = MaterialTheme.colorScheme
     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        Text("到点做什么", style = MaterialTheme.typography.labelMedium, color = colors.onSurfaceVariant)
+        Row(
+            Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(12.dp))
+                .background(colors.surfaceVariant)
+                .padding(4.dp)
+                .selectableGroup(),
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            PlanKind.entries.forEach { option ->
+                val selected = form.kind == option
+                Box(
+                    Modifier
+                        .weight(1f)
+                        .height(38.dp)
+                        .clip(RoundedCornerShape(9.dp))
+                        .background(if (selected) colors.surface else Color.Transparent)
+                        .selectable(selected = selected, enabled = enabled, role = Role.RadioButton) {
+                            onChange(form.copy(kind = option))
+                        },
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        if (option == PlanKind.AI_TASK) "执行并发回本会话" else "仅提醒",
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                        color = if (selected) colors.onSurface else colors.onSurfaceVariant,
+                    )
+                }
+            }
+        }
+        if (form.kind == PlanKind.AI_TASK) {
+            Text(
+                "到点会调用模型执行这条内容，并把结果作为一条消息发回当前会话；不会创建新的外部资讯来源。",
+                style = MaterialTheme.typography.bodySmall,
+                color = colors.onSurfaceVariant,
+            )
+        }
         AbuTextField(
             value = form.content,
             onValueChange = { if (it.length <= 8000) onChange(form.copy(content = it)) },
-            label = "提醒事项",
-            placeholder = "例如：倒垃圾、吃药、开会",
+            label = if (form.kind == PlanKind.AI_TASK) "执行内容" else "提醒事项",
+            placeholder = if (form.kind == PlanKind.AI_TASK) "例如：每天早上九点整理已保存的科技资讯" else "例如：倒垃圾、吃药、开会",
             enabled = enabled,
             singleLine = false,
             minLines = 1,

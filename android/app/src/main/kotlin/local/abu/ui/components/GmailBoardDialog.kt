@@ -29,7 +29,7 @@ import local.abu.ui.model.GmailState
 import local.abu.ui.model.formatSessionTimestamp
 
 @Composable
-internal fun GmailBoardDialog(
+internal fun GmailBoardContent(
     gmail: GmailState,
     onRefreshStatus: () -> Unit,
     onStartConnect: () -> Unit,
@@ -40,6 +40,7 @@ internal fun GmailBoardDialog(
     onOpenMessage: (String) -> Unit,
     onDisconnect: () -> Unit,
     onDismiss: () -> Unit,
+    modifier: Modifier = Modifier.fillMaxWidth(0.95f).fillMaxHeight(0.88f),
 ) {
     val colors = MaterialTheme.colorScheme
     val lifecycle = LocalLifecycleOwner.current.lifecycle
@@ -99,19 +100,8 @@ internal fun GmailBoardDialog(
         )
     }
 
-    Dialog(
-        onDismissRequest = {
-            if (!gmail.busy) {
-                gmail.onBoardClosed()
-                onDismiss()
-            }
-        },
-        properties = DialogProperties(usePlatformDefaultWidth = false),
-    ) {
         Surface(
-            modifier = Modifier
-                .fillMaxWidth(0.95f)
-                .fillMaxHeight(0.88f),
+            modifier = modifier,
             shape = RoundedCornerShape(24.dp),
             color = colors.surface,
             border = BorderStroke(0.75.dp, colors.outlineVariant),
@@ -513,7 +503,73 @@ internal fun GmailBoardDialog(
                 }
             }
         }
+
+}
+
+@Composable
+internal fun GmailBoardDialog(
+    gmail: GmailState,
+    onRefreshStatus: () -> Unit,
+    onStartConnect: () -> Unit,
+    onConfirmConnect: () -> Unit,
+    onCancelConnect: () -> Unit,
+    onLoadInbox: () -> Unit,
+    onLoadMoreInbox: () -> Unit,
+    onOpenMessage: (String) -> Unit,
+    onDisconnect: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    Dialog(
+        onDismissRequest = {
+            if (!gmail.busy) {
+                gmail.onBoardClosed()
+                onDismiss()
+            }
+        },
+        properties = DialogProperties(usePlatformDefaultWidth = false),
+    ) {
+        GmailBoardContent(
+            gmail = gmail,
+            onRefreshStatus = onRefreshStatus,
+            onStartConnect = onStartConnect,
+            onConfirmConnect = onConfirmConnect,
+            onCancelConnect = onCancelConnect,
+            onLoadInbox = onLoadInbox,
+            onLoadMoreInbox = onLoadMoreInbox,
+            onOpenMessage = onOpenMessage,
+            onDisconnect = onDisconnect,
+            onDismiss = onDismiss,
+        )
     }
+}
+
+/** Right-side settings page variant: no modal dialog. */
+@Composable
+internal fun GmailBoardPage(
+    gmail: GmailState,
+    onRefreshStatus: () -> Unit,
+    onStartConnect: () -> Unit,
+    onConfirmConnect: () -> Unit,
+    onCancelConnect: () -> Unit,
+    onLoadInbox: () -> Unit,
+    onLoadMoreInbox: () -> Unit,
+    onOpenMessage: (String) -> Unit,
+    onDisconnect: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    GmailBoardContent(
+        gmail = gmail,
+        onRefreshStatus = onRefreshStatus,
+        onStartConnect = onStartConnect,
+        onConfirmConnect = onConfirmConnect,
+        onCancelConnect = onCancelConnect,
+        onLoadInbox = onLoadInbox,
+        onLoadMoreInbox = onLoadMoreInbox,
+        onOpenMessage = onOpenMessage,
+        onDisconnect = onDisconnect,
+        onDismiss = onDismiss,
+        modifier = Modifier.fillMaxSize(),
+    )
 }
 
 @Composable

@@ -71,6 +71,9 @@ internal fun TasksScreen(
     onLoadOlderPlanHistory: () -> Unit,
     onEnableNotifications: () -> Unit,
     onDisableNotifications: () -> Unit,
+    onBack: (() -> Unit)? = null,
+    sessionTitle: String? = null,
+    onLegacyView: (Boolean) -> Unit = {},
 ) {
     LifecycleEventEffect(Lifecycle.Event.ON_RESUME) { onRefresh() }
     val context = LocalContext.current
@@ -80,6 +83,8 @@ internal fun TasksScreen(
     val pending = state.pending
     val selected = state.selectedBotId
     var filterOpen by remember { mutableStateOf(false) }
+    var legacyView by remember(state.sessionFilter) { mutableStateOf(false) }
+    val listedTasks = if (legacyView) state.legacyTasks else state.visibleTasks
     fun botName(id: String) = bots.firstOrNull { it.id == id }?.name ?: id
 
     val permissionLauncher = rememberLauncherForActivityResult(
@@ -111,12 +116,44 @@ internal fun TasksScreen(
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Text("任务", fontSize = 26.sp, fontWeight = FontWeight.SemiBold)
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        if (onBack != null) {
+                            TextButton(onClick = onBack) { Text("返回") }
+                        }
+                        Text("任务与定时", fontSize = 22.sp, fontWeight = FontWeight.SemiBold)
+                    }
                     TextButton(
                         onClick = onRefresh,
                         enabled = state.hasToken && !state.busy && !schedules.busy,
                     ) {
                         Text("刷新")
+                    }
+                }
+            }
+            if (state.sessionFilter != null) {
+                item {
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.6f),
+                    ) {
+                        Row(
+                            Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Text(
+                                if (legacyView) "历史任务（无会话归属）" else "仅本会话任务" + (sessionTitle?.let { " · " + it } ?: ""),
+                                Modifier.weight(1f),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSecondaryContainer,
+                            )
+                            TextButton(onClick = {
+                                legacyView = !legacyView
+                                onLegacyView(legacyView)
+                            }) {
+                                Text(if (legacyView) "返回本会话" else "历史任务")
+                            }
+                        }
                     }
                 }
             }
@@ -276,7 +313,7 @@ internal fun TasksScreen(
             item {
                 Text("任务记录", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
             }
-            if (state.visibleTasks.isEmpty()) {
+            if (listedTasks.isEmpty()) {
                 item {
                     val message = when {
                         !state.hasToken -> "登录后可读取任务记录。"
@@ -288,7 +325,7 @@ internal fun TasksScreen(
                 }
             }
 
-            items(state.visibleTasks.asReversed(), key = { "${it.botId}:${it.id}" }) { task ->
+            items(listedTasks.asReversed(), key = { "${it.botId}:${it.id}" }) { task ->
                 TaskCard(
                     task = task,
                     botName = botName(task.botId),

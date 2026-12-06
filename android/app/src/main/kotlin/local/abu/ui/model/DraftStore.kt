@@ -11,6 +11,13 @@ internal interface DraftStorage {
     fun clearConfirmed(botId: String, sessionId: String, revision: String)
     fun removeSession(botId: String, sessionId: String)
     fun removeBot(botId: String)
+
+    /** Clears only entries whose bot id starts with [prefix]; other accounts stay untouched. */
+    fun clearScope(prefix: String) {}
+
+    /** One-time move of entries written under the pre-mode identity key. */
+    fun migrateScope(from: String, to: String) {}
+
     fun clearAll()
 }
 
@@ -34,6 +41,18 @@ internal class InMemoryDraftStorage : DraftStorage {
 
     override fun removeBot(botId: String) {
         entries.keys.removeAll { it.first == botId }
+    }
+
+    override fun clearScope(prefix: String) {
+        entries.keys.removeAll { it.first.startsWith(prefix) }
+    }
+
+    override fun migrateScope(from: String, to: String) {
+        val moved = entries.entries.filter { it.key.first.startsWith(from) }
+        moved.forEach { (key, value) ->
+            entries.remove(key)
+            entries[(to + key.first.removePrefix(from)) to key.second] = value
+        }
     }
 
     override fun clearAll() {
@@ -75,6 +94,21 @@ internal class SharedPrefsDraftStorage(context: Context) : DraftStorage {
         editor.apply()
     }
 
+    override fun clearScope(prefix: String) {
+        val editor = prefs.edit()
+        prefs.all.keys.filter { it.startsWith(prefix) }.forEach(editor::remove)
+        editor.apply()
+    }
+
+    override fun migrateScope(from: String, to: String) {
+        val editor = prefs.edit()
+        prefs.all.keys.filter { it.startsWith(from) }.forEach { key ->
+            (prefs.all[key] as? String)?.let { value -> editor.putString(to + key.removePrefix(from), value) }
+            editor.remove(key)
+        }
+        editor.apply()
+    }
+
     override fun clearAll() {
         prefs.edit().clear().apply()
     }
@@ -84,4 +118,41 @@ internal class SharedPrefsDraftStorage(context: Context) : DraftStorage {
     private companion object {
         const val PREFS_NAME = "abu_chat_drafts"
     }
+}
+
+/**
+ * Namespaces every draft key by connection account so switching servers or family members keeps
+ * each member's unsent drafts exactly where they left them.
+ */
+internal class AccountScopedDraftStorage(
+    private val base: DraftStorage,
+    accountKey: String,
+    legacyAccountKey: String? = null,
+) : DraftStorage {
+    private val scope = accountKey + 0.toChar()
+
+    init {
+        if (legacyAccountKey != null && legacyAccountKey != accountKey) {
+            base.migrateScope(legacyAccountKey + 0.toChar(), scope)
+        }
+    }
+
+    private fun scoped(botId: String) = scope + botId
+
+    override fun load(botId: String, sessionId: String): ChatDraft = base.load(scoped(botId), sessionId)
+
+    override fun save(botId: String, sessionId: String, draft: ChatDraft) =
+        base.save(scoped(botId), sessionId, draft)
+
+    override fun clearConfirmed(botId: String, sessionId: String, revision: String) =
+        base.clearConfirmed(scoped(botId), sessionId, revision)
+
+    override fun removeSession(botId: String, sessionId: String) =
+        base.removeSession(scoped(botId), sessionId)
+
+    override fun removeBot(botId: String) = base.removeBot(scoped(botId))
+
+    override fun clearScope(prefix: String) = base.clearScope(scope + prefix)
+
+    override fun clearAll() = base.clearScope(scope)
 }

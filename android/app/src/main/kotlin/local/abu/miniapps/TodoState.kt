@@ -3,8 +3,10 @@ package local.abu.miniapps
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.first
 import kotlinx.serialization.json.*
 import local.abu.data.AppCatalogEntry
 import local.abu.data.AppsClient
@@ -138,8 +140,14 @@ internal class TodoState(
     }
 
     suspend fun open() {
-        if (!hasToken || busy || authRejected) return
+        if (!hasToken || authRejected || (busy && viewing)) return
+        val owner = generation
         viewing = true
+        // A catalog refresh must not swallow an explicit first open.
+        if (busy) {
+            snapshotFlow { !busy || generation != owner || !viewing }.first { it }
+            if (generation != owner || !viewing || authRejected) return
+        }
         perform { current ->
             if (bundle == null) {
                 val local = preferred ?: catalog?.currentVersion ?: cachedVersions.lastOrNull()

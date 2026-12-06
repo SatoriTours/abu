@@ -11,6 +11,28 @@ class TaskScheduleClientTest {
     private val input = TaskPlanInput("p1", "abu", "提醒", "reminder", "weekly", "Asia/Shanghai", weekday = 1, localTime = "09:00")
     private val plan = """{"id":"p1","botId":"abu","content":"提醒","kind":"reminder","frequency":"weekly","timeZone":"Asia/Shanghai","weekday":1,"localTime":"09:00","status":"active","nextAt":"2027-03-01T01:00:00Z"}"""
 
+    @Test fun planBindsToConversationOnlyWhenProvided() = runBlocking {
+        var posted: kotlinx.serialization.json.JsonObject? = null
+        val bound = """{"id":"p1","botId":"abu","content":"提醒","kind":"ai_task","frequency":"weekly","timeZone":"Asia/Shanghai","weekday":1,"localTime":"09:00","sessionId":"default","status":"active","nextAt":"2027-03-01T01:00:00Z"}"""
+        HttpClient(MockEngine { r ->
+            posted = Json.parseToJsonElement(r.body.toByteArray().decodeToString()).jsonObject
+            respond("""{"plan":$bound}""", HttpStatusCode.Created)
+        }) { followRedirects = false }.use { http ->
+            val client = TaskScheduleClient(http, { "https://home.example.com" })
+            val aiInput = input.copy(kind = "ai_task", sessionId = "default")
+            val created = client.create("tok", aiInput)
+            assertEquals("default", created.input.sessionId)
+            assertEquals("default", posted!!["sessionId"]!!.jsonPrimitive.content)
+        }
+        HttpClient(MockEngine { r ->
+            posted = Json.parseToJsonElement(r.body.toByteArray().decodeToString()).jsonObject
+            respond("""{"plan":$plan}""", HttpStatusCode.Created)
+        }) { followRedirects = false }.use { http ->
+            TaskScheduleClient(http, { "https://home.example.com" }).create("tok", input)
+            assertFalse("sessionId" in posted!!)
+        }
+    }
+
     @Test fun planRequestsPreserveRoleAndOnlyExplicitActionsWrite() = runBlocking {
         val calls = mutableListOf<HttpMethod>()
         HttpClient(MockEngine { r ->

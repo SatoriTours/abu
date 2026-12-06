@@ -81,6 +81,16 @@ func newSpace(dir, token string, provider model.Completer, plans *planRuntime) (
 		// tasks it owns and could overwrite a pending intent. Refuse deletes until a healthy
 		// restart loads every store.
 	}
+	if err == nil {
+		// Finished scheduled occurrences write their result back into the originating conversation.
+		tasks.SetResultSink(chat.(*chatHandler).store)
+		tasks.SetSessionLookup(func(botID, sessionID string) bool {
+			store := chat.(*chatHandler).store
+			store.mu.Lock()
+			defer store.mu.Unlock()
+			return store.hasSessionLocked(botID, sessionID)
+		})
+	}
 	// Roll an interrupted role deletion forward now that every child store has loaded. Never expose a
 	// space until recovery is complete.
 	if err == nil {

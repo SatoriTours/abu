@@ -135,7 +135,7 @@ func missingRoleModel(w http.ResponseWriter, b Bot) {
 // Resolve all sources under the session lock, before marking the reply running.
 // Only one attachment per call: the newest turn's own, its explicit quote's, or
 // the last attachment in this conversation. A changed destination needs a new send.
-func (s *chatStore) replySources(w http.ResponseWriter, b Bot, history []Message, dest string, vision bool) ([]model.Message, bool, bool) {
+func (s *chatStore) replySources(w http.ResponseWriter, b Bot, history []Message, modelID, dest string, vision bool) ([]model.Message, bool, bool) {
 	m := history[len(history)-1]
 	out := []model.Message{}
 	sensitive := false
@@ -186,7 +186,7 @@ func (s *chatStore) replySources(w http.ResponseWriter, b Bot, history []Message
 	if sourceError(w, e) {
 		return nil, false, false
 	}
-	if a.Destination != dest || a.ModelID != b.ModelID {
+	if a.Destination != dest || a.ModelID != modelID {
 		apiError(w, 409, "material_model_changed")
 		return nil, false, false
 	}

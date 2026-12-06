@@ -52,6 +52,26 @@ internal class ChatSession(
         ChatSessionInfo(DEFAULT_SESSION_ID, botId, "默认对话", "", ""),
     )
 
+    fun sessionInfo(botId: String, sessionId: String): ChatSessionInfo? =
+        botSessions[botId]?.firstOrNull { it.id == sessionId }
+
+    /** Updates exactly one session row (model snapshot) without replacing the directory. */
+    fun upsertSession(botId: String, updated: ChatSessionInfo) {
+        val current = botSessions[botId] ?: listOf(
+            ChatSessionInfo(DEFAULT_SESSION_ID, botId, "默认对话", "", ""),
+        )
+        val index = current.indexOfFirst { it.id == updated.id }
+        val next = if (index >= 0) {
+            current.toMutableList().also { it[index] = updated }
+        } else {
+            current + updated
+        }
+        botSessions[botId] = next
+        if (next.none { it.id == activeSessionId(botId) }) {
+            activeSessions[botId] = DEFAULT_SESSION_ID
+        }
+    }
+
     fun setSessions(botId: String, sessions: List<ChatSessionInfo>) {
         botSessions[botId] = sessions
         val current = activeSessionId(botId)
@@ -310,8 +330,10 @@ internal class ChatState(
         retryOriginal: Boolean,
         post: suspend (PendingSend) -> ChatMessage,
         startReply: suspend (String) -> Unit,
+        loadReplyHistory: (suspend () -> ChatHistory)? = null,
+        isStillCurrent: () -> Boolean = { true },
     ) {
-        if (busy || loadingOlder || pendingStorageUnavailable) return
+        if (busy || loadingOlder || replyActivity != null || pendingStorageUnavailable || !isStillCurrent()) return
         val ticket = if (retryOriginal) {
             val shown = pending ?: return
             restorePending()
@@ -367,8 +389,27 @@ internal class ChatState(
                 if (quotedMessage?.id == ticket.quoteId) quotedMessage = null
                 reminderModeOverride = null
             }
-            val isReminderReceipt = ticket.reminder || receipt.reminderPlanId.isNotEmpty()
-            if (!retryOriginal && !isReminderReceipt && modelConfigured && receipt.replyStatus.isEmpty()) {
+            if (retryOriginal || ticket.reminder || receipt.reminderPlanId.isNotEmpty() ||
+                receipt.replyStatus.isNotEmpty() || !isStillCurrent()
+            ) return
+
+            // A fresh session can save before its route is known (e.g. the initial history read
+            // failed). A previous negative history can also predate a model snapshot or recovery.
+            if (!modelConfigured && loadReplyHistory != null) {
+                try {
+                    if (!readLatestHistory(loadReplyHistory, isStillCurrent)) return
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    currentCoroutineContext().ensureActive()
+                    if (!isStillCurrent()) return
+                    if (e is ChatException && (e.statusCode == 401 || e.code == "unauthorized")) throw e
+                    error = "消息已保存，暂时无法确认模型，请刷新后生成回复。"
+                    return
+                }
+            }
+            val latest = messages.lastOrNull()
+            if (modelConfigured && isStillCurrent() && latest?.id == receipt.id && latest.replyStatus.isEmpty()) {
                 startReply(receipt.id)
             }
         } finally {
@@ -377,7 +418,16 @@ internal class ChatState(
     }
 
     var messages by mutableStateOf(emptyList<ChatMessage>())
-    var modelConfigured by mutableStateOf(false)
+    private var replyModelAvailable by mutableStateOf<Boolean?>(null)
+    val modelConfigured get() = replyModelAvailable == true
+    val modelKnownUnavailable get() = replyModelAvailable == false
+    fun invalidateReplyModel() {
+        historyGeneration++
+        replyModelAvailable = null
+    }
+
+    private var transcriptRevision = 0L
+    private var historyGeneration = 0L
     var historyLoaded by mutableStateOf(false)
     var hasMore by mutableStateOf(false)
     var nextBefore by mutableStateOf<String?>(null)
@@ -393,6 +443,26 @@ internal class ChatState(
     // an earlier attempt can never touch a later retry of the same message.
     var activeReplyRunId by mutableStateOf<String?>(null)
     internal var activeReplyJob: Job? = null
+
+    suspend fun requestReply(
+        client: ChatClient,
+        token: String,
+        id: String,
+        retry: Boolean,
+        regenerate: Boolean = false,
+    ) {
+        val runId = startStreaming(id)
+        currentCoroutineContext()[Job]?.let { bindReplyJob(runId, it) }
+        try {
+            val reply = client.replyStream(
+                token, id, retry, botId, runId, regenerate, sessionId,
+            ) { delta -> appendDelta(id, delta, runId) }
+            currentCoroutineContext().ensureActive()
+            if (activeReplyRunId == runId) acceptReply(reply)
+        } finally {
+            finishStreaming(runId)
+        }
+    }
 
     fun startStreaming(messageId: String, runId: String = java.util.UUID.randomUUID().toString()): String {
         replyActivity = messageId
@@ -432,6 +502,7 @@ internal class ChatState(
     }
 
     fun removeMessage(messageId: String) {
+        transcriptRevision++
         messages = messages.filterNot { it.id == messageId }
         if (quotedMessage?.id == messageId) {
             quotedMessage = null
@@ -442,6 +513,7 @@ internal class ChatState(
 
     // Clears the transcript while keeping the draft the user is still editing.
     fun clearAll() {
+        transcriptRevision++
         messages = emptyList()
         hasMore = false
         nextBefore = null
@@ -463,6 +535,7 @@ internal class ChatState(
         messages = if (index < 0) messages + message
         else messages.map { if (it.id == message.id) message else it }
         if (replaced || index < 0) {
+            transcriptRevision++
             invalidateSummary()
         }
     }
@@ -471,10 +544,11 @@ internal class ChatState(
         onUnauthorized: () -> Unit = {},
         load: suspend () -> ChatHistory,
     ) {
+        if (busy || loadingOlder || replyActivity != null) return
         busy = true
         error = null
         try {
-            applyHistory(load())
+            readLatestHistory(load)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -498,13 +572,14 @@ internal class ChatState(
         load: suspend (String) -> ChatHistory,
     ): Int {
         val cursor = nextBefore ?: return 0
-        if (!hasMore || loadingOlder || busy) return 0
+        if (!hasMore || loadingOlder || busy || replyActivity != null) return 0
+        val revision = transcriptRevision
         loadingOlder = true
         error = null
         return try {
             val older = load(cursor)
             currentCoroutineContext().ensureActive()
-            prependOlderHistory(older)
+            if (revision == transcriptRevision) prependOlderHistory(older) else 0
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -531,26 +606,35 @@ internal class ChatState(
         val existingIds = messages.mapTo(HashSet()) { it.id }
         val fresh = older.messages.filterNot { it.id in existingIds }
         if (fresh.isNotEmpty()) {
+            transcriptRevision++
             messages = fresh + messages
         }
-        modelConfigured = older.modelConfigured
         hasMore = older.hasMore
         nextBefore = older.nextBefore
         return fresh.size
     }
 
     suspend fun reload(client: ChatClient, token: String, limit: Int? = 50) {
-        applyHistory(client.loadHistory(token, botId, sessionId = sessionId, limit = limit))
+        readLatestHistory({ client.loadHistory(token, botId, sessionId = sessionId, limit = limit) })
     }
 
-    private suspend fun applyHistory(history: ChatHistory) {
+    private suspend fun readLatestHistory(
+        load: suspend () -> ChatHistory,
+        isStillCurrent: () -> Boolean = { true },
+    ): Boolean {
+        val generation = ++historyGeneration
+        val revision = transcriptRevision
+        val history = load()
         currentCoroutineContext().ensureActive()
+        if (generation != historyGeneration || revision != transcriptRevision || !isStillCurrent()) return false
         require(history.sessionId == sessionId && history.messages.all { it.botId == botId && it.sessionId == sessionId })
         acknowledge(history.messages)
+        transcriptRevision++
         messages = history.messages
-        modelConfigured = history.modelConfigured
+        replyModelAvailable = history.modelConfigured
         hasMore = history.hasMore
         nextBefore = history.nextBefore
         historyLoaded = true
+        return true
     }
 }

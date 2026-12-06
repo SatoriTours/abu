@@ -86,12 +86,7 @@ func (s *chatStore) planReply(w http.ResponseWriter, r *http.Request) (*replyPla
 	// happens after the lock is released, so no network wait blocks a role deletion.
 	var plan *replyPlan
 	if status, code := s.bots.withBotReadLock(bodyBotID(fields), func(bot Bot) {
-		provider, vision, dest := model.Resolve(s.provider, bot.ModelID)
-		if provider == nil {
-			missingRoleModel(w, bot)
-			return
-		}
-		p := &replyPlan{provider: provider, bot: bot, messageID: input.MessageID, sessionID: sessionID,
+		p := &replyPlan{bot: bot, messageID: input.MessageID, sessionID: sessionID,
 			key: [2]string{bot.ID, sessionID}}
 		s.mu.Lock()
 		defer s.mu.Unlock()
@@ -103,6 +98,13 @@ func (s *chatStore) planReply(w http.ResponseWriter, r *http.Request) (*replyPla
 			apiError(w, 404, "session_not_found")
 			return
 		}
+		provider, vision, dest, modelCode, modelStatus := s.resolveSessionModelLocked(bot, sessionID)
+		if modelCode != "" {
+			apiError(w, modelStatus, modelCode)
+			return
+		}
+		p.provider = provider
+		sessionModelID := s.sessionModelIDLocked(bot, sessionID)
 		message, ok := s.message(w, bot.ID, sessionID, input.MessageID)
 		if !ok {
 			return
@@ -133,7 +135,7 @@ func (s *chatStore) planReply(w http.ResponseWriter, r *http.Request) (*replyPla
 			apiError(w, 500, "storage_failed")
 			return
 		}
-		sources, sensitive, ok := s.replySources(w, bot, history, dest, vision)
+		sources, sensitive, ok := s.replySources(w, bot, history, sessionModelID, dest, vision)
 		if !ok {
 			return
 		}

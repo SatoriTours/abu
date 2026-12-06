@@ -16,6 +16,8 @@ import kotlin.time.Instant
 data class TaskPlanInput(
     val id: String, val botId: String, val content: String, val kind: String, val frequency: String,
     val timeZone: String, val runAt: String? = null, val weekday: Int? = null, val localTime: String? = null,
+    /** Conversation that requested the plan; the finished AI result is delivered back here. */
+    val sessionId: String? = null,
 )
 data class TaskPlan(
     val input: TaskPlanInput, val status: String, val nextAt: String?, val lastAt: String?,
@@ -33,24 +35,43 @@ class TaskScheduleClient(
 ) {
     init { require(http.pluginOrNull(HttpRedirect) == null) { "Schedule client must disable redirects" } }
 
-    suspend fun list(token: String, botId: String): List<TaskPlan> =
-        request(token, HttpMethod.Get, plans, query = mapOf("botId" to validateBotId(botId))) {
+    suspend fun list(
+        token: String, botId: String, sessionId: String? = null, legacy: Boolean = false,
+    ): List<TaskPlan> {
+        val query = mutableMapOf("botId" to validateBotId(botId))
+        sessionId?.let { query["sessionId"] = validId(it) }
+        if (legacy) query["legacy"] = "true"
+        require(!(sessionId != null && legacy))
+        return request(token, HttpMethod.Get, plans, query = query) {
             val rows = it.getValue("plans").jsonArray
             require(rows.size <= 100)
             rows.map { row -> plan(row.jsonObject, botId).also { p -> require(p.status != "finished") } }
         }
-
-    suspend fun get(token:String,botId:String,id:String):TaskPlan? = try {
-        request(token,HttpMethod.Get,"$plans/${validId(id)}",query=mapOf("botId" to validateBotId(botId))) {
-            plan(it.getValue("plan").jsonObject,botId).also { p -> require(p.input.id==id) }
-        }
-    } catch(e:TaskException) {
-        if(e.code=="plan_not_found" && e.statusCode==404) null else throw e
     }
 
-    suspend fun history(token: String, botId: String, before: String? = null): TaskPlanHistory {
+    suspend fun get(token: String, botId: String, id: String, sessionId: String? = null): TaskPlan? = try {
+        val query = buildMap {
+            put("botId", validateBotId(botId))
+            sessionId?.let { put("sessionId", validId(it)) }
+        }
+        request(token, HttpMethod.Get, "$plans/${validId(id)}", query = query) {
+            plan(it.getValue("plan").jsonObject, botId).also { p ->
+                require(p.input.id == id && (sessionId == null || p.input.sessionId == sessionId))
+            }
+        }
+    } catch (e: TaskException) {
+        if (e.code == "plan_not_found" && e.statusCode == 404) null else throw e
+    }
+
+    suspend fun history(
+        token: String, botId: String, before: String? = null,
+        sessionId: String? = null, legacy: Boolean = false,
+    ): TaskPlanHistory {
         val query = mutableMapOf("botId" to validateBotId(botId), "history" to "true")
         before?.let { require(number(it) > 0); query["before"] = it }
+        sessionId?.let { query["sessionId"] = validId(it) }
+        if (legacy) query["legacy"] = "true"
+        require(!(sessionId != null && legacy))
         return request(token, HttpMethod.Get, plans, query = query) {
             val rows = it.getValue("plans").jsonArray
             require(rows.size <= 50)
@@ -65,6 +86,7 @@ class TaskScheduleClient(
             put("botId",input.botId); put("id",input.id); put("content",input.content); put("kind",input.kind)
             put("frequency",input.frequency); put("timeZone",input.timeZone)
             input.runAt?.let { put("runAt",it) }; input.weekday?.let { put("weekday",it) }; input.localTime?.let { put("localTime",it) }
+            input.sessionId?.let { put("sessionId", it) }
         }
         return request(token, HttpMethod.Post, plans, body = body) {
             plan(it.getValue("plan").jsonObject, input.botId).also { result -> require(result.input == input) }
@@ -121,6 +143,7 @@ class TaskScheduleClient(
         validId(p.id); validateBotId(p.botId)
         require(p.kind in setOf("reminder","ai_task") && p.content.isNotBlank() && botCodePoints(p.content) in 1..4000)
         require(p.timeZone.isNotBlank() && p.timeZone.length <= 128 && p.timeZone != "Local")
+        p.sessionId?.let { validId(it) }
         require(when (p.frequency) {
             "once" -> p.runAt != null && Instant.parse(p.runAt).nanosecondsOfSecond == 0 && p.weekday == null && p.localTime == null
             "weekly" -> p.runAt == null && p.weekday in 1..7 && p.localTime?.matches(wallTime) == true
@@ -131,7 +154,8 @@ class TaskScheduleClient(
     private fun plan(obj: JsonObject, bot: String): TaskPlan {
         val input = TaskPlanInput(obj.string("id"),validateBotId(obj.string("botId")).also { require(it == bot) },obj.string("content"),obj.string("kind"),
             obj.string("frequency"),obj.string("timeZone"),obj.optional("runAt"),
-            obj["weekday"]?.jsonPrimitive?.let { require(!it.isString); it.int },obj.optional("localTime"))
+            obj["weekday"]?.jsonPrimitive?.let { require(!it.isString); it.int },obj.optional("localTime"),
+            obj.optional("sessionId")?.let(::validId))
         validate(input)
         val status = obj.string("status")
         val next = obj.optional("nextAt")?.also { Instant.parse(it) }

@@ -45,6 +45,7 @@ type Message struct {
 	QuoteID        string `json:"quoteId,omitempty"`
 	QuoteCreated   string `json:"quoteCreated,omitempty"`
 	ReminderPlanID string `json:"reminderPlanId,omitempty"`
+	TaskDeliveryID string `json:"taskDeliveryId,omitempty"`
 	ID             string `json:"id"`
 	BotID          string `json:"botId"`
 	SessionID      string `json:"sessionId,omitempty"`
@@ -62,6 +63,10 @@ type Session struct {
 	Title     string `json:"title"`
 	CreatedAt string `json:"createdAt"`
 	UpdatedAt string `json:"updatedAt"`
+	// ModelID and ModelSource are the session's immutable routing snapshot. Both empty means a
+	// legacy session that keeps following the role model (the pre-feature behavior).
+	ModelID     string `json:"modelId,omitempty"`
+	ModelSource string `json:"modelSource,omitempty"`
 }
 
 // chatSnapshot is the on-disk form. Sessions and messages share one file, so a session rename
@@ -179,6 +184,7 @@ func NewChatHandlerWithBots(path, token string, provider model.Completer, bots *
 	mux.HandleFunc("GET /api/chat/sessions", store.listSessions)
 	mux.HandleFunc("POST /api/chat/sessions", store.createSession)
 	mux.HandleFunc("PUT /api/chat/sessions/{id}", store.renameSession)
+	mux.HandleFunc("PUT /api/chat/sessions/{id}/model", store.setSessionModel)
 	mux.HandleFunc("DELETE /api/chat/sessions/{id}", store.deleteSession)
 	mux.HandleFunc("GET /api/chat/messages", store.history)
 	mux.HandleFunc("POST /api/chat/messages", store.createMessage)
@@ -285,10 +291,18 @@ func loadSessionSnapshot(raw []byte, bots *Bots, extras *chatExtras) ([]Session,
 	perBot := map[string]int{}
 	for _, row := range sessionRows {
 		var session Session
-		if exactTodoObject(row, "id", "botId", "title", "createdAt", "updatedAt") == nil ||
+		sessionFields := exactTodoObject(row, "id", "botId", "title", "createdAt", "updatedAt")
+		if sessionFields == nil {
+			sessionFields = exactTodoObject(row, "id", "botId", "title", "createdAt", "updatedAt", "modelSource")
+		}
+		if sessionFields == nil {
+			sessionFields = exactTodoObject(row, "id", "botId", "title", "createdAt", "updatedAt", "modelSource", "modelId")
+		}
+		if sessionFields == nil ||
 			json.Unmarshal(row, &session) != nil ||
 			!taskIDPattern.MatchString(session.ID) || !taskIDPattern.MatchString(session.BotID) ||
-			!validSessionTitle(session.Title) || session.CreatedAt == "" || session.UpdatedAt == "" {
+			!validSessionTitle(session.Title) || session.CreatedAt == "" || session.UpdatedAt == "" ||
+			!validSessionModelChoice(session.ModelSource, session.ModelID) {
 			return nil, nil, errors.New("invalid chat session")
 		}
 		key := [2]string{session.BotID, session.ID}
@@ -309,7 +323,7 @@ func loadSessionSnapshot(raw []byte, bots *Bots, extras *chatExtras) ([]Session,
 	for _, row := range messageRows {
 		// Presence of botId and sessionId is enforced by the field lists, not by the decoder.
 		_, ok := scopedBody(row, []string{"id", "content", "createdAt", "botId", "sessionId"},
-			[]string{"reply", "replyStatus"})
+			[]string{"reply", "replyStatus", "taskDeliveryId"})
 		var m Message
 		if !ok || json.Unmarshal(row, &m) != nil || m.ID == "" || len(m.ID) > 128 ||
 			!validTaskText(m.Content) || m.CreatedAt == "" ||
@@ -512,7 +526,9 @@ func (s *chatStore) history(w http.ResponseWriter, r *http.Request) {
 		scoped = scoped[len(scoped)-query.limit:]
 		hasMore, nextBefore = true, scoped[0].ID
 	}
-	provider, _, _ := model.Resolve(s.provider, bot.ModelID)
+	s.mu.Lock()
+	provider, _, _, _, _ := s.resolveSessionModelLocked(bot, query.sessionID)
+	s.mu.Unlock()
 	writeJSON(w, 200, struct {
 		Messages        []Message `json:"messages"`
 		ModelConfigured bool      `json:"modelConfigured"`
@@ -632,13 +648,13 @@ func (s *chatStore) createMessage(w http.ResponseWriter, r *http.Request) {
 		}
 		var stored savedMaterial
 		if m := input.Material; m != nil {
-			if m.ModelID != bot.ModelID {
-				apiError(w, 409, "material_model_changed")
+			provider, vision, dest, modelCode, modelStatus := s.resolveSessionModelLocked(bot, sessionID)
+			if modelCode != "" {
+				apiError(w, modelStatus, modelCode)
 				return
 			}
-			provider, vision, dest := model.Resolve(s.provider, bot.ModelID)
-			if provider == nil {
-				missingRoleModel(w, bot)
+			if m.ModelID != s.sessionModelIDLocked(bot, sessionID) {
+				apiError(w, 409, "material_model_changed")
 				return
 			}
 			if m.DestinationID == "" || m.DestinationID != model.PreviewID(provider, dest) {

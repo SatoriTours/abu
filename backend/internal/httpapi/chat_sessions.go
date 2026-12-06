@@ -124,13 +124,16 @@ func (s *chatStore) createSession(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, taskBodyLimit))
-	fields, ok := scopedBody(raw, []string{"id"}, []string{"title"})
+	fields, ok := scopedBody(raw, []string{"id"}, []string{"title", "modelSource", "modelId"})
 	var input struct {
-		ID    string `json:"id"`
-		Title string `json:"title"`
+		ID          string `json:"id"`
+		Title       string `json:"title"`
+		ModelSource string `json:"modelSource"`
+		ModelID     string `json:"modelId"`
 	}
 	if err != nil || !ok || json.Unmarshal(raw, &input) != nil ||
-		!taskIDPattern.MatchString(input.ID) || input.ID == defaultSessionID {
+		!taskIDPattern.MatchString(input.ID) || input.ID == defaultSessionID ||
+		!validSessionModelChoice(input.ModelSource, input.ModelID) {
 		apiError(w, 400, "invalid_session")
 		return
 	}
@@ -148,11 +151,16 @@ func (s *chatStore) createSession(w http.ResponseWriter, r *http.Request) {
 		s.mu.Lock()
 		defer s.mu.Unlock()
 		if index := s.findSessionLocked(bot.ID, input.ID); index >= 0 {
-			if s.sessions[index].Title != title {
+			existing := s.sessions[index]
+			if existing.Title != title || existing.ModelSource != input.ModelSource || existing.ModelID != input.ModelID {
 				apiError(w, 409, "id_conflict")
 				return
 			}
-			writeJSON(w, 200, s.sessions[index])
+			writeJSON(w, 200, existing)
+			return
+		}
+		if status, code := s.validateSessionModelChoice(input.ModelSource, input.ModelID); code != "" {
+			apiError(w, status, code)
 			return
 		}
 		if s.sessionCountLocked(bot.ID) >= maxSessionsPerBot {
@@ -160,7 +168,8 @@ func (s *chatStore) createSession(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		now := nowStamp()
-		session := Session{ID: input.ID, BotID: bot.ID, Title: title, CreatedAt: now, UpdatedAt: now}
+		session := Session{ID: input.ID, BotID: bot.ID, Title: title, CreatedAt: now, UpdatedAt: now,
+			ModelSource: input.ModelSource, ModelID: input.ModelID}
 		sessions := append(slices.Clone(s.sessions), session)
 		if err := putRow(s, "session", session); err != nil {
 			apiError(w, 500, "storage_failed")

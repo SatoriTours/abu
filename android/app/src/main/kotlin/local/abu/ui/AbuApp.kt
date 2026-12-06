@@ -5,16 +5,21 @@ import android.net.Uri
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.layout.*
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
@@ -25,6 +30,7 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import local.abu.BuildConfig
+import local.abu.R
 import local.abu.data.AppsClient
 import local.abu.data.AuthClient
 import local.abu.data.Bot
@@ -52,6 +58,7 @@ import local.abu.notifications.WorkManagerScheduleWorkScheduler
 import local.abu.notifications.notificationOwnerKey
 import local.abu.platform.createHealthHttpClient
 import local.abu.ui.components.*
+import local.abu.ui.model.AccountScopedDraftStorage
 import local.abu.ui.model.AndroidMaterialProcessor
 import local.abu.ui.model.AuthController
 import local.abu.ui.model.BotsState
@@ -73,7 +80,24 @@ import local.abu.ui.model.MaterialPrepareResult
 import local.abu.ui.model.MaterialSendSlot
 import local.abu.ui.model.PendingSendStore
 import local.abu.ui.model.RouteBlockReason
+import local.abu.ui.model.SavedConnection
+import local.abu.ui.model.SavedConnections
 import local.abu.ui.model.SessionPhase
+import local.abu.ui.model.accountKeyOf
+import local.abu.ui.model.activeSavedConnection
+import local.abu.ui.model.InMemorySavedConnectionsStorage
+import local.abu.ui.model.ConnectionModelCatalog
+import local.abu.ui.model.ConnectionModelPreferences
+import local.abu.ui.model.InMemoryConnectionModelStorage
+import local.abu.ui.model.InMemoryMiniappUsageStorage
+import local.abu.ui.model.SessionModelSeed
+import local.abu.ui.model.effectiveSessionModelId
+import local.abu.ui.model.sessionSeed
+import local.abu.ui.model.buildProductionMiniappLauncher
+import local.abu.ui.model.MiniappUsage
+import local.abu.ui.model.NO_MINIAPP_ID
+import local.abu.ui.model.TODO_MINIAPP_ID
+import local.abu.ui.model.MiniappUsageStorage
 import local.abu.ui.model.StagedMaterial
 import local.abu.ui.model.TaskSchedulesState
 import local.abu.ui.model.TasksState
@@ -87,6 +111,7 @@ import local.abu.ui.model.workflowChatErrorMessage
 import local.abu.ui.navigation.AppNavigationState
 import local.abu.ui.navigation.ChatScreen
 import local.abu.ui.navigation.NavTab
+import local.abu.ui.navigation.SidePage
 import local.abu.ui.theme.ThemePreference
 import java.util.UUID
 
@@ -97,6 +122,16 @@ internal fun AbuApp(
         ConnectionPreference(InMemoryConnectionStorage(), allowCleartext = BuildConfig.DEBUG)
     },
     drafts: DraftStorage = remember { InMemoryDraftStorage() },
+    miniappUsageStorage: MiniappUsageStorage = remember { InMemoryMiniappUsageStorage() },
+    connectionModels: ConnectionModelPreferences = remember {
+        ConnectionModelPreferences(InMemoryConnectionModelStorage())
+    },
+    savedConnections: SavedConnections = remember(connection) {
+        SavedConnections(
+            storage = InMemorySavedConnectionsStorage(),
+            initialActive = activeSavedConnection(connection),
+        )
+    },
     notificationRoute: NotificationRoute? = null,
     onConsumeNotificationRoute: () -> Unit = {},
     incomingShare: IncomingShareRequest? = null,
@@ -131,6 +166,12 @@ internal fun AbuApp(
             },
             createTask = { token, id, text, botId -> client.create(token, id, text, botId) },
             cancelTask = { token, id, botId -> client.cancel(token, id, botId) },
+            loadScopedTasks = { token, botId, sessionId, legacy, before ->
+                client.listPage(token, botId, before, sessionId, legacy)
+            },
+            createTaskScoped = { token, id, text, botId, sessionId ->
+                client.create(token, id, text, botId, sessionId)
+            },
             onUnauthorized = handleUnauthorized,
         )
     }
@@ -138,6 +179,12 @@ internal fun AbuApp(
     val schedules = remember(scheduleClient) {
         TaskSchedulesState(
             listPlans = scheduleClient::list,
+            listPlansScoped = { token, botId, sessionId, legacy ->
+                scheduleClient.list(token, botId, sessionId, legacy)
+            },
+            loadPlanHistoryScoped = { token, botId, sessionId, before, legacy ->
+                scheduleClient.history(token, botId, before, sessionId, legacy)
+            },
             loadHistory = scheduleClient::history,
             createPlan = scheduleClient::create,
             setPlanPaused = scheduleClient::setPaused,
@@ -222,27 +269,175 @@ internal fun AbuApp(
     var authorShortcut by remember(sessionEpoch) { mutableStateOf<Bot?>(null) }
     var chatDistillation by remember(sessionEpoch) { mutableStateOf<ChatDistillationContext?>(null) }
     var todoDirectory by remember(sessionEpoch) { mutableStateOf(false) }
+    val activeAccountKey = savedConnections.activeKey ?: accountKeyOf(activeServerUrl, connection.username, connection.authMode)
+    val miniAppUsage = remember(sessionEpoch, activeAccountKey, miniappUsageStorage) {
+        MiniappUsage(miniappUsageStorage, activeAccountKey)
+    }
+    fun modelChoice(accountKey: String): local.abu.ui.model.ConnectionModelChoice =
+        connectionModels.choice(
+            accountKey,
+            allowLegacyMigration = !savedConnections.hasAmbiguousLegacyKey(
+                savedConnections.connections.firstOrNull { it.accountKey == accountKey }
+                    ?: local.abu.ui.model.SavedConnection(activeServerUrl, "", connection.username, connection.authMode),
+            ),
+        )
+
+    val modelCatalog = remember(http) {
+        ConnectionModelCatalog { saved ->
+            BotsClient(http) { saved.serverUrl }.models(saved.token)
+        }
+    }
+    LaunchedEffect(navState.sidePage, navState.sidePageContext, savedConnections.connections) {
+        val page = navState.sidePage
+        if (page == SidePage.CONNECTION_DETAIL || page == SidePage.DEFAULT_MODEL) {
+            val key = navState.sidePageContext ?: return@LaunchedEffect
+            val saved = savedConnections.connections.firstOrNull { it.accountKey == key } ?: return@LaunchedEffect
+            modelCatalog.load(saved)
+        }
+    }
+    fun openInstalledMiniApp(id: String): Boolean {
+        scope.launch {
+            buildProductionMiniappLauncher(
+                generated = generated,
+                showDirectory = { runCatching { generated.center() } },
+            ).open(id) { miniAppUsage.remember(NO_MINIAPP_ID) }
+        }
+        return true
+    }
+
+    val sessionScope = remember(sessionEpoch, scope) {
+        CoroutineScope(scope.coroutineContext + SupervisorJob(scope.coroutineContext[Job]))
+    }
+    DisposableEffect(sessionScope) { onDispose { sessionScope.cancel() } }
+
+    fun openTodoMiniapp() {
+        todoDirectory = true
+        if (todo.viewing) {
+            miniAppUsage.remember(TODO_MINIAPP_ID)
+        } else {
+            // Claim the opening state before the directory can launch its own catalog refresh.
+            sessionScope.launch(start = CoroutineStart.UNDISPATCHED) { todo.open() }
+        }
+    }
+
+    // The mini-apps tab opens the actual installed tool this member used last. Missing or
+    // unauthorised tools fall back to the directory instead of guessing a category.
+    LaunchedEffect(navState.currentTab, sessionEpoch, miniAppUsage.lastToolId) {
+        if (navState.currentTab == NavTab.MINIAPPS && authorShortcut == null) {
+            when (val id = miniAppUsage.lastToolId) {
+                TODO_MINIAPP_ID -> openTodoMiniapp()
+                NO_MINIAPP_ID -> todoDirectory = false
+                else -> {
+                    todoDirectory = false
+                    openInstalledMiniApp(id)
+                }
+            }
+        }
+    }
+    LaunchedEffect(generated.route, todo.viewing) {
+        (generated.route as? GeneratedRoute.View)?.let { view -> miniAppUsage.remember(view.appId) }
+        if (todo.viewing) miniAppUsage.remember(TODO_MINIAPP_ID)
+    }
+    fun accountDrafts(url: String, username: String, mode: AuthMode): DraftStorage =
+        AccountScopedDraftStorage(
+            drafts,
+            accountKeyOf(url, username, mode),
+            legacyAccountKey = if (
+                savedConnections.hasAmbiguousLegacyKey(
+                    local.abu.ui.model.SavedConnection(url, "", username, mode),
+                )
+            ) null else local.abu.ui.model.legacyAccountKeyOf(url, username, mode),
+        )
+
     fun newChatSession(url: String, token: String, adoptLegacyDrafts: Boolean): ChatSession {
         val username = if (connection.authMode == AuthMode.ACCOUNT) connection.username else ""
         val store = if (token.isBlank()) null else PendingSendStore(
             context.noBackupFilesDir.resolve("chat-pending"), url, username, token,
         )
-        return ChatSession(token, drafts, store, adoptLegacyDrafts,
+        val scopedDrafts = accountDrafts(url, username, connection.authMode)
+        return ChatSession(token, scopedDrafts, store, adoptLegacyDrafts,
             memoryStore = local.abu.ui.model.PendingMemoryStore(context.noBackupFilesDir.resolve("memory-pending"), url, username, token),
             collabStore = local.abu.ui.model.PendingCollaborationStore(context.noBackupFilesDir.resolve("collaboration-pending"), url, username, token),
         )
     }
     var conversations by remember { mutableStateOf(newChatSession(activeServerUrl, activeToken, adoptLegacyDrafts = true)) }
-    val sessionScope = remember(sessionEpoch, scope) {
-        CoroutineScope(scope.coroutineContext + SupervisorJob(scope.coroutineContext[Job]))
+    fun sessionModelId(botId: String, sessionId: String): String? {
+        val bot = bots.bots.firstOrNull { it.id == botId } ?: return null
+        return effectiveSessionModelId(bot, conversations.sessionInfo(botId, sessionId))
     }
-    DisposableEffect(sessionScope) { onDispose { sessionScope.cancel() } }
+
+    fun freezeForSession(botId: String, sessionId: String) =
+        freezeRouteTarget(botId, bots.bots, bots.models, sessionModelId(botId, sessionId))
+
+    val previewCoordinator = remember(chat, conversations, bots) {
+        local.abu.ui.model.PreviewTargetCoordinator(
+            chat = chat,
+            token = { activeToken },
+            identityEpoch = { sessionEpoch },
+            choice = {
+                modelChoice(
+                    savedConnections.activeKey
+                        ?: accountKeyOf(activeServerUrl, connection.username, connection.authMode),
+                )
+            },
+            sessions = object : local.abu.ui.model.PreviewSessionPort {
+                override fun info(botId: String, sessionId: String) = conversations.sessionInfo(botId, sessionId)
+                override fun hasMessages(botId: String, sessionId: String) =
+                    conversations.forSession(botId, sessionId).messages.isNotEmpty()
+                override fun historyLoaded(botId: String, sessionId: String) =
+                    conversations.forSession(botId, sessionId).historyLoaded
+                override suspend fun loadHistory(botId: String, sessionId: String) {
+                    val owned = conversations
+                    val state = owned.forSession(botId, sessionId)
+                    val captured = activeToken
+                    state.refreshHistory(onUnauthorized = { handleUnauthorized(captured) }) {
+                        chat.loadHistory(captured, botId, sessionId = sessionId, limit = 50)
+                    }
+                }
+                override fun replaceSessions(botId: String, sessions: List<local.abu.data.ChatSessionInfo>) =
+                    conversations.setSessions(botId, sessions)
+
+                override fun upsertSession(botId: String, updated: local.abu.data.ChatSessionInfo) =
+                    conversations.upsertSession(botId, updated)
+            },
+            bots = { bots.bots },
+            models = { bots.models },
+        )
+    }
+
     var selectedChat by remember { mutableStateOf<String?>(null) }
+    var chatRefreshTick by remember { mutableIntStateOf(0) }
     var discardBotEditor by remember { mutableStateOf(false) }
     var materialPreview by remember { mutableStateOf<MaterialPreviewUiState?>(null) }
     var materialPreviewJob by remember { mutableStateOf<Job?>(null) }
+    fun preparePreviewTarget(generation: Long) {
+        sessionScope.launch {
+            val result = previewCoordinator.prepare(generation)
+            if (!previewCoordinator.isCurrent(generation)) return@launch
+            val live = materialPreview ?: return@launch
+            materialPreview = when (result) {
+                is local.abu.ui.model.PreviewPrepareResult.Ready -> live.copy(
+                    frozenTarget = result.frozen,
+                    currentModelId = result.currentModelId,
+                    routePreparing = false,
+                    sendError = null,
+                    showRefreshBotsAction = false,
+                )
+                is local.abu.ui.model.PreviewPrepareResult.Failed -> live.copy(
+                    frozenTarget = null,
+                    routePreparing = false,
+                    sendError = result.message,
+                    showRefreshBotsAction = result.message.contains("目录"),
+                )
+                local.abu.ui.model.PreviewPrepareResult.Stale -> live
+            }
+        }
+    }
+
+
 
     fun closeMaterialPreview() {
+        previewCoordinator.invalidate()
         materialPreviewJob?.cancel()
         materialPreviewJob = null
         materialPreview?.staged?.cleanup()
@@ -269,7 +464,6 @@ internal fun AbuApp(
         closeMaterialPreview()
         sessionScope.cancel()
         conversations.cancelAll()
-        drafts.clearAll()
         purgeDiskMiniAppCaches(previousUrl, previousToken)
         generated.retire()
         bots.resetSession("")
@@ -278,7 +472,7 @@ internal fun AbuApp(
         gmail.resetSession()
         notifications.clearIdentity(previousUrl, "")
         todo.setToken("")
-        conversations = ChatSession("", drafts)
+        conversations = ChatSession("", accountDrafts(previousUrl, "", AuthMode.NONE))
         selectedChat = null
         authorShortcut = null
         chatDistillation = null
@@ -294,7 +488,8 @@ internal fun AbuApp(
         sessionScope.cancel()
         conversations.cancelAll()
         if (clearSavedDrafts) {
-            drafts.clearAll()
+            val nextUsername = if (connection.authMode == AuthMode.ACCOUNT) connection.username else ""
+            accountDrafts(nextUrl, nextUsername, connection.authMode).clearAll()
         }
         generated.retire()
         activeServerUrl = nextUrl
@@ -332,6 +527,7 @@ internal fun AbuApp(
             onActivateSession = { url, tok, clearDrafts -> latestActivateSession(url, tok, clearDrafts) },
             onClearSession = { prevUrl, prevTok -> latestClearSession(prevUrl, prevTok) },
             onPurgeAccountLocalData = { url, user, tok -> latestPurgeAccountData(url, user, tok) },
+            savedConnections = savedConnections,
         )
     }
 
@@ -387,7 +583,7 @@ internal fun AbuApp(
                 if (auth.canManageFamilyAccount &&
                     notificationOwnerKey(auth.serverUrl, auth.username) == route.ownerKey
                 ) {
-                    navState.selectTab(NavTab.TASKS)
+                    navState.openTasks(route.botId)
                     route.botId?.let { botId ->
                         tasks.selectBot(botId)
                         schedules.selectBot(botId)
@@ -452,6 +648,36 @@ internal fun AbuApp(
                             }
                         }
                         Box(Modifier.weight(1f)) {
+                            if (savedConnections.connections.isNotEmpty() &&
+                                auth.phase == SessionPhase.UNAUTHENTICATED
+                            ) {
+                                val saved = savedConnections.active
+                                Surface(
+                                    color = MaterialTheme.colorScheme.surfaceVariant,
+                                    modifier = Modifier.fillMaxWidth(),
+                                ) {
+                                    Row(
+                                        Modifier
+                                            .fillMaxWidth()
+                                            .padding(horizontal = 16.dp, vertical = 6.dp),
+                                        verticalAlignment = androidx.compose.ui.Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                    ) {
+                                        Text(
+                                            text = saved?.let { "已保存 " + it.displayName + " · " + it.origin }
+                                                ?: "有已保存的连接",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            modifier = Modifier.weight(1f),
+                                            maxLines = 1,
+                                        )
+                                        TextButton(
+                                            enabled = !auth.busy,
+                                            onClick = { scope.launch { auth.resumeSavedConnection() } },
+                                        ) { Text("返回已保存连接") }
+                                    }
+                                }
+                            }
                             AuthGateScreen(
                                 auth = auth,
                                 theme = theme,
@@ -479,7 +705,7 @@ internal fun AbuApp(
         return
     }
 
-    val todoBack = navState.currentTab == NavTab.MINIAPPS && todoDirectory
+    val todoBack = navState.currentTab == NavTab.MINIAPPS && todoDirectory && navState.sidePage == null
     val generatedVisible = authorShortcut != null || navState.currentTab == NavTab.MINIAPPS && !todoDirectory
     fun closeEditor() {
         if (bots.busy) return
@@ -497,7 +723,7 @@ internal fun AbuApp(
 
     LaunchedEffect(sessionEpoch, activeServerUrl, activeToken, navState.currentTab) {
         if (!bots.loaded && activeToken.isNotBlank() && activeServerUrl.isNotBlank() &&
-            (navState.currentTab == NavTab.CHAT || navState.currentTab == NavTab.TASKS ||
+            (navState.currentTab == NavTab.CHAT || navState.sidePage == SidePage.TASKS ||
                 navState.currentTab == NavTab.MINIAPPS)
         ) {
             bots.refresh()
@@ -524,43 +750,64 @@ internal fun AbuApp(
         }
     }
 
-    fun refreshPreviewSessions(botId: String, token: String) {
-        if (token.isBlank() || botId.isBlank()) return
-        val frozen = freezeRouteTarget(botId, bots.bots, bots.models)
+    fun refreshPreviewSessions(
+        botId: String,
+        token: String,
+        firstSession: String = conversations.activeSessionId(botId),
+    ) {
+        if (token.isBlank() || botId.isBlank() || materialPreview == null) return
+        val firstGeneration = previewCoordinator.begin(botId, firstSession)
         materialPreview = materialPreview?.copy(
             targetBotId = botId,
-            targetSessionId = conversations.activeSessionId(botId),
+            targetSessionId = firstSession,
+            targetGeneration = firstGeneration,
+            routePreparing = true,
+            currentModelId = null,
             sessions = conversations.sessionsForBot(botId),
             loadingSessions = true,
-            frozenTarget = frozen,
+            frozenTarget = null,
             pendingSendSlot = null,
             serverModelChanged = false,
             sendError = null,
             showRefreshBotsAction = false,
         )
         sessionScope.launch {
-            try {
-                val loaded = chat.listSessions(token, botId)
-                currentCoroutineContext().ensureActive()
-                conversations.setSessions(botId, loaded)
-                val current = materialPreview
-                if (current != null && current.targetBotId == botId) {
-                    val chosenSession = current.targetSessionId.takeIf { id -> loaded.any { it.id == id } }
-                        ?: conversations.activeSessionId(botId)
-                    materialPreview = current.copy(
-                        sessions = loaded,
-                        targetSessionId = chosenSession,
-                        loadingSessions = false,
-                    )
+            val loaded = previewCoordinator.loadSessions(firstGeneration, botId)
+            if (!previewCoordinator.isCurrent(firstGeneration)) return@launch
+            when (loaded) {
+                local.abu.ui.model.PreviewSessionsResult.Stale -> return@launch
+                is local.abu.ui.model.PreviewSessionsResult.Failed -> {
+                    if (loaded.unauthorized) {
+                        closeMaterialPreview()
+                        handleUnauthorized(token)
+                    } else {
+                        materialPreview = materialPreview?.takeIf { it.targetBotId == botId }?.copy(
+                            loadingSessions = false,
+                            routePreparing = false,
+                            sendError = loaded.message,
+                            showRefreshBotsAction = true,
+                        )
+                    }
+                    return@launch
                 }
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                if ((e as? ChatException)?.let { it.statusCode == 401 || it.code == "unauthorized" } == true) {
-                    closeMaterialPreview()
-                    handleUnauthorized(token)
-                } else {
-                    materialPreview = materialPreview?.takeIf { it.targetBotId == botId }?.copy(loadingSessions = false)
+                is local.abu.ui.model.PreviewSessionsResult.Loaded -> {
+                    val current = materialPreview
+                    if (current == null || current.targetBotId != botId) return@launch
+                    val chosenSession = current.targetSessionId.takeIf { id ->
+                        loaded.sessions.any { it.id == id }
+                    } ?: conversations.activeSessionId(botId)
+                    val generation = previewCoordinator.begin(botId, chosenSession)
+                    materialPreview = current.copy(
+                        sessions = loaded.sessions,
+                        targetSessionId = chosenSession,
+                        targetGeneration = generation,
+                        loadingSessions = false,
+                        routePreparing = true,
+                        frozenTarget = null,
+                        currentModelId = null,
+                        sendError = null,
+                    )
+                    preparePreviewTarget(generation)
                 }
             }
         }
@@ -592,20 +839,12 @@ internal fun AbuApp(
             val resolvedBot = materialPreview?.targetBotId?.takeIf { id -> bots.bots.any { it.id == id } }
                 ?: bots.bots.firstOrNull()?.id
                 ?: DEFAULT_BOT_ID
-            val resolvedSession = conversations.activeSessionId(resolvedBot)
-            val frozen = freezeRouteTarget(resolvedBot, bots.bots, bots.models)
             when (prepared) {
                 is MaterialPrepareResult.Ready -> {
                     materialPreview = (materialPreview ?: MaterialPreviewUiState()).copy(
                         preparing = false,
                         prepareError = null,
                         staged = prepared.value,
-                        targetBotId = resolvedBot,
-                        targetSessionId = resolvedSession,
-                        sessions = conversations.sessionsForBot(resolvedBot),
-                        frozenTarget = frozen,
-                        pendingSendSlot = null,
-                        serverModelChanged = false,
                     )
                     refreshPreviewSessions(resolvedBot, tok)
                 }
@@ -615,6 +854,7 @@ internal fun AbuApp(
                         prepareError = prepared.message,
                         staged = null,
                         frozenTarget = null,
+                        routePreparing = false,
                         pendingSendSlot = null,
                     )
                 }
@@ -657,6 +897,10 @@ internal fun AbuApp(
         val staged = current.staged ?: return
         val tok = activeToken
         if (tok.isBlank() || auth.phase != SessionPhase.AUTHENTICATED || current.sending || current.switchingPdfPage) return
+        if (current.routePreparing || !previewCoordinator.isCurrent(current.targetGeneration)) {
+            materialPreview = current.copy(sendError = "正在准备目标会话的模型，请稍候。", pendingSendSlot = null)
+            return
+        }
         val frozen = current.frozenTarget
         val targetBotName = frozen?.botName
             ?: bots.bots.firstOrNull { it.id == current.targetBotId }?.name
@@ -667,6 +911,7 @@ internal fun AbuApp(
             models = bots.models,
             requiresVision = staged.isVisual,
             serverModelChanged = current.serverModelChanged,
+            currentModelId = current.currentModelId,
         )
         if (routeBlock != RouteBlockReason.NONE || frozen == null) {
             materialPreview = current.copy(
@@ -702,20 +947,45 @@ internal fun AbuApp(
         )
         val chatOwner = conversations
         val ownerEpoch = sessionEpoch
+        val targetGeneration = current.targetGeneration
         sessionScope.launch {
             try {
                 val chatMaterial = staged.toChatMaterial(slot.modelId, slot.destinationId)
-                val receipt = chat.send(
-                    token = tok,
-                    id = slot.messageId,
-                    content = slot.prompt,
-                    botId = slot.botId,
-                    sessionId = slot.sessionId,
+                val sent = previewCoordinator.confirmAndSend(
+                    targetGeneration = targetGeneration,
+                    messageId = slot.messageId,
+                    prompt = slot.prompt,
+                    expectedModelId = slot.modelId,
+                    expectedDestinationId = slot.destinationId,
                     material = chatMaterial,
                 )
+                if (!previewCoordinator.isCurrent(targetGeneration)) return@launch
+                val receipt = when (sent) {
+                    local.abu.ui.model.PreviewSendResult.Stale -> return@launch
+                    is local.abu.ui.model.PreviewSendResult.Failed -> {
+                        val unauthorized = (sent.code == "unauthorized")
+                        if (unauthorized) {
+                            closeMaterialPreview()
+                            handleUnauthorized(tok)
+                        } else {
+                            materialPreview = materialPreview?.copy(
+                                sending = false,
+                                pendingSendSlot = null,
+                                sendError = sent.message,
+                                showRefreshBotsAction = sent.message.contains("目录") || sent.message.contains("路由"),
+                            )
+                        }
+                        return@launch
+                    }
+                    is local.abu.ui.model.PreviewSendResult.Sent -> {
+                        if (!sent.stillCurrent) return@launch
+                        sent.receipt
+                    }
+                }
                 currentCoroutineContext().ensureActive()
-                if (conversations !== chatOwner || sessionEpoch != ownerEpoch) {
-                    closeMaterialPreview()
+                if (conversations !== chatOwner || sessionEpoch != ownerEpoch ||
+                    !previewCoordinator.isCurrent(targetGeneration)
+                ) {
                     return@launch
                 }
                 val targetState = chatOwner.forSession(slot.botId, slot.sessionId)
@@ -850,26 +1120,34 @@ internal fun AbuApp(
                     botsState = bots,
                     onSelectBot = { botId -> refreshPreviewSessions(botId, activeToken) },
                     onSelectSession = { sessId ->
-                        materialPreview = materialPreview?.copy(targetSessionId = sessId, sendError = null)
+                        val live = materialPreview ?: return@MaterialPreviewScreen
+                        if (live.loadingSessions || live.sessions.none { it.id == sessId }) return@MaterialPreviewScreen
+                        val generation = previewCoordinator.begin(live.targetBotId, sessId)
+                        materialPreview = live.copy(
+                            targetSessionId = sessId,
+                            targetGeneration = generation,
+                            routePreparing = true,
+                            frozenTarget = null,
+                            currentModelId = null,
+                            pendingSendSlot = null,
+                            sendError = null,
+                        )
+                        preparePreviewTarget(generation)
                     },
                     onSelectPdfPage = ::switchPreviewPdfPage,
                     onPromptChange = { text ->
                         materialPreview = materialPreview?.copy(prompt = text, sendError = null)
                     },
                     onRefreshBots = {
+                        val generation = materialPreview?.targetGeneration
                         sessionScope.launch {
                             bots.refresh()
                             bots.refreshModels()
-                            materialPreview?.let { live ->
-                                val refreshedFrozen = freezeRouteTarget(live.targetBotId, bots.bots, bots.models)
-                                materialPreview = live.copy(
-                                    frozenTarget = refreshedFrozen,
-                                    pendingSendSlot = null,
-                                    serverModelChanged = false,
-                                    sendError = null,
-                                    showRefreshBotsAction = false,
-                                )
+                            val live = materialPreview ?: return@launch
+                            if (live.targetGeneration != generation || !previewCoordinator.isCurrent(live.targetGeneration)) {
+                                return@launch
                             }
+                            refreshPreviewSessions(live.targetBotId, activeToken, live.targetSessionId)
                         }
                     },
                     onAbandonRetrySlot = {
@@ -883,15 +1161,153 @@ internal fun AbuApp(
                 )
             }
         } else Column(Modifier.fillMaxSize().safeDrawingPadding()) {
+            if (navState.currentTab == NavTab.MINIAPPS && navState.sidePage == null && authorShortcut == null) {
+                Box(Modifier.fillMaxWidth().padding(end = 8.dp), contentAlignment = Alignment.CenterEnd) {
+                    IconButton(onClick = { navState.openSidePage(SidePage.MINIAPP_SWITCHER) }) {
+                        Icon(painterResource(R.drawable.ic_more), contentDescription = "切换小程序")
+                    }
+                }
+            }
             Box(Modifier.weight(1f)) {
-                if (generatedVisible) {
+                val sidePage = navState.sidePage
+                if (sidePage == SidePage.TASKS) {
+                    val tasksContext = navState.sidePageContext
+                    TasksSidePage(
+                        tasks = tasks,
+                        schedules = schedules,
+                        notifications = notifications,
+                        bots = bots.bots,
+                        sessionScope = sessionScope,
+                        scope = scope,
+                        sessionContext = tasksContext,
+                        sessionTitle = tasksContext?.let { ctx ->
+                            val botId = ctx.substringBefore("|")
+                            val sid = ctx.substringAfter("|", "")
+                            if (sid.isNotBlank() && sid != ctx) {
+                                conversations.sessionsForBot(botId).firstOrNull { it.id == sid }?.title ?: sid
+                            } else null
+                        },
+                        onBack = {
+                            navState.closeSidePage()
+                            chatRefreshTick++
+                        },
+                    )
+                } else if (sidePage == SidePage.MINIAPP_SWITCHER) {
+                    MiniAppSwitcherScreen(
+                        activeId = miniAppUsage.lastToolId,
+                        installed = buildList {
+                            add(InstalledMiniApp(TODO_MINIAPP_ID, "个人待办", "本机离线草稿与后台同步"))
+                            generated.apps.forEach { app ->
+                                add(InstalledMiniApp(app.id, app.name, "已安装 · 版本 " + app.currentVersion))
+                            }
+                        },
+                        onBack = { navState.closeSidePage() },
+                        onSelect = { toolId ->
+                            navState.closeSidePage()
+                            if (toolId == TODO_MINIAPP_ID) {
+                                openTodoMiniapp()
+                            } else {
+                                miniAppUsage.remember(toolId)
+                                todoDirectory = false
+                                sessionScope.launch { openInstalledMiniApp(toolId) }
+                            }
+                        },
+                    )
+                } else if (sidePage == SidePage.CONNECTIONS) {
+                    SavedConnectionsScreen(
+                        connections = savedConnections.connections,
+                        activeKey = savedConnections.activeKey,
+                        activeServerUrl = auth.serverUrl,
+                        switching = auth.busy,
+                        notice = auth.authError ?: auth.sessionNotice,
+                        onBack = { navState.closeSidePage() },
+                        onAdd = { auth.beginAddConnection() },
+                        onSwitch = { saved -> sessionScope.launch { auth.switchToSavedAccount(saved) } },
+                        onOpenDetail = { saved -> navState.pushSidePage(SidePage.CONNECTION_DETAIL, saved.accountKey) },
+                    )
+                } else if (sidePage == SidePage.CONNECTION_DETAIL) {
+                    val key = navState.sidePageContext
+                    val saved = savedConnections.connections.firstOrNull { it.accountKey == key }
+                    if (saved != null) {
+                        val choice = modelChoice(saved.accountKey)
+                        ConnectionDetailScreen(
+                            connection = saved,
+                            activeKey = savedConnections.activeKey,
+                            choice = choice,
+                            models = modelCatalog.models.takeIf { modelCatalog.accountKey == saved.accountKey }.orEmpty(),
+                            switching = auth.busy,
+                            notice = auth.authError ?: auth.sessionNotice,
+                            onBack = { navState.closeSidePage() },
+                            onOpenDefaultModel = {
+                                navState.pushSidePage(SidePage.DEFAULT_MODEL, saved.accountKey)
+                            },
+                            onOpenAccountSecurity = {
+                                navState.pushSidePage(SidePage.SETTINGS_SECURITY, saved.accountKey)
+                            },
+                            onSwitch = {
+                                sessionScope.launch {
+                                    if (auth.switchToSavedAccount(saved)) {
+                                        navState.selectTab(NavTab.CHAT)
+                                    }
+                                }
+                            },
+                            onForget = {
+                                auth.forgetSavedConnection(saved.accountKey)
+                                navState.closeSidePage()
+                            },
+                        )
+                    }
+                } else if (sidePage == SidePage.SETTINGS_SECURITY) {
+                    val key = navState.sidePageContext
+                    val saved = savedConnections.connections.firstOrNull { it.accountKey == key }
+                    if (saved != null) {
+                        ConnectionSecurityScreen(
+                            auth = auth,
+                            connection = saved,
+                            isActive = saved.accountKey == savedConnections.activeKey,
+                            onBack = { navState.closeSidePage() },
+                            onSwitch = {
+                                sessionScope.launch {
+                                    if (auth.switchToSavedAccount(saved)) {
+                                        navState.closeSidePage()
+                                        navState.selectTab(NavTab.CHAT)
+                                    }
+                                }
+                            },
+                            onLogout = { scope.launch { auth.logout() } },
+                            onLoadSessions = { scope.launch { auth.loadSessions() } },
+                            onSubmitChangePassword = { scope.launch { auth.submitChangePassword() } },
+                            onRevokeSession = { target -> scope.launch { auth.revokeSession(target) } },
+                            onSubmitDeleteAccount = { scope.launch { auth.submitDeleteAccount() } },
+                        )
+                    }
+                } else if (sidePage == SidePage.DEFAULT_MODEL) {
+                    val key = navState.sidePageContext
+                    val saved = savedConnections.connections.firstOrNull { it.accountKey == key }
+                    if (saved != null) {
+                        DefaultModelScreen(
+                            connection = saved,
+                            models = modelCatalog.models.takeIf { modelCatalog.accountKey == saved.accountKey }.orEmpty(),
+                            choice = modelChoice(saved.accountKey),
+                            loading = modelCatalog.loading,
+                            error = modelCatalog.error,
+                            onBack = { navState.closeSidePage() },
+                            onRetry = { sessionScope.launch { modelCatalog.load(saved, force = true) } },
+                            onSelect = { choice -> connectionModels.set(saved.accountKey, choice) },
+                        )
+                    }
+                } else if (generatedVisible) {
+                    LaunchedEffect(navState.currentTab, authorShortcut, generated.route) {
+                        // Selecting the directory itself is not an installed tool; the remembered
+                        // id is only replaced by a confirmed open or a verified missing tool.
+                    }
                     GeneratedCenter(
                         state = generated,
                         bots = bots.bots,
                         scope = sessionScope,
                         author = authorShortcut,
                         chatContext = if (authorShortcut != null) chatDistillation else null,
-                        onTodo = if (authorShortcut == null) ({ todoDirectory = true }) else null,
+                        onTodo = if (authorShortcut == null) ::openTodoMiniapp else null,
                         onBack = {
                             if (generated.route == GeneratedRoute.Center && authorShortcut != null) {
                                 authorShortcut = null
@@ -965,7 +1381,7 @@ internal fun AbuApp(
                                             bots.refreshModels()
                                         },
                                         onOpenTasksForBot = { targetBotId ->
-                                            navState.selectTab(NavTab.TASKS)
+                                            navState.openTasks(targetBotId + "|" + activeSessionId)
                                             tasks.selectBot(targetBotId)
                                             schedules.selectBot(targetBotId)
                                             sessionScope.launch { tasks.refresh() }
@@ -974,6 +1390,7 @@ internal fun AbuApp(
                                             }
                                         },
                                         onPlanChanged = {
+                                            chatRefreshTick++
                                             if (schedules.familyAccountEnabled && schedules.selectedBotId == bot.id) {
                                                 sessionScope.launch { schedules.refresh() }
                                             }
@@ -984,6 +1401,13 @@ internal fun AbuApp(
                                             }
                                         },
                                         onUnauthorized = { if (conversations === chatOwner) handleUnauthorized(chatToken) },
+                                        refreshSignal = chatRefreshTick,
+                                        sessionModelSeed = {
+                                            modelChoice(
+                                                savedConnections.activeKey
+                                                    ?: accountKeyOf(activeServerUrl, auth.username, auth.authMode),
+                                            ).sessionSeed()
+                                        },
                                         onDistillMiniApp = { focusedMessageId ->
                                             val ctx = currentSessionDistillation()
                                             chatDistillation = ctx
@@ -1011,60 +1435,6 @@ internal fun AbuApp(
                             )
                         }
                     }
-                    NavTab.TASKS -> {
-                        TasksScreen(
-                            state = tasks,
-                            schedules = schedules,
-                            notifications = notifications,
-                            bots = bots.bots,
-                            onRefresh = {
-                                sessionScope.launch { tasks.refresh() }
-                                if (schedules.familyAccountEnabled && schedules.selectedBotId != null) {
-                                    sessionScope.launch { schedules.refresh() }
-                                }
-                                if (notifications.familyAccountEnabled) {
-                                    notifications.refreshLocalStatus()
-                                }
-                            },
-                            onSelectBot = { botId ->
-                                val tasksChanged = tasks.selectBot(botId)
-                                val schedulesChanged = schedules.selectBot(botId)
-                                if (tasksChanged) {
-                                    sessionScope.launch { tasks.refresh() }
-                                }
-                                if (schedulesChanged && schedules.familyAccountEnabled && botId != null) {
-                                    sessionScope.launch { schedules.refresh() }
-                                }
-                            },
-                            onLoadOlder = { sessionScope.launch { tasks.loadOlder() } },
-                            onSubmit = { botId -> sessionScope.launch { tasks.submit(botId) } },
-                            onRerun = { id -> sessionScope.launch { tasks.rerun(id) } },
-                            onCancel = { id -> sessionScope.launch { tasks.cancel(id) } },
-                            onSubmitPlan = { onCreated ->
-                                sessionScope.launch {
-                                    if (schedules.submitCreate()) onCreated()
-                                }
-                            },
-                            onTogglePlanPaused = { plan, paused ->
-                                sessionScope.launch { schedules.setPaused(plan, paused) }
-                            },
-                            onDeletePlan = { plan ->
-                                sessionScope.launch { schedules.deletePlan(plan) }
-                            },
-                            onLoadPlanHistory = { refresh ->
-                                sessionScope.launch { schedules.loadHistory(refresh = refresh) }
-                            },
-                            onLoadOlderPlanHistory = {
-                                sessionScope.launch { schedules.loadOlderHistory() }
-                            },
-                            onEnableNotifications = {
-                                scope.launch { notifications.enableNotifications() }
-                            },
-                            onDisableNotifications = {
-                                notifications.disableNotifications()
-                            },
-                        )
-                    }
                     NavTab.MINIAPPS -> {
                         MiniappsScreen(state = todo, scope = sessionScope, onDirectoryBack = { todoDirectory = false })
                     }
@@ -1072,6 +1442,9 @@ internal fun AbuApp(
                         SettingsScreen(
                             auth = auth,
                             gmail = gmail,
+                            connections = savedConnections.connections,
+                            activeConnectionKey = savedConnections.activeKey,
+                            onOpenConnections = { navState.openSidePage(SidePage.CONNECTIONS) },
                             onCheckHealth = { scope.launch { auth.checkServerHealth(auth.serverUrl) } },
                             onLogout = { scope.launch { auth.logout() } },
                             onApplyDevToken = { auth.applyDevToken() },
@@ -1100,4 +1473,89 @@ internal fun AbuApp(
             }
         }
     }
+}
+
+@Composable
+private fun TasksSidePage(
+    tasks: TasksState,
+    schedules: TaskSchedulesState,
+    notifications: ScheduleNotificationsController,
+    bots: List<Bot>,
+    sessionScope: CoroutineScope,
+    scope: CoroutineScope,
+    onBack: () -> Unit,
+    sessionContext: String? = null,
+    sessionTitle: String? = null,
+) {
+    val botId = sessionContext?.substringBefore("|")?.takeIf { it.isNotBlank() }
+    val sessionId = sessionContext?.substringAfter("|", "")?.takeIf { it.isNotBlank() && it != sessionContext }
+    var scopeReady by remember(sessionContext) { mutableStateOf(false) }
+    LaunchedEffect(sessionContext) {
+        // Install role + conversation before the first task/plan request is allowed to start.
+        tasks.resetScope()
+        schedules.resetScope()
+        if (botId != null) {
+            tasks.selectBot(botId)
+            schedules.selectBot(botId)
+        }
+        tasks.applySessionFilter(sessionId)
+        schedules.setSessionContext(sessionId)
+        scopeReady = true
+    }
+    if (!scopeReady) {
+        Box(Modifier.fillMaxSize(), contentAlignment = androidx.compose.ui.Alignment.Center) {
+            Text("正在准备本会话的任务…", style = MaterialTheme.typography.bodyMedium)
+        }
+        return
+    }
+    TasksScreen(
+        state = tasks,
+        schedules = schedules,
+        notifications = notifications,
+        bots = bots,
+        onBack = {
+            tasks.applySessionFilter(null)
+            schedules.setSessionContext(null)
+            onBack()
+        },
+        sessionTitle = sessionTitle,
+        onRefresh = {
+            sessionScope.launch { tasks.refresh() }
+            if (schedules.familyAccountEnabled && schedules.selectedBotId != null) {
+                sessionScope.launch { schedules.refresh() }
+            }
+            if (notifications.familyAccountEnabled) {
+                notifications.refreshLocalStatus()
+            }
+        },
+        onSelectBot = { botId ->
+            val tasksChanged = tasks.selectBot(botId)
+            val schedulesChanged = schedules.selectBot(botId)
+            if (tasksChanged) sessionScope.launch { tasks.refresh() }
+            if (schedulesChanged && schedules.familyAccountEnabled && botId != null) {
+                sessionScope.launch { schedules.refresh() }
+            }
+        },
+        onLoadOlder = { sessionScope.launch { tasks.loadOlder() } },
+        onSubmit = { botId -> sessionScope.launch { tasks.submit(botId) } },
+        onRerun = { id -> sessionScope.launch { tasks.rerun(id) } },
+        onCancel = { id -> sessionScope.launch { tasks.cancel(id) } },
+        onSubmitPlan = { onCreated ->
+            sessionScope.launch { if (schedules.submitCreate()) onCreated() }
+        },
+        onTogglePlanPaused = { plan, paused -> sessionScope.launch { schedules.setPaused(plan, paused) } },
+        onDeletePlan = { plan -> sessionScope.launch { schedules.deletePlan(plan) } },
+        onLoadPlanHistory = { refresh -> sessionScope.launch { schedules.loadHistory(refresh = refresh) } },
+        onLoadOlderPlanHistory = { sessionScope.launch { schedules.loadOlderHistory() } },
+        onEnableNotifications = { scope.launch { notifications.enableNotifications() } },
+        onDisableNotifications = { notifications.disableNotifications() },
+        onLegacyView = { legacy ->
+            tasks.applySessionFilter(sessionId, legacy)
+            schedules.setLegacyView(legacy)
+            sessionScope.launch { tasks.refresh() }
+            if (schedules.familyAccountEnabled && schedules.selectedBotId != null) {
+                sessionScope.launch { schedules.refresh() }
+            }
+        },
+    )
 }

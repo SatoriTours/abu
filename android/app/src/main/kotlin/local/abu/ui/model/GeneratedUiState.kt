@@ -29,6 +29,13 @@ internal data class GenerationForm(
     val requestEdited: Boolean = false,
     val trimmedFromCodePoints: Int? = null,
 )
+internal sealed interface CatalogRefreshResult {
+    /** The catalog request completed for this identity and its installed list is authoritative. */
+    data class Authoritative(val apps: List<GeneratedApp>) : CatalogRefreshResult
+    /** Busy, offline, unauthorized, failed or retired: never used to clear remembered tools. */
+    data object NotAuthoritative : CatalogRefreshResult
+}
+
 internal sealed interface GeneratedRoute {
     data object Center : GeneratedRoute
     data class Form(val form: GenerationForm) : GeneratedRoute
@@ -378,11 +385,12 @@ internal class GeneratedUiState(
         validText(form.request, GENERATED_REQUEST_MAX_CODE_POINTS) &&
         (form.action == GenerationAction.NEW && validText(form.name, GENERATED_NAME_MAX_CODE_POINTS) || form.target != null)
 
-    suspend fun refreshCenter() {
-        if (offlineOnly) return
-        operation {
+    suspend fun refreshCenter(): CatalogRefreshResult {
+        if (offlineOnly) return CatalogRefreshResult.NotAuthoritative
+        val installed = operation {
+            var list: List<GeneratedApp> = emptyList()
             try {
-                val list = networkClient.catalog(token)
+                list = networkClient.catalog(token)
                 current()
                 denial = false
                 apps = list
@@ -402,6 +410,12 @@ internal class GeneratedUiState(
             jobsNextBefore = saved.nextBefore
             visitedJobCursors.clear()
             modelConfigured = saved.modelConfigured
+            list
+        }
+        return if (installed != null && !denial && alive && hasToken) {
+            CatalogRefreshResult.Authoritative(installed)
+        } else {
+            CatalogRefreshResult.NotAuthoritative
         }
     }
 

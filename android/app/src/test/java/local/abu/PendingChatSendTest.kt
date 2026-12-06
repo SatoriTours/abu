@@ -107,7 +107,7 @@ class PendingChatSendTest {
 
     @Test fun firstConfirmedPostStartsOneReplyAndReleasesOnlyThatDraft() = runTest {
         val state = session().forBot("bot")
-        state.modelConfigured = true
+        state.refreshHistory { ChatHistory(state.messages, modelConfigured = true, sessionId = state.sessionId) }
         state.draft = "question"
         val ids = mutableListOf<String>()
         state.submit(false, { ChatMessage(it.id, it.text, "", botId = "bot") }, { ids += it })

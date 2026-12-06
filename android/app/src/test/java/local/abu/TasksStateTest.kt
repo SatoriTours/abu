@@ -64,6 +64,102 @@ class TasksStateTest {
     }
 
     @Test
+    fun lateTaskResponseFromPreviousConversationCannotFillNewPage() = runTest {
+        val aGate = CompletableDeferred<TaskList>()
+        val bGate = CompletableDeferred<TaskList>()
+        val a = TaskRecord("a", "A 任务", TaskStatus.COMPLETED, "t", "t", null, null, "abu", "s1")
+        val b = TaskRecord("b", "B 任务", TaskStatus.COMPLETED, "t", "t", null, null, "abu", "s2")
+        val state = TasksState(
+            loadTasks = { _, _, _ -> error("unscoped loader must not run") },
+            createTask = { _, _, _, _ -> error("unused") },
+            cancelTask = { _, _, _ -> error("unused") },
+            loadScopedTasks = { _, _, session, legacy, _ ->
+                if (legacy) TaskList(emptyList(), true, true)
+                else if (session == "s1") aGate.await() else bGate.await()
+            },
+        )
+        state.setToken("token")
+        state.selectBot("abu")
+        state.applySessionFilter("s1")
+        val oldJob = launch { state.refresh() }
+        runCurrent()
+
+        state.applySessionFilter("s2")
+        val newJob = launch { state.refresh() }
+        runCurrent()
+        bGate.complete(TaskList(listOf(b), true, true))
+        runCurrent()
+        aGate.complete(TaskList(listOf(a), true, true))
+        oldJob.join()
+        newJob.join()
+
+        assertEquals(listOf("b"), state.visibleTasks.map { it.id })
+        assertEquals("b", state.tasks.single().id)
+    }
+
+    @Test
+    fun scopedTasksUseServerFilterAndSubmissionCarriesSession() = runTest {
+        val requested = mutableListOf<Triple<String?, Boolean, String?>>()
+        val created = mutableListOf<Pair<String, String?>>()
+        val state = TasksState(
+            loadTasks = { _, _, _ -> error("unscoped loader must not run") },
+            createTask = { _, _, _, _ -> error("unscoped create must not run") },
+            cancelTask = { _, _, _ -> error("unused") },
+            loadScopedTasks = { _, bot, session, legacy, before ->
+                requested += Triple(session, legacy, before)
+                assertNotNull(bot)
+                TaskList(emptyList(), true, true)
+            },
+            createTaskScoped = { _, id, _, _, session ->
+                created += id to session
+                TaskDetail(TaskRecord(id, "内容", TaskStatus.QUEUED, "t", "t", null, null, "abu", session.orEmpty()), true, true)
+            },
+        )
+        state.setToken("token")
+        state.selectBot("abu")
+        state.applySessionFilter("s1")
+        state.refresh()
+        assertEquals(listOf(Triple<String?, Boolean, String?>("s1", false, null)), requested)
+
+        state.applySessionFilter(null, legacy = true)
+        state.refresh()
+        assertEquals(Triple<String?, Boolean, String?>(null, true, null), requested.last())
+
+        state.applySessionFilter("s1")
+        state.edit("任务正文")
+        state.submit("abu")
+        assertEquals("s1", created.single().second)
+    }
+
+    @Test
+    fun sessionFilterIsolatesTwoConversationsAndKeepsLegacyHistorySeparate() = runTest {
+        val a = TaskRecord("a", "会话一任务", TaskStatus.COMPLETED, "t", "t", "res", null, "abu", "s1")
+        val b = TaskRecord("b", "会话二任务", TaskStatus.COMPLETED, "t", "t", "res", null, "abu", "s2")
+        val legacy = TaskRecord("legacy", "旧任务", TaskStatus.COMPLETED, "t", "t", "res", null, "abu", "")
+        val state = TasksState(
+            loadTasks = { _, _, _ -> TaskList(listOf(a, b, legacy), true, true) },
+            createTask = { _, _, _, _ -> error("unused") },
+            cancelTask = { _, _, _ -> error("unused") },
+        )
+        state.setToken("token")
+        state.selectBot("abu")
+        state.applySessionFilter("s1")
+        state.refresh()
+        assertEquals(listOf("a"), state.visibleTasks.map { it.id })
+        assertEquals(listOf("legacy"), state.legacyTasks.map { it.id })
+
+        // The sibling conversation never appears in this page.
+        state.applySessionFilter("s2")
+        state.refresh()
+        assertEquals(listOf("b"), state.visibleTasks.map { it.id })
+        assertTrue(state.visibleTasks.none { it.id == "a" })
+
+        state.applySessionFilter(null)
+        state.refresh()
+        assertEquals(setOf("a", "b", "legacy"), state.visibleTasks.map { it.id }.toSet())
+    }
+
+    @Test
     fun deliberateRerunCreatesNewRecordWithoutChangingOldOneOrOtherDraft() = runTest {
         val old = record("old", "任务正文", TaskStatus.INTERRUPTED).copy(errorCode = "interrupted")
         val state = stateWith(old)

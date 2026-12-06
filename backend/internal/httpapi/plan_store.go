@@ -29,6 +29,9 @@ type planInput struct {
 	RunAt     string `json:"runAt,omitempty"`
 	Weekday   int    `json:"weekday,omitempty"`
 	LocalTime string `json:"localTime,omitempty"`
+	// SessionID binds an occurrence to the conversation that requested it. Empty keeps the
+	// historical behavior (task/reminder visible only through the plan and task surfaces).
+	SessionID string `json:"sessionId,omitempty"`
 }
 type taskPlan struct {
 	planInput
@@ -51,6 +54,7 @@ type taskEvent struct {
 }
 
 const planSchema = `
+CREATE INDEX IF NOT EXISTS plan_by_id ON records(bot,id) WHERE kind='plan';
 CREATE INDEX IF NOT EXISTS due_plans ON records(json_extract(data,'$.nextAt'),seq) WHERE kind='plan' AND state='active';
 CREATE INDEX IF NOT EXISTS live_plans ON records(bot,seq) WHERE kind='plan' AND state IN ('active','paused');
 CREATE INDEX IF NOT EXISTS finished_plans ON records(bot,seq) WHERE kind='plan' AND state='finished';
@@ -65,7 +69,7 @@ END;
 func stamp(at time.Time) string { return at.UTC().Format(time.RFC3339) }
 func (p planInput) validate() (*time.Location, error) {
 	bad := errors.New("invalid plan")
-	if !taskIDPattern.MatchString(p.ID) || !taskIDPattern.MatchString(p.BotID) || !validTaskText(p.Content) || (p.Kind != "reminder" && p.Kind != "ai_task") || p.TimeZone == "" || p.TimeZone == "Local" || strings.Contains(p.TimeZone, "..") || len(p.TimeZone) > 128 {
+	if !taskIDPattern.MatchString(p.ID) || !taskIDPattern.MatchString(p.BotID) || !validTaskText(p.Content) || (p.Kind != "reminder" && p.Kind != "ai_task") || p.TimeZone == "" || p.TimeZone == "Local" || strings.Contains(p.TimeZone, "..") || len(p.TimeZone) > 128 || (p.SessionID != "" && !taskIDPattern.MatchString(p.SessionID)) {
 		return nil, bad
 	}
 	loc, e := time.LoadLocation(p.TimeZone)
@@ -232,7 +236,7 @@ func (s *TaskAPI) due() (time.Duration, bool) {
 					return e
 				}
 				var collision bool
-				if e := tx.QueryRow("SELECT EXISTS(SELECT 1 FROM records WHERE kind='task' AND bot=? AND session='' AND id=?)", bot.ID, key).Scan(&collision); e != nil {
+				if e := tx.QueryRow("SELECT EXISTS(SELECT 1 FROM records WHERE kind='task' AND bot=? AND id=?)", bot.ID, key).Scan(&collision); e != nil {
 					return e
 				}
 				if collision {
@@ -240,7 +244,7 @@ func (s *TaskAPI) due() (time.Duration, bool) {
 				} else if n >= taskLimit {
 					ev.Status = "task_limit"
 				} else {
-					taskRow := storedTask{task: task{ID: key, BotID: bot.ID, Content: p.Content, Status: "queued", CreatedAt: now.UTC(), UpdatedAt: now.UTC()}, Instructions: bot.Instructions, PlanID: p.ID}
+					taskRow := storedTask{task: task{ID: key, BotID: bot.ID, SessionID: p.SessionID, Content: p.Content, Status: "queued", CreatedAt: now.UTC(), UpdatedAt: now.UTC()}, Instructions: bot.Instructions, PlanID: p.ID}
 					if e := putRow(tx, "task", taskRow); e != nil {
 						return e
 					}

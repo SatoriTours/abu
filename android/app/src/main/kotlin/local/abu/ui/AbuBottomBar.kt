@@ -19,7 +19,6 @@ internal fun AbuBottomBar(selected: NavTab, onSelect: (NavTab) -> Unit) {
         for (tab in NavTab.entries) {
             val icon = when (tab) {
                 NavTab.CHAT -> R.drawable.ic_tab_chat
-                NavTab.TASKS -> R.drawable.ic_tab_tasks
                 NavTab.MINIAPPS -> R.drawable.ic_tab_apps
                 NavTab.SETTINGS -> R.drawable.ic_tab_settings
             }

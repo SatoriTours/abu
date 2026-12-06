@@ -23,6 +23,8 @@ data class TaskRecord(
     val result: String?,
     val errorCode: String?,
     val botId: String = DEFAULT_BOT_ID,
+    /** Conversation that requested this occurrence; empty for legacy/unowned tasks. */
+    val sessionId: String = "",
 )
 
 data class TaskDetail(val task: TaskRecord, val modelConfigured: Boolean, val storageAvailable: Boolean)
@@ -41,7 +43,9 @@ class TaskClient(
     }
 
     // Callers retain id and content while submission is unconfirmed. Explicit reruns use a new id.
-    suspend fun create(token: String, id: String, content: String, botId: String? = null): TaskDetail {
+    suspend fun create(
+        token: String, id: String, content: String, botId: String? = null, sessionId: String? = null,
+    ): TaskDetail {
         validateId(id)
         val scope = botId?.let(::validateBotId) ?: DEFAULT_BOT_ID
         if (content.length > 8_000) throw TaskException("invalid_task")
@@ -49,15 +53,23 @@ class TaskClient(
             put("id", id)
             put("content", content)
             if (botId != null) put("botId", scope)
+            if (sessionId != null) put("sessionId", validateId(sessionId))
         }.toString()
         return fetch(token, HttpMethod.Post, "", detailLimit, payload) { parseDetail(it, scope) }
     }
 
     suspend fun list(token: String, botId: String? = null): TaskList = listPage(token, botId, null)
 
-    suspend fun listPage(token: String, botId: String?, before: String?): TaskList {
+    suspend fun listPage(
+        token: String, botId: String?, before: String?, sessionId: String? = null, legacy: Boolean = false,
+    ): TaskList {
         val scope = botId?.let(::validateBotId) ?: DEFAULT_BOT_ID
-        return fetch(token, HttpMethod.Get, "", listLimit, queryBot = botId, before = before) { parseList(it, scope) }
+        if (sessionId != null) validateId(sessionId)
+        require(!(sessionId != null && legacy))
+        return fetch(
+            token, HttpMethod.Get, "", listLimit, queryBot = botId, before = before,
+            sessionId = sessionId, legacy = legacy,
+        ) { parseList(it, scope) }
     }
 
     suspend fun listAll(token: String): TaskList = listAllPage(token, null)
@@ -84,6 +96,8 @@ class TaskClient(
         queryBot: String? = null,
         allBots: Boolean = false,
         before: String? = null,
+        sessionId: String? = null,
+        legacy: Boolean = false,
         parse: (JsonObject) -> T,
     ): T = try {
         client.prepareRequest(endpoint() + path) {
@@ -93,6 +107,8 @@ class TaskClient(
             if (queryBot != null) parameter("botId", queryBot)
             if (before != null) parameter("before", validateCursor(before))
             if (allBots) parameter("allBots", "true")
+            if (sessionId != null) parameter("sessionId", sessionId)
+            if (legacy) parameter("legacy", "true")
             accept(ContentType.Application.Json)
             if (payload != null) {
                 contentType(ContentType.Application.Json)
@@ -145,8 +161,13 @@ class TaskClient(
         val status = TaskStatus.valueOf(task.text("status").uppercase())
         val code = task["error"]?.let { task.text("error") }
         require(code == null || code in taskErrors)
+        val sessionId = task["sessionId"]?.jsonPrimitive?.let {
+            require(it.isString)
+            validateId(it.content)
+        } ?: ""
         return TaskRecord(validateId(task.text("id")), task.text("content"), status,
-            task.text("createdAt"), task.text("updatedAt"), task["result"]?.let { task.text("result") }, code, task.responseBotId(scope))
+            task.text("createdAt"), task.text("updatedAt"), task["result"]?.let { task.text("result") }, code,
+            task.responseBotId(scope), sessionId)
     }
 
     private fun JsonObject.text(key: String): String =

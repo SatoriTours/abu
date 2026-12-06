@@ -19,6 +19,8 @@ data class ChatMessage(
     val reply: String = "", val replyStatus: String = "", val botId: String = DEFAULT_BOT_ID,
     val sessionId: String = DEFAULT_SESSION_ID,
     val materialName: String = "", val quoteId: String = "", val reminderPlanId: String = "",
+    /** Set on a turn written by a finished scheduled task; rendered as a delivery, not user text. */
+    val taskDeliveryId: String = "",
 )
 
 data class ChatHistory(
@@ -29,7 +31,20 @@ data class ChatHistory(
 /** One named conversation of one role, as reported by the server. */
 data class ChatSessionInfo(
     val id: String, val botId: String, val title: String, val createdAt: String, val updatedAt: String,
-)
+    /** Empty source means a legacy session that still follows the role model. */
+    val modelSource: String = "",
+    /** Set only when modelSource is "selected"; "default" means the server default model. */
+    val modelId: String = "",
+) {
+    val followsRoleModel: Boolean get() = modelSource.isEmpty()
+    val followsServerDefault: Boolean get() = modelSource == MODEL_SOURCE_DEFAULT
+    val hasSelectedModel: Boolean get() = modelSource == MODEL_SOURCE_SELECTED
+
+    companion object {
+        const val MODEL_SOURCE_DEFAULT = "default"
+        const val MODEL_SOURCE_SELECTED = "selected"
+    }
+}
 
 class ChatException(message: String, val code: String = "http_error", val statusCode: Int? = null) : Exception(message)
 
@@ -86,18 +101,56 @@ class ChatClient(
 
     suspend fun createSession(
         token: String, id: String, title: String? = null, botId: String? = null,
+        modelSource: String? = null, modelId: String? = null,
     ): ChatSessionInfo {
         validateSessionId(id)
         if (id == DEFAULT_SESSION_ID) throw ChatException("默认对话不能新建", "invalid_session")
         val requested = title?.takeIf { it.isNotEmpty() }?.let(::validateTitle)
         botId?.let(::validateBotId)
+        validateModelChoice(modelSource, modelId)
         val payload = buildJsonObject {
             put("id", id)
             if (requested != null) put("title", requested)
             if (botId != null) put("botId", botId)
+            if (modelSource != null) put("modelSource", modelSource)
+            if (modelId != null) put("modelId", modelId)
         }
         return request(token, HttpMethod.Post, "sessions", payload, acceptCreated = true) { root ->
-            parseSession(root).also { require(it.id == id && (botId == null || it.botId == botId)) }
+            parseSession(root).also {
+                require(it.id == id && (botId == null || it.botId == botId))
+                require(modelSource == null || it.modelSource == modelSource)
+            }
+        }
+    }
+
+    /** Snapshots the conversation's model choice, including the implicit default session. */
+    suspend fun setSessionModel(
+        token: String, sessionId: String, modelSource: String, modelId: String = "", botId: String? = null,
+    ): ChatSessionInfo {
+        validateSessionId(sessionId)
+        botId?.let(::validateBotId)
+        validateModelChoice(modelSource, modelId)
+        val payload = buildJsonObject {
+            put("modelSource", modelSource)
+            put("modelId", modelId)
+            if (botId != null) put("botId", botId)
+        }
+        return request(token, HttpMethod.Put,
+            "sessions/" + sessionId.encodeURLPathPart() + "/model", payload) { root ->
+            parseSession(root).also { require(it.id == sessionId && it.modelSource == modelSource) }
+        }
+    }
+
+    private fun validateModelChoice(source: String?, modelId: String?) {
+        if (source == null) {
+            require(modelId == null)
+            return
+        }
+        require(source == ChatSessionInfo.MODEL_SOURCE_DEFAULT || source == ChatSessionInfo.MODEL_SOURCE_SELECTED)
+        if (source == ChatSessionInfo.MODEL_SOURCE_SELECTED) {
+            require(modelId != null && modelId.isNotEmpty() && modelId.length <= 128)
+        } else {
+            require(modelId == null || modelId.isEmpty())
         }
     }
 
@@ -352,12 +405,26 @@ class ChatClient(
     }
 
     private fun parseSession(value: JsonObject): ChatSessionInfo {
-        value.exact("id", "botId", "title", "createdAt", "updatedAt")
+        val allowed = setOf("id", "botId", "title", "createdAt", "updatedAt", "modelSource", "modelId")
+        require(value.keys.all { it in allowed })
         val id = validateSessionId(value.string("id"))
         val botId = validateBotId(value.string("botId"))
         val title = validateTitle(value.string("title"))
-        return ChatSessionInfo(id, botId, title, value.string("createdAt"), value.string("updatedAt"))
+        val modelSource = value.optionalString("modelSource") ?: ""
+        val modelId = value.optionalString("modelId") ?: ""
+        require(modelSource in setOf("", ChatSessionInfo.MODEL_SOURCE_DEFAULT, ChatSessionInfo.MODEL_SOURCE_SELECTED))
+        if (modelSource == ChatSessionInfo.MODEL_SOURCE_SELECTED) {
+            require(modelId.isNotEmpty() && modelId.length <= 128)
+        } else {
+            require(modelId.isEmpty())
+        }
+        return ChatSessionInfo(
+            id, botId, title, value.string("createdAt"), value.string("updatedAt"), modelSource, modelId,
+        )
     }
+
+    private fun JsonObject.optionalString(key: String): String? =
+        this[key]?.jsonPrimitive?.let { require(it.isString); it.content }
 
     // Maps any unexpected payload shape to one protocol error instead of leaking parser details.
     private inline fun <T> requireProtocol(block: () -> T): T = try {
@@ -469,7 +536,8 @@ class ChatClient(
             value.responseBotId(scope),
             if ("sessionId" in value) validateSessionId(value.string("sessionId")) else DEFAULT_SESSION_ID,
             value["materialName"]?.let { value.string("materialName") } ?: "", value["quoteId"]?.let { value.string("quoteId") } ?: "",
-            value["reminderPlanId"]?.let { validateBotId(value.string("reminderPlanId")) } ?: ""
+            value["reminderPlanId"]?.let { validateBotId(value.string("reminderPlanId")) } ?: "",
+            value["taskDeliveryId"]?.let { validateBotId(value.string("taskDeliveryId")) } ?: ""
         ).also { m -> require(m.sessionId == (session ?: DEFAULT_SESSION_ID) && (id == null || m.id == id)) }
 
     private fun JsonObject.booleanFlag(key: String): Boolean =

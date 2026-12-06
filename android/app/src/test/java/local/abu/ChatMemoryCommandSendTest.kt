@@ -1,6 +1,7 @@
 package local.abu
 
 import kotlinx.coroutines.test.runTest
+import local.abu.data.ChatHistory
 import local.abu.data.ChatException
 import local.abu.data.ChatMessage
 import local.abu.ui.ChatSession
@@ -78,7 +79,7 @@ class ChatMemoryCommandSendTest {
             s.forgetPending()
         }
         val s = open()
-        s.modelConfigured = true
+        s.refreshHistory { ChatHistory(s.messages, modelConfigured = true, sessionId = s.sessionId) }
         s.draft = "记住：x"
         val other = PendingSend("next","新任务","rev2")
         assertFailsWith<ChatException> {

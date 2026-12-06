@@ -1,5 +1,6 @@
 package local.abu
 
+import androidx.compose.runtime.snapshots.Snapshot
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.launch
@@ -60,6 +61,48 @@ class TodoMiniAppTest {
         assertFails { cache.saveBundle(id, newer.copy(resources = newer.resources + ("todo.js" to byteArrayOf(0)))) }
         assertContentEquals(original.resources.getValue("index.html"), cache.bundle(id, "v1")!!.resources.getValue("index.html"))
         assertNull(cache.bundle(todoIdentity("other"), "v1"))
+    }
+
+    @Test
+    fun firstOpenIsNotDroppedWhileCatalogIsRefreshing() = withCache { cache ->
+        runTest {
+            val gate = CompletableDeferred<Unit>()
+            val server = Server().apply { latest = "v3"; waitCatalog = gate }
+            val state = TodoState(cache, server)
+            state.setToken("first")
+            val refresh = launch { state.refreshCatalog() }
+            runCurrent()
+            assertTrue(state.busy)
+            val opening = launch { state.open() }
+            runCurrent()
+            gate.complete(Unit)
+            refresh.join()
+            Snapshot.sendApplyNotifications()
+            opening.join()
+            assertTrue(state.viewing)
+            assertEquals("v3", state.bundle?.manifest?.version)
+        }
+    }
+
+    @Test
+    fun closingDuringCatalogRefreshDoesNotOpenTodoAfterTheResponse() = withCache { cache ->
+        runTest {
+            val gate = CompletableDeferred<Unit>()
+            val state = TodoState(cache, Server().apply { waitCatalog = gate })
+            state.setToken("first")
+            val refresh = launch { state.refreshCatalog() }
+            runCurrent()
+            val opening = launch { state.open() }
+            runCurrent()
+            assertTrue(state.viewing)
+            state.close()
+            gate.complete(Unit)
+            refresh.join()
+            Snapshot.sendApplyNotifications()
+            opening.join()
+            assertFalse(state.viewing)
+            assertNull(state.bundle)
+        }
     }
 
     @Test
@@ -341,6 +384,7 @@ class TodoMiniAppTest {
         var offline = false
         var rejected = false
         var loseNextResponse = false
+        var waitCatalog: CompletableDeferred<Unit>? = null
         var waitRead: CompletableDeferred<TodoSnapshot>? = null
         var waitDownload: CompletableDeferred<TodoBundle>? = null
         var waitWrite: CompletableDeferred<TodoSnapshot>? = null
@@ -354,6 +398,7 @@ class TodoMiniAppTest {
         }
 
         override suspend fun catalog(token: String): AppCatalogEntry {
+            waitCatalog?.await()
             check()
             return AppCatalogEntry(TodoAppId, "个人待办", latest, if (latest == "v3") listOf("v1", "v2", "v3") else listOf("v1", "v2"))
         }

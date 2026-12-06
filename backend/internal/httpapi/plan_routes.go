@@ -23,7 +23,7 @@ func strictPlanBody(w http.ResponseWriter, r *http.Request, value any) bool {
 	if err == nil {
 		switch value.(type) {
 		case *planInput:
-			fields, valid := scopedBody(raw, []string{"id", "botId", "content", "kind", "frequency", "timeZone"}, []string{"runAt", "weekday", "localTime"})
+			fields, valid := scopedBody(raw, []string{"id", "botId", "content", "kind", "frequency", "timeZone"}, []string{"runAt", "weekday", "localTime", "sessionId"})
 			if valid {
 				var freq string
 				if json.Unmarshal(fields["frequency"], &freq) == nil {
@@ -93,10 +93,14 @@ func (s *TaskAPI) createPlan(w http.ResponseWriter, r *http.Request) {
 		apiError(w, 400, "invalid_plan")
 		return
 	}
+	if input.SessionID != "" && s.sessionExists != nil && !s.sessionExists(input.BotID, input.SessionID) {
+		apiError(w, 404, "session_not_found")
+		return
+	}
 	s.withPlanBot(w, input.BotID, func(bot Bot, w http.ResponseWriter) {
 		var raw []byte
 		var state string
-		e := s.QueryRow("SELECT data,state FROM records WHERE kind='plan' AND bot=? AND session='' AND id=?", bot.ID, input.ID).Scan(&raw, &state)
+		e := s.QueryRow("SELECT data,state FROM records WHERE kind='plan' AND bot=? AND session=? AND id=?", bot.ID, input.SessionID, input.ID).Scan(&raw, &state)
 		if e == nil {
 			var old taskPlan
 			if json.Unmarshal(raw, &old) != nil {
@@ -142,8 +146,13 @@ func (s *TaskAPI) createPlan(w http.ResponseWriter, r *http.Request) {
 	})
 }
 func (s *TaskAPI) listPlans(w http.ResponseWriter, r *http.Request) {
-	q, ok := planQuery(r, "botId", "history", "before")
-	if !ok || q.Has("history") && q.Get("history") != "true" || q.Has("before") && !q.Has("history") {
+	q, ok := planQuery(r, "botId", "history", "before", "sessionId", "legacy")
+	sessionID := q.Get("sessionId")
+	legacy := q.Get("legacy") == "true"
+	if !ok || q.Has("history") && q.Get("history") != "true" || q.Has("before") && !q.Has("history") ||
+		q.Has("legacy") && q.Get("legacy") != "true" ||
+		q.Has("sessionId") && !taskIDPattern.MatchString(sessionID) ||
+		sessionID != "" && q.Has("legacy") {
 		apiError(w, 400, "invalid_plan")
 		return
 	}
@@ -168,6 +177,12 @@ func (s *TaskAPI) listPlans(w http.ResponseWriter, r *http.Request) {
 				cond += " AND seq<?"
 				args = append(args, before)
 			}
+		}
+		if sessionID != "" {
+			cond += " AND json_extract(data,'$.sessionId')=?"
+			args = append(args, sessionID)
+		} else if legacy {
+			cond += " AND coalesce(json_extract(data,'$.sessionId'),'')=''"
 		}
 		rs, e := s.Query("SELECT seq,data FROM records INDEXED BY "+index+" WHERE kind='plan' AND bot=? AND "+cond+" ORDER BY seq DESC LIMIT ?", append(args, limit+1)...)
 		if e != nil {
@@ -206,10 +221,48 @@ func (s *TaskAPI) listPlans(w http.ResponseWriter, r *http.Request) {
 
 var errPlanFinished = errors.New("plan instance already started or finished")
 
+func planItemQuery(r *http.Request) (url.Values, bool) {
+	q, ok := planQuery(r, "botId", "sessionId", "legacy")
+	return q, ok && taskIDPattern.MatchString(r.PathValue("id")) &&
+		(!q.Has("sessionId") || taskIDPattern.MatchString(q.Get("sessionId"))) &&
+		(!q.Has("legacy") || q.Get("legacy") == "true" && !q.Has("sessionId"))
+}
+
+// Must run under withPlanBot's lock so an unscoped client cannot resolve a different
+// row between lookup and mutation. Tombstones also count toward ambiguity: an old
+// retry for a deleted plan must never reach a same-ID plan in another conversation.
+func (s *TaskAPI) resolvePlan(w http.ResponseWriter, botID, id string, q url.Values) (taskPlan, bool) {
+	var p taskPlan
+	var err error
+	if q.Has("sessionId") || q.Has("legacy") {
+		p, err = readOne[taskPlan](s, "kind='plan' AND bot=? AND session=? AND id=?", botID, q.Get("sessionId"), id)
+	} else {
+		var rows []taskPlan
+		rows, err = queryRows[taskPlan](s, "SELECT data FROM records WHERE kind='plan' AND bot=? AND id=? LIMIT 2", botID, id)
+		if err == nil {
+			switch len(rows) {
+			case 0:
+				err = sql.ErrNoRows
+			case 1:
+				p = rows[0]
+			default:
+				apiError(w, 409, "id_conflict")
+				return p, false
+			}
+		}
+	}
+	if errors.Is(err, sql.ErrNoRows) {
+		apiError(w, 404, "plan_not_found")
+	} else if err != nil {
+		apiError(w, 503, "storage_unavailable")
+	}
+	return p, err == nil
+}
+
 func (s *TaskAPI) updatePlan(w http.ResponseWriter, r *http.Request) {
-	q, ok := planQuery(r, "botId")
+	q, ok := planItemQuery(r)
 	id := r.PathValue("id")
-	if !ok || !taskIDPattern.MatchString(id) {
+	if !ok {
 		apiError(w, 400, "invalid_plan")
 		return
 	}
@@ -233,13 +286,12 @@ func (s *TaskAPI) updatePlan(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	s.withPlanBot(w, q.Get("botId"), func(bot Bot, w http.ResponseWriter) {
-		p, e := readOne[taskPlan](s, "kind='plan' AND bot=? AND session='' AND id=?", bot.ID, id)
-		if errors.Is(e, sql.ErrNoRows) || e == nil && p.Status == "deleted" {
-			apiError(w, 404, "plan_not_found")
+		p, found := s.resolvePlan(w, bot.ID, id, q)
+		if !found {
 			return
 		}
-		if e != nil {
-			apiError(w, 503, "storage_unavailable")
+		if p.Status == "deleted" {
+			apiError(w, 404, "plan_not_found")
 			return
 		}
 		stopOnce := !del && p.Status == "finished"
@@ -278,7 +330,7 @@ func (s *TaskAPI) updatePlan(w http.ResponseWriter, r *http.Request) {
 		}
 		err := transaction(s.DB, func(tx *sql.Tx) error {
 			if stopOnce {
-				row, e := readOne[storedTask](tx, "kind='task' AND bot=? AND session='' AND id=?", bot.ID, p.LastTaskID)
+				row, e := readOne[storedTask](tx, "kind='task' AND bot=? AND session=? AND id=?", bot.ID, p.SessionID, p.LastTaskID)
 				if e != nil {
 					return e
 				}
@@ -302,7 +354,7 @@ func (s *TaskAPI) updatePlan(w http.ResponseWriter, r *http.Request) {
 			}
 			if del || *input.Paused {
 				// Explicitly cancel previously queued occurrences; already-running calls are in flight.
-				rows, e := readRows[storedTask](tx, "kind='task' AND state='queued' AND bot=? AND json_extract(data,'$.planId')=?", bot.ID, id)
+				rows, e := readRows[storedTask](tx, "kind='task' AND state='queued' AND bot=? AND session=? AND json_extract(data,'$.planId')=?", bot.ID, p.SessionID, id)
 				if e != nil {
 					return e
 				}
@@ -314,7 +366,7 @@ func (s *TaskAPI) updatePlan(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 			if del {
-				return putRow(tx, "plan", map[string]string{"botId": bot.ID, "id": id, "status": "deleted"})
+				return putRow(tx, "plan", map[string]string{"botId": bot.ID, "sessionId": p.SessionID, "id": id, "status": "deleted"})
 			}
 			return putRow(tx, "plan", p)
 		})
@@ -341,20 +393,15 @@ func isPlanPath(path string) bool {
 
 // A deleted receipt remains distinguishable from an unknown create, including after restart.
 func (s *TaskAPI) getPlan(w http.ResponseWriter, r *http.Request) {
-	q, ok := planQuery(r, "botId")
+	q, ok := planItemQuery(r)
 	id := r.PathValue("id")
-	if !ok || !taskIDPattern.MatchString(id) {
+	if !ok {
 		apiError(w, 400, "invalid_plan")
 		return
 	}
 	s.withPlanBot(w, q.Get("botId"), func(b Bot, w http.ResponseWriter) {
-		p, e := readOne[taskPlan](s, "kind='plan' AND bot=? AND session='' AND id=?", b.ID, id)
-		if errors.Is(e, sql.ErrNoRows) {
-			apiError(w, 404, "plan_not_found")
-			return
-		}
-		if e != nil {
-			apiError(w, 503, "storage_unavailable")
+		p, found := s.resolvePlan(w, b.ID, id, q)
+		if !found {
 			return
 		}
 		if p.Status == "deleted" {

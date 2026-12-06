@@ -52,6 +52,11 @@ internal data class MaterialPreviewUiState(
     val sending: Boolean = false,
     val sendError: String? = null,
     val showRefreshBotsAction: Boolean = false,
+    /** Model id actually resolved for the target conversation (empty = server default). */
+    val currentModelId: String? = null,
+    /** Local selection generation of the preview target; stale generations must not send. */
+    val targetGeneration: Long = 0,
+    val routePreparing: Boolean = false,
 )
 
 internal fun materialConfirmButtonLabel(sending: Boolean, retrying: Boolean): String = when {
@@ -91,15 +96,21 @@ internal fun MaterialPreviewScreen(
         models = botsState.models,
         requiresVision = ui.staged?.isVisual == true,
         serverModelChanged = ui.serverModelChanged,
+        currentModelId = ui.currentModelId,
     )
-    val routeBlockMessage = targetBot?.let {
-        routeBlockUserMessage(routeBlock, ui.frozenTarget, it.name)
-    } ?: if (ui.staged != null && !ui.preparing) "暂无可用目标角色，请刷新后重试。" else null
+    val routeBlockMessage = if (ui.routePreparing) {
+        "正在加载目标会话的历史与模型，准备完成前不能发送。"
+    } else {
+        targetBot?.let {
+            routeBlockUserMessage(routeBlock, ui.frozenTarget, it.name)
+        } ?: if (ui.staged != null && !ui.preparing) "暂无可用目标角色，请刷新后重试。" else null
+    }
     val promptError = remember(ui.prompt) { chatMessageError(ui.prompt) }
     var botMenuOpen by remember { mutableStateOf(false) }
     var sessionMenuOpen by remember { mutableStateOf(false) }
 
     val canSend = ui.staged != null &&
+        !ui.routePreparing &&
         !ui.preparing &&
         !ui.switchingPdfPage &&
         !ui.sending &&
@@ -279,8 +290,8 @@ internal fun MaterialPreviewScreen(
                             Box {
                                 PreviewSelectRow(
                                     label = "目标会话",
-                                    actionLabel = if (!lockedByRetrySlot && sessionOptions.size > 1) "切换 ▾" else null,
-                                    enabled = !ui.sending && !lockedByRetrySlot && sessionOptions.isNotEmpty(),
+                                    actionLabel = if (!ui.loadingSessions && !lockedByRetrySlot && sessionOptions.size > 1) "切换 ▾" else null,
+                                    enabled = !ui.loadingSessions && !ui.sending && !lockedByRetrySlot && sessionOptions.size > 1,
                                     onClick = { sessionMenuOpen = true },
                                 ) {
                                     Text(

@@ -67,6 +67,65 @@ class TaskSchedulesStateTest {
     )
 
     @Test
+    fun latePlanResponseFromPreviousConversationCannotFillNewPage() = runTest {
+        val aGate = CompletableDeferred<List<TaskPlan>>()
+        val bGate = CompletableDeferred<List<TaskPlan>>()
+        val state = TaskSchedulesState(
+            listPlans = { _, _ -> error("unscoped loader must not run") },
+            loadHistory = { _, _, _ -> TaskPlanHistory(emptyList(), null) },
+            createPlan = { _, _ -> error("unused") },
+            setPlanPaused = { _, _, _, _ -> error("unused") },
+            deletePlan = { _, _, _ -> error("unused") },
+            listPlansScoped = { _, _, session, legacy ->
+                if (legacy) emptyList()
+                else if (session == "s1") aGate.await() else bGate.await()
+            },
+        )
+        state.setSession("https://home.example.com", "alice", "t".repeat(32), AuthMode.ACCOUNT)
+        state.selectBot("abu")
+        state.setSessionContext("s1")
+        val oldJob = launch { state.refresh() }
+        runCurrent()
+
+        state.setSessionContext("s2")
+        val newJob = launch { state.refresh() }
+        runCurrent()
+        bGate.complete(listOf(samplePlan("b-plan").let { p -> p.copy(input = p.input.copy(sessionId = "s2")) }))
+        runCurrent()
+        aGate.complete(listOf(samplePlan("a-plan").let { p -> p.copy(input = p.input.copy(sessionId = "s1")) }))
+        oldJob.join()
+        newJob.join()
+
+        assertEquals(listOf("b-plan"), state.plans.map { it.input.id })
+    }
+
+    @Test
+    fun planCreatedInsideConversationCarriesItsSession() = runTest {
+        var captured: TaskPlanInput? = null
+        val state = TaskSchedulesState(
+            listPlans = { _, _ -> emptyList() },
+            loadHistory = { _, _, _ -> TaskPlanHistory(emptyList(), null) },
+            createPlan = { _, input ->
+                captured = input
+                TaskPlan(input, "active", "2026-12-03T01:30:00Z", null, null, null)
+            },
+            setPlanPaused = { _, _, _, _ -> error("unused") },
+            deletePlan = { _, _, _ -> error("unused") },
+            clock = { fixedNow },
+            newId = { "plan-1" },
+        )
+        state.setSession("https://home.example.com", "alice", "t".repeat(32), AuthMode.ACCOUNT)
+        state.selectBot("abu")
+        state.setSessionContext("default")
+        state.prepareCreateForm("abu", fixedNow)
+        state.createContent = "整理内容"
+        state.createKind = PlanKind.AI_TASK
+        assertTrue(state.submitCreate())
+        assertEquals("default", captured?.sessionId)
+        assertEquals("ai_task", captured?.kind)
+    }
+
+    @Test
     fun devModeAndLoggedOutDisableSchedulesAndNeverCallServer() = runTest {
         var calls = 0
         val state = TaskSchedulesState(

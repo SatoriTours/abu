@@ -50,14 +50,16 @@ internal fun freezeRouteTarget(
     botId: String,
     bots: List<Bot>,
     models: List<RoleModel>,
+    modelId: String? = null,
 ): FrozenRouteTarget? {
     val bot = bots.firstOrNull { it.id == botId } ?: return null
-    val model = models.firstOrNull { it.id == bot.modelId } ?: return null
+    val effectiveId = modelId ?: bot.modelId
+    val model = models.firstOrNull { it.id == effectiveId } ?: return null
     if (model.destinationId.isBlank()) return null
     return FrozenRouteTarget(
         botId = bot.id,
         botName = bot.name,
-        modelId = bot.modelId,
+        modelId = effectiveId,
         modelName = model.name,
         vision = model.vision,
         destinationId = model.destinationId,
@@ -75,12 +77,14 @@ internal fun evaluateRouteGate(
     models: List<RoleModel>,
     requiresVision: Boolean,
     serverModelChanged: Boolean = false,
+    currentModelId: String? = null,
 ): RouteBlockReason {
     if (serverModelChanged) return RouteBlockReason.SERVER_MODEL_CHANGED
     if (frozen == null || !frozen.hasValidDestination) return RouteBlockReason.MISSING_DESTINATION
     val liveBot = bots.firstOrNull { it.id == frozen.botId } ?: return RouteBlockReason.ROUTE_CHANGED
-    if (liveBot.modelId != frozen.modelId) return RouteBlockReason.ROUTE_CHANGED
-    val liveModel = models.firstOrNull { it.id == liveBot.modelId } ?: return RouteBlockReason.ROUTE_CHANGED
+    val effectiveId = currentModelId ?: liveBot.modelId
+    if (effectiveId != frozen.modelId) return RouteBlockReason.ROUTE_CHANGED
+    val liveModel = models.firstOrNull { it.id == effectiveId } ?: return RouteBlockReason.ROUTE_CHANGED
     if (liveModel.destinationId.isBlank() || liveModel.destinationId != frozen.destinationId) {
         return RouteBlockReason.ROUTE_CHANGED
     }

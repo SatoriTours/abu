@@ -263,6 +263,13 @@ internal class ConnectionPreference(
         return ConnectionApplyResult.Applied(normalizedUrl, trimmedToken, saved, normalizedUser, AuthMode.ACCOUNT)
     }
 
+    /** Re-applies a previously saved credential pair (already verified by the caller). */
+    fun applySaved(saved: SavedConnection): ConnectionApplyResult = when (saved.authMode) {
+        AuthMode.ACCOUNT -> applyAccountSession(saved.serverUrl, saved.token, saved.username)
+        AuthMode.DEV_TOKEN -> apply(saved.serverUrl, saved.token)
+        AuthMode.NONE -> ConnectionApplyResult.Invalid("该连接没有可用的登录凭证")
+    }
+
     fun updateVerifiedUsername(accountUsername: String) {
         val normalized = normalizeAuthUsername(accountUsername) ?: return
         if (authMode != AuthMode.ACCOUNT || token.isBlank() || serverUrl.isBlank()) return

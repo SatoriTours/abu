@@ -158,6 +158,7 @@ internal class AuthController(
     private val onActivateSession: (serverUrl: String, token: String, clearSavedDrafts: Boolean) -> Unit = { _, _, _ -> },
     private val onClearSession: (previousServerUrl: String, previousToken: String) -> Unit = { _, _ -> },
     private val onPurgeAccountLocalData: (serverUrl: String, username: String, token: String) -> Unit = { _, _, _ -> },
+    private val savedConnections: SavedConnections? = null,
 ) {
     val allowCleartext: Boolean get() = connection.allowCleartext
 
@@ -357,6 +358,7 @@ internal class AuthController(
             restoreError = null
             sessionNotice = null
             phase = SessionPhase.AUTHENTICATED
+            rememberActiveSavedConnection()
             onActivateSession(savedUrl, savedToken, false)
         } catch (cancelled: CancellationException) {
             throw cancelled
@@ -397,6 +399,30 @@ internal class AuthController(
         } finally {
             if (ticket == generation) busy = false
         }
+    }
+
+    /**
+     * Leaves the authenticated view for the login form to add another server/account. The current
+     * account is already persisted in the saved-connection list, so it can be switched back
+     * without re-entering a password. No saved token or cache is deleted.
+     */
+    fun beginAddConnection() {
+        if (busy) return
+        generation++
+        token = ""
+        username = ""
+        authMode = AuthMode.NONE
+        tokenPersisted = false
+        usernameInput = ""
+        passwordInput = ""
+        inviteCodeInput = ""
+        devTokenInput = ""
+        authTab = AuthTab.LOGIN
+        authError = null
+        restoreError = null
+        healthState = HealthCheckState.Idle
+        sessionNotice = "登录新的服务器或账号；完成后可在“服务器连接”随时切换。"
+        phase = SessionPhase.UNAUTHENTICATED
     }
 
     suspend fun submitAuth() {
@@ -528,6 +554,7 @@ internal class AuthController(
                 restoreError = null
                 healthState = HealthCheckState.Idle
                 phase = SessionPhase.AUTHENTICATED
+                rememberActiveSavedConnection()
                 onActivateSession(applied.serverUrl, applied.token, identityChanged)
                 return true
             }
@@ -555,6 +582,7 @@ internal class AuthController(
             }
         } finally {
             if (ticket == generation) {
+                savedConnections?.forget(accountKeyOf(oldUrl, username, oldMode))
                 connection.clearToken()
                 onClearSession(oldUrl, oldToken)
                 token = ""
@@ -1035,6 +1063,148 @@ internal class AuthController(
         }
     }
 
+    private fun activeSavedSnapshot(): SavedConnection? {
+        if (token.isBlank() || serverUrl.isBlank()) return null
+        if (authMode == AuthMode.NONE) return null
+        return SavedConnection(serverUrl, token, username, authMode).takeIf { it.isUsable }
+    }
+
+    private fun rememberActiveSavedConnection() {
+        val snapshot = activeSavedSnapshot() ?: return
+        savedConnections?.remember(snapshot, activate = true)
+    }
+
+    /**
+     * Switches to another saved server/account after re-verifying its own token with
+     * GET /api/auth/me. A stale token is dropped for that entry only; the current session is
+     * kept when verification fails transiently, and no request ever borrows another entry's token.
+     */
+    suspend fun switchToSavedAccount(saved: SavedConnection): Boolean {
+        if (busy) return false
+        if (!saved.isUsable) {
+            authError = "该连接信息不完整，请重新登录"
+            return false
+        }
+        if (saved.accountKey == accountKeyOf(serverUrl, username, authMode) &&
+            phase == SessionPhase.AUTHENTICATED &&
+            saved.token == token
+        ) {
+            savedConnections?.select(saved.accountKey)
+            return true
+        }
+        // Developer credentials have no family /api/auth/me identity; applying them directly keeps
+        // the existing dev-token contract and never misreads a 401 as a lost family account.
+        if (saved.authMode == AuthMode.DEV_TOKEN) {
+            return when (val applied = connection.applySaved(saved)) {
+                is ConnectionApplyResult.Invalid -> {
+                    authError = applied.message
+                    false
+                }
+                is ConnectionApplyResult.Applied -> {
+                    generation++
+                    serverUrl = applied.serverUrl
+                    serverUrlInput = applied.serverUrl
+                    token = applied.token
+                    username = ""
+                    usernameInput = ""
+                    authMode = AuthMode.DEV_TOKEN
+                    tokenPersisted = applied.persisted
+                    resetAccountSecurityState()
+                    clearSecretsInMemory()
+                    authError = null
+                    sessionNotice = null
+                    restoreError = null
+                    healthState = HealthCheckState.Idle
+                    phase = SessionPhase.AUTHENTICATED
+                    savedConnections?.select(saved.accountKey)
+                    onActivateSession(applied.serverUrl, applied.token, false)
+                    true
+                }
+            }
+        }
+        val ticket = ++generation
+        val previousPhase = if (phase == SessionPhase.RESTORING) SessionPhase.UNAUTHENTICATED else phase
+        busy = true
+        authError = null
+        restoreError = null
+        try {
+            val identity = service.me(saved.token, saved.serverUrl)
+            currentCoroutineContext().ensureActive()
+            if (ticket != generation) return false
+            if (saved.authMode == AuthMode.ACCOUNT &&
+                normalizeAuthUsername(identity.username) != saved.username
+            ) {
+                authError = "服务器返回的账号与保存的连接不一致，已取消切换"
+                phase = previousPhase
+                return false
+            }
+            when (val applied = connection.applySaved(saved)) {
+                is ConnectionApplyResult.Invalid -> {
+                    authError = applied.message
+                    phase = previousPhase
+                    return false
+                }
+                is ConnectionApplyResult.Applied -> {
+                    serverUrl = applied.serverUrl
+                    serverUrlInput = applied.serverUrl
+                    token = applied.token
+                    username = applied.username
+                    usernameInput = applied.username
+                    authMode = applied.authMode
+                    tokenPersisted = applied.persisted
+                    resetAccountSecurityState()
+                    clearSecretsInMemory()
+                    authError = null
+                    sessionNotice = null
+                    restoreError = null
+                    healthState = HealthCheckState.Idle
+                    phase = SessionPhase.AUTHENTICATED
+                    val snapshot = activeSavedSnapshot()
+                    if (snapshot != null) {
+                        savedConnections?.remember(snapshot, activate = true)
+                    }
+                    onActivateSession(applied.serverUrl, applied.token, false)
+                    return true
+                }
+            }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (failure: AuthException) {
+            currentCoroutineContext().ensureActive()
+            if (ticket != generation) return false
+            if (failure.statusCode == 401 || failure.code == "unauthorized") {
+                savedConnections?.forget(saved.accountKey)
+                sessionNotice = "该连接的登录已失效，请重新登录后再切换"
+            } else {
+                authError = failure.message ?: "暂时无法连接该服务器，已保留当前会话"
+            }
+            phase = previousPhase
+            return false
+        } catch (_: Exception) {
+            currentCoroutineContext().ensureActive()
+            if (ticket != generation) return false
+            authError = "暂时无法连接该服务器，已保留当前会话"
+            phase = previousPhase
+            return false
+        } finally {
+            if (ticket == generation) busy = false
+        }
+    }
+
+    /** Re-enters the saved connection after cancelling "add another connection". */
+    suspend fun resumeSavedConnection(): Boolean {
+        val saved = savedConnections?.active ?: return false
+        return switchToSavedAccount(saved)
+    }
+
+    /** Removes one saved connection without touching the currently authenticated one. */
+    fun forgetSavedConnection(accountKey: String): Boolean {
+        if (accountKey == accountKeyOf(serverUrl, username, authMode) && phase == SessionPhase.AUTHENTICATED) {
+            return false
+        }
+        return savedConnections?.forget(accountKey) ?: false
+    }
+
     private fun completeAccountAuth(normalizedUrl: String, session: AuthSessionResult) {
         val previousUrl = serverUrl
         val previousToken = token
@@ -1068,7 +1238,8 @@ internal class AuthController(
                 restoreError = null
                 healthState = HealthCheckState.Idle
                 phase = SessionPhase.AUTHENTICATED
-                onActivateSession(applied.serverUrl, applied.token, true)
+                rememberActiveSavedConnection()
+                onActivateSession(applied.serverUrl, applied.token, false)
             }
         }
     }
@@ -1079,6 +1250,7 @@ internal class AuthController(
         preservedUsername: String,
         notice: String,
     ) {
+        savedConnections?.forget(accountKeyOf(previousUrl, preservedUsername, authMode))
         connection.clearToken()
         onClearSession(previousUrl, previousToken)
         token = ""

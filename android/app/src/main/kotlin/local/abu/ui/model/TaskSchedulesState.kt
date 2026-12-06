@@ -82,6 +82,8 @@ internal fun formatPlanLastStatus(status: String?): String = when (status) {
  */
 internal class TaskSchedulesState(
     private val listPlans: suspend (token: String, botId: String) -> List<TaskPlan>,
+    private val listPlansScoped: (suspend (String, String, String?, Boolean) -> List<TaskPlan>)? = null,
+    private val loadPlanHistoryScoped: (suspend (String, String, String?, String?, Boolean) -> TaskPlanHistory)? = null,
     private val loadHistory: suspend (token: String, botId: String, before: String?) -> TaskPlanHistory,
     private val createPlan: suspend (token: String, input: TaskPlanInput) -> TaskPlan,
     private val setPlanPaused: suspend (token: String, botId: String, id: String, paused: Boolean) -> TaskPlan,
@@ -99,6 +101,11 @@ internal class TaskSchedulesState(
     private val visitedHistoryCursors = mutableSetOf<String>()
 
     var selectedBotId by mutableStateOf<String?>(null)
+        private set
+    /** Non-null when the page was opened from one conversation; new plans inherit it. */
+    var sessionContextId by mutableStateOf<String?>(null)
+        private set
+    var legacyOnly by mutableStateOf(false)
         private set
     var plans by mutableStateOf<List<TaskPlan>>(emptyList())
         private set
@@ -196,6 +203,56 @@ internal class TaskSchedulesState(
         createContent = ""
     }
 
+    /** Invalidates every in-flight plan/history request for a fresh page instance. */
+    fun resetScope() {
+        scopeGeneration++
+        plans = emptyList()
+        loaded = false
+        busy = false
+        error = null
+        notice = null
+        mutatingPlanId = null
+        resetHistoryState()
+    }
+
+    fun setSessionContext(sessionId: String?) {
+        if (sessionContextId == sessionId && !legacyOnly) return
+        sessionContextId = sessionId
+        legacyOnly = false
+        scopeGeneration++
+        plans = emptyList()
+        loaded = false
+        busy = false
+        error = null
+        notice = null
+        mutatingPlanId = null
+        resetHistoryState()
+    }
+
+    fun setLegacyView(legacy: Boolean) {
+        if (legacyOnly == legacy) return
+        legacyOnly = legacy
+        scopeGeneration++
+        plans = emptyList()
+        loaded = false
+        busy = false
+        error = null
+        notice = null
+        mutatingPlanId = null
+        resetHistoryState()
+    }
+
+    private fun matchesPlanScope(plan: TaskPlan, botId: String): Boolean {
+        if (plan.input.botId != botId) return false
+        return when {
+            sessionContextId != null -> plan.input.sessionId == sessionContextId
+            legacyOnly -> plan.input.sessionId.isNullOrEmpty()
+            else -> true
+        }
+    }
+
+    private fun scopedFilter(): Boolean = sessionContextId != null || legacyOnly
+
     fun selectBot(botId: String?): Boolean {
         if (selectedBotId == botId) return false
         selectedBotId = botId
@@ -258,10 +315,14 @@ internal class TaskSchedulesState(
         busy = true
         error = null
         try {
-            val rows = listPlans(tok, botId)
+            val rows = if (scopedFilter() && listPlansScoped != null) {
+                listPlansScoped(tok, botId, sessionContextId, legacyOnly)
+            } else {
+                listPlans(tok, botId)
+            }
             currentCoroutineContext().ensureActive()
             if (gen != generation || scope != scopeGeneration) return
-            if (rows.any { it.input.botId != botId || it.status == "finished" }) {
+            if (rows.any { !matchesPlanScope(it, botId) || it.status == "finished" }) {
                 error = "计划列表响应不符合协议，请稍后刷新。"
                 return
             }
@@ -292,10 +353,14 @@ internal class TaskSchedulesState(
         historyLoading = true
         historyError = null
         try {
-            val page = loadHistory(tok, botId, null)
+            val page = if (scopedFilter() && loadPlanHistoryScoped != null) {
+                loadPlanHistoryScoped(tok, botId, sessionContextId, null, legacyOnly)
+            } else {
+                loadHistory(tok, botId, null)
+            }
             currentCoroutineContext().ensureActive()
             if (gen != generation || scope != scopeGeneration) return
-            if (page.plans.any { it.input.botId != botId || it.status != "finished" }) {
+            if (page.plans.any { !matchesPlanScope(it, botId) || it.status != "finished" }) {
                 historyError = "历史计划响应不符合协议，请稍后重试。"
                 return
             }
@@ -328,10 +393,14 @@ internal class TaskSchedulesState(
         historyLoading = true
         historyError = null
         try {
-            val page = loadHistory(tok, botId, cursor)
+            val page = if (scopedFilter() && loadPlanHistoryScoped != null) {
+                loadPlanHistoryScoped(tok, botId, sessionContextId, cursor, legacyOnly)
+            } else {
+                loadHistory(tok, botId, cursor)
+            }
             currentCoroutineContext().ensureActive()
             if (gen != generation || scope != scopeGeneration) return
-            if (page.plans.any { it.input.botId != botId || it.status != "finished" }) {
+            if (page.plans.any { !matchesPlanScope(it, botId) || it.status != "finished" }) {
                 historyError = "历史计划响应不符合协议，请稍后重试。"
                 return
             }
@@ -399,6 +468,7 @@ internal class TaskSchedulesState(
                     runAt = instant.toString(),
                     weekday = null,
                     localTime = null,
+                    sessionId = sessionContextId,
                 ) to null
             }
             PlanFrequency.WEEKLY -> {
@@ -417,6 +487,7 @@ internal class TaskSchedulesState(
                     runAt = null,
                     weekday = createWeekday,
                     localTime = wallTime,
+                    sessionId = sessionContextId,
                 ) to null
             }
         }

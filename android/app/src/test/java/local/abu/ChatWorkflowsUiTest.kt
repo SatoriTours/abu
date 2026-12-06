@@ -1,6 +1,7 @@
 package local.abu
 
 import kotlinx.coroutines.test.runTest
+import local.abu.data.ChatHistory
 import local.abu.data.*
 import local.abu.ui.ChatSession
 import local.abu.ui.model.*
@@ -38,7 +39,7 @@ class ChatWorkflowsUiTest {
     fun reminderSendDoesNotStartModelReplyAndPreservesFlagsAcrossPendingRetry() = runTest {
         val store = PendingSendStore(temp.root, "https://one", "alice", "tok")
         val state = ChatSession("tok", pendingStore = store).forSession("abu", "s1")
-        state.modelConfigured = true
+        state.refreshHistory { ChatHistory(state.messages, modelConfigured = true, sessionId = state.sessionId) }
         state.draft = "每周五晚上八点提醒我倒垃圾"
         assertTrue(state.isReminderSend)
 
@@ -56,7 +57,7 @@ class ChatWorkflowsUiTest {
 
         // Reopen restores exact reminder=true pending ticket.
         val reopened = ChatSession("tok", pendingStore = store).forSession("abu", "s1")
-        reopened.modelConfigured = true
+        reopened.refreshHistory { ChatHistory(reopened.messages, modelConfigured = true, sessionId = reopened.sessionId) }
         assertEquals(firstTicket, reopened.pending)
         assertTrue(reopened.pending?.reminder == true)
 
@@ -86,6 +87,20 @@ class ChatWorkflowsUiTest {
             ChatMessage(ticket.id, ticket.text, "2026-12-03T10:01:00Z", botId = "abu", sessionId = "s1")
         }, { replyStarted++ })
         assertEquals(1, replyStarted)
+    }
+
+    @Test
+    fun confirmedChatCardUsesStoredPlanKindForItsTitle() {
+        val input = TaskPlanInput(
+            "plan1", "abu", "整理资讯", "ai_task", "once", "UTC",
+            runAt = "2026-12-06T12:00:00Z", sessionId = "research",
+        )
+        val plan = TaskPlan(input, "active", input.runAt, null, null, null)
+        assertEquals("AI 定时任务", ReminderCardPhase.Confirmed(plan).title)
+        assertEquals(
+            "定时提醒",
+            ReminderCardPhase.Confirmed(plan.copy(input = input.copy(kind = "reminder"))).title,
+        )
     }
 
     @Test
@@ -353,6 +368,32 @@ class ChatWorkflowsUiTest {
         assertTrue(reopened.error?.contains("重新预览") == true)
 
         assertTrue(collabReminderPlanId("run-123").matches(Regex("[A-Za-z0-9_-]{1,128}")))
+    }
+
+    @Test
+    fun materialRouteUsesSessionModelSnapshotNotRoleModel() {
+        val role = Bot("abu", "阿布", "", local.abu.data.BotAvatar.ABU, 1, "role-model")
+        val bots = listOf(role)
+        val models = listOf(
+            RoleModel("", "服务默认模型", vision = false, destinationId = "server-route"),
+            RoleModel("role-model", "角色模型", vision = false, destinationId = "role-route"),
+            RoleModel("fast", "快速模型", vision = false, destinationId = "fast-route"),
+        )
+        val frozen = assertNotNull(freezeRouteTarget("abu", bots, models, "fast"))
+        assertEquals("fast", frozen.modelId)
+        assertEquals("fast-route", frozen.destinationId)
+        assertEquals(
+            RouteBlockReason.NONE,
+            evaluateRouteGate(frozen, bots, models, requiresVision = false, currentModelId = "fast"),
+        )
+        assertEquals(
+            RouteBlockReason.ROUTE_CHANGED,
+            evaluateRouteGate(frozen, bots, models, requiresVision = false, currentModelId = "role-model"),
+        )
+        // A removed explicit selection cannot be frozen, and the server default snapshot uses "".
+        assertNull(freezeRouteTarget("abu", bots, models, "removed"))
+        val defaultFrozen = assertNotNull(freezeRouteTarget("abu", bots, models, ""))
+        assertEquals("server-route", defaultFrozen.destinationId)
     }
 
     @Test

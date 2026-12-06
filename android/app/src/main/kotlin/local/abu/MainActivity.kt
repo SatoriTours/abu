@@ -16,6 +16,12 @@ import local.abu.notifications.NotificationRoute
 import local.abu.notifications.parseNotificationRoute
 import local.abu.ui.AbuApp
 import local.abu.ui.model.AndroidConnectionStorage
+import local.abu.ui.model.AndroidSavedConnectionsStorage
+import local.abu.ui.model.SharedPrefsMiniappUsageStorage
+import local.abu.ui.model.ConnectionModelPreferences
+import local.abu.ui.model.SharedPrefsConnectionModelStorage
+import local.abu.ui.model.SavedConnections
+import local.abu.ui.model.activeSavedConnection
 import local.abu.ui.model.ConnectionPreference
 import local.abu.ui.model.IncomingShareRequest
 import local.abu.ui.model.SharedPrefsDraftStorage
@@ -39,10 +45,16 @@ class MainActivity : ComponentActivity() {
             load = { prefs.getString("mode", null) },
             save = { prefs.edit().putString("mode", it).apply() }
         )
+        val connectionStorage = AndroidConnectionStorage(applicationContext)
         val connection = ConnectionPreference(
-            storage = AndroidConnectionStorage(applicationContext),
+            storage = connectionStorage,
             allowCleartext = BuildConfig.DEBUG,
         )
+        val savedConnections = SavedConnections(
+            storage = AndroidSavedConnectionsStorage(applicationContext, connectionStorage),
+            initialActive = activeSavedConnection(connection),
+        )
+        val connectionModels = ConnectionModelPreferences(SharedPrefsConnectionModelStorage(applicationContext))
         val drafts = SharedPrefsDraftStorage(applicationContext)
         setContent {
             val dark = theme.mode.isDark(isSystemInDarkTheme())
@@ -56,6 +68,9 @@ class MainActivity : ComponentActivity() {
                     theme = theme,
                     connection = connection,
                     drafts = drafts,
+                    savedConnections = savedConnections,
+                    connectionModels = connectionModels,
+                    miniappUsageStorage = SharedPrefsMiniappUsageStorage(applicationContext),
                     notificationRoute = pendingNotificationRoute,
                     onConsumeNotificationRoute = { pendingNotificationRoute = null },
                     incomingShare = pendingIncomingShare,

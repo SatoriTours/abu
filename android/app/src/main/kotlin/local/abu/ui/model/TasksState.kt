@@ -21,6 +21,8 @@ internal val TaskRecord.key get() = TaskKey(botId, id)
 internal class TasksState(
     private val loadTasks: suspend (token: String, botId: String?, before: String?) -> TaskList,
     private val createTask: suspend (String, String, String, String) -> TaskDetail,
+    private val loadScopedTasks: (suspend (String, String?, String?, Boolean, String?) -> TaskList)? = null,
+    private val createTaskScoped: (suspend (String, String, String, String, String?) -> TaskDetail)? = null,
     private val cancelTask: suspend (String, String, String) -> TaskDetail,
     private val newId: () -> String = { UUID.randomUUID().toString() },
     private val onUnauthorized: (String) -> Unit = {},
@@ -44,7 +46,51 @@ internal class TasksState(
     var selectedBotId by mutableStateOf<String?>(null)
         private set
     val draft get() = drafts[selectedBotId].orEmpty()
-    val visibleTasks get() = tasks.filter { selectedBotId == null || it.botId == selectedBotId }
+    /** Non-null when a conversation-scoped task page is open; other sessions must stay invisible. */
+    var sessionFilter by mutableStateOf<String?>(null)
+        private set
+    var legacyOnly by mutableStateOf(false)
+        private set
+    val visibleTasks get() = tasks.filter { task ->
+        (selectedBotId == null || task.botId == selectedBotId) &&
+            when {
+                sessionFilter != null -> task.sessionId == sessionFilter
+                legacyOnly -> task.sessionId.isEmpty()
+                else -> true
+            }
+    }
+    /** Legacy tasks without a conversation remain reachable from their own history entry. */
+    val legacyTasks get() = tasks.filter { task ->
+        (selectedBotId == null || task.botId == selectedBotId) && task.sessionId.isEmpty()
+    }
+
+    /** Invalidates every in-flight request even when the same filter is re-opened. */
+    fun resetScope() {
+        scopeGeneration++
+        tasks = emptyList()
+        nextBefore = null
+        visitedCursors.clear()
+        loaded = false
+        refreshRequested = false
+        operation = null
+        error = null
+        loadOlderError = null
+    }
+
+    fun applySessionFilter(sessionId: String?, legacy: Boolean = false) {
+        if (sessionFilter == sessionId && legacyOnly == legacy) return
+        sessionFilter = sessionId
+        legacyOnly = legacy
+        scopeGeneration++
+        tasks = emptyList()
+        nextBefore = null
+        visitedCursors.clear()
+        loaded = false
+        refreshRequested = false
+        operation = null
+        error = null
+        loadOlderError = null
+    }
     var pending by mutableStateOf<Submission?>(null)
         private set
     var operation by mutableStateOf<Operation?>(null)
@@ -141,6 +187,18 @@ internal class TasksState(
             else -> false
         }
 
+    private fun matchesBot(task: TaskRecord, botId: String?): Boolean =
+        botId == null || task.botId == botId
+
+    private fun matchesScope(task: TaskRecord, botId: String?): Boolean {
+        if (!matchesBot(task, botId)) return false
+        return when {
+            sessionFilter != null -> task.sessionId == sessionFilter
+            legacyOnly -> task.sessionId.isEmpty()
+            else -> true
+        }
+    }
+
     suspend fun refresh() {
         if (!hasToken) return
         if (busy) {
@@ -149,8 +207,16 @@ internal class TasksState(
         }
         refreshRequested = false
         val scopeBot = selectedBotId
-        perform(Operation.REFRESH, scoped = true, request = { token -> loadTasks(token, scopeBot, null) }) { response ->
-            if (scopeBot != null && response.tasks.any { it.botId != scopeBot }) {
+        var serverFiltered = false
+        perform(Operation.REFRESH, scoped = true, request = { token ->
+            if ((sessionFilter != null || legacyOnly) && loadScopedTasks != null) {
+                serverFiltered = true
+                loadScopedTasks(token, scopeBot, sessionFilter, legacyOnly, null)
+            } else {
+                loadTasks(token, scopeBot, null)
+            }
+        }) { response ->
+            if (response.tasks.any { if (serverFiltered) !matchesScope(it, scopeBot) else !matchesBot(it, scopeBot) }) {
                 throw TaskException("invalid_response")
             }
             tasks = response.tasks.distinctBy { it.key }
@@ -166,8 +232,16 @@ internal class TasksState(
         if (!hasToken || busy) return
         val cursor = nextBefore ?: return
         val scopeBot = selectedBotId
-        perform(Operation.LOAD_OLDER, scoped = true, request = { token -> loadTasks(token, scopeBot, cursor) }) { response ->
-            if (scopeBot != null && response.tasks.any { it.botId != scopeBot }) {
+        var serverFiltered = false
+        perform(Operation.LOAD_OLDER, scoped = true, request = { token ->
+            if ((sessionFilter != null || legacyOnly) && loadScopedTasks != null) {
+                serverFiltered = true
+                loadScopedTasks(token, scopeBot, sessionFilter, legacyOnly, cursor)
+            } else {
+                loadTasks(token, scopeBot, cursor)
+            }
+        }) { response ->
+            if (response.tasks.any { if (serverFiltered) !matchesScope(it, scopeBot) else !matchesBot(it, scopeBot) }) {
                 throw TaskException("invalid_response")
             }
             visitedCursors.add(cursor)
@@ -202,8 +276,17 @@ internal class TasksState(
 
     private suspend fun submit(submission: Submission) {
         pending = submission
-        perform(Operation.SUBMIT, scoped = false, request = { createTask(it, submission.id, submission.content, submission.botId) }) { response ->
-            if (response.task.key != TaskKey(submission.botId, submission.id) || response.task.content != submission.content) {
+        val session = sessionFilter.takeUnless { legacyOnly }
+        perform(Operation.SUBMIT, scoped = true, request = {
+            if (session != null && createTaskScoped != null) {
+                createTaskScoped(it, submission.id, submission.content, submission.botId, session)
+            } else {
+                createTask(it, submission.id, submission.content, submission.botId)
+            }
+        }) { response ->
+            if (response.task.key != TaskKey(submission.botId, submission.id) || response.task.content != submission.content ||
+                !matchesScope(response.task, submission.botId)
+            ) {
                 throw TaskException("invalid_response")
             }
             update(response)
@@ -215,8 +298,10 @@ internal class TasksState(
     suspend fun cancel(key: TaskKey) {
         val task = tasks.firstOrNull { it.key == key } ?: return
         if (!canCancel(task)) return
-        perform(Operation.CANCEL, scoped = false, request = { cancelTask(it, key.id, key.botId) }) { response ->
-            if (response.task.key != key) throw TaskException("invalid_response")
+        perform(Operation.CANCEL, scoped = true, request = { cancelTask(it, key.id, key.botId) }) { response ->
+            if (response.task.key != key || !matchesScope(response.task, selectedBotId)) {
+                throw TaskException("invalid_response")
+            }
             update(response)
         }
     }

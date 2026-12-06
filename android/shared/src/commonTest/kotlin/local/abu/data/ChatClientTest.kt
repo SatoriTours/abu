@@ -23,6 +23,19 @@ class ChatClientTest {
             assertEquals("invalid_response",err.code)
         }
     }
+    @Test fun scheduledDeliveryMarkerIsParsedWithoutLookingLikeUserText() = runBlocking {
+        HttpClient(MockEngine { request ->
+            respond(
+                """{"messages":[{"id":"task-p1","content":"定时任务执行结果","createdAt":"now","botId":"abu","sessionId":"default","reply":"整理好的结果","replyStatus":"completed","taskDeliveryId":"p1"}],"modelConfigured":true}""",
+                HttpStatusCode.OK, headersOf(HttpHeaders.ContentType, "application/json"),
+            )
+        }).use { http ->
+            val message = ChatClient(http).history("tok", "abu", "default").single()
+            assertEquals("p1", message.taskDeliveryId)
+            assertEquals("整理好的结果", message.reply)
+        }
+    }
+
     @Test fun historyUsesAuthorization() = runBlocking {
         HttpClient(MockEngine { request ->
             assertEquals("Bearer dev-token", request.headers[HttpHeaders.Authorization])
@@ -404,6 +417,54 @@ class ChatClientTest {
             ),
             calls,
         )
+    }
+
+    @Test fun sessionModelSnapshotIsParsedAndSentExplicitly() = runBlocking {
+        val calls = mutableListOf<String>()
+        val defaultWithModel =
+            """{"id":"default","botId":"abu","title":"默认对话","createdAt":"","updatedAt":"","modelSource":"default"}"""
+        val pinned =
+            """{"id":"work","botId":"abu","title":"工作","createdAt":"2024-01-01T00:00:00Z","updatedAt":"2024-01-02T00:00:00Z","modelSource":"selected","modelId":"fast"}"""
+        HttpClient(MockEngine { request ->
+            val body = (request.body as? TextContent)?.text ?: ""
+            calls.add(request.method.value + " " + request.url.encodedPath + "|" + body)
+            when {
+                request.method == HttpMethod.Get ->
+                    respond("""{"sessions":[""" + defaultWithModel + "," + pinned + """]}""", HttpStatusCode.OK, jsonHeaders)
+                request.method == HttpMethod.Post -> respond(pinned, HttpStatusCode.Created, jsonHeaders)
+                else -> respond(pinned, HttpStatusCode.OK, jsonHeaders)
+            }
+        }).use { http ->
+            val client = ChatClient(http)
+            val sessions = client.listSessions("t", "abu")
+            assertTrue(sessions[0].followsServerDefault)
+            assertEquals("", sessions[0].modelId)
+            assertTrue(sessions[1].hasSelectedModel)
+            assertEquals("fast", sessions[1].modelId)
+            assertFalse(sessions[1].followsRoleModel)
+
+            val created = client.createSession("t", "work", "工作", "abu", "selected", "fast")
+            assertEquals("fast", created.modelId)
+            val updated = client.setSessionModel("t", "work", "selected", "fast", "abu")
+            assertEquals("selected", updated.modelSource)
+        }
+        assertEquals(
+            listOf(
+                "GET /api/chat/sessions|",
+                "POST /api/chat/sessions|" + """{"id":"work","title":"工作","botId":"abu","modelSource":"selected","modelId":"fast"}""",
+                "PUT /api/chat/sessions/work/model|" + """{"modelSource":"selected","modelId":"fast","botId":"abu"}""",
+            ),
+            calls,
+        )
+    }
+
+    @Test fun sessionModelSelectionRejectsContradictorySnapshots() = runBlocking<Unit> {
+        HttpClient(MockEngine { respond("{}", HttpStatusCode.OK, jsonHeaders) }).use { http ->
+            val client = ChatClient(http)
+            assertFailsWith<IllegalArgumentException> { client.createSession("t", "work", null, "abu", "selected", "") }
+            assertFailsWith<IllegalArgumentException> { client.createSession("t", "work", null, "abu", "default", "fast") }
+            assertFailsWith<IllegalArgumentException> { client.setSessionModel("t", "default", "unknown", "") }
+        }
     }
 
     @Test fun loadHistorySendsPagingAndParsesTheCursor() = runBlocking {
