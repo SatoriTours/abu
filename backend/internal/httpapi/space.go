@@ -18,6 +18,7 @@ import (
 type Space struct {
 	Handler   http.Handler
 	Tasks     *TaskAPI
+	Browser   *Browser
 	chat      *chatHandler
 	generated *Generated
 }
@@ -37,7 +38,19 @@ var ErrPendingDeleteWithoutTasks = errors.New("cannot recover pending bot deleti
 func NewSpace(dir, token string, provider model.Completer) (*Space, error) {
 	return newSpace(dir, token, provider, nil)
 }
+
+// NewSpaceWithBrowser opens a space whose browser feature uses the given configuration. The
+// development (pre-account) space passes ephemeral=true so no unauthenticated browser identity
+// or credential outlives the process.
+func NewSpaceWithBrowser(dir, token string, provider model.Completer, cfg *BrowserConfig, ephemeral bool) (*Space, error) {
+	return newSpaceWithBrowser(dir, token, provider, nil, cfg, ephemeral)
+}
+
 func newSpace(dir, token string, provider model.Completer, plans *planRuntime) (*Space, error) {
+	return newSpaceWithBrowser(dir, token, provider, plans, nil, false)
+}
+
+func newSpaceWithBrowser(dir, token string, provider model.Completer, plans *planRuntime, browserCfg *BrowserConfig, ephemeral bool) (*Space, error) {
 	if strings.TrimSpace(dir) == "" {
 		return nil, errors.New("space directory is required")
 	}
@@ -46,6 +59,7 @@ func newSpace(dir, token string, provider model.Completer, plans *planRuntime) (
 	if err != nil {
 		return nil, err
 	}
+	browser := newBrowser(dir, token, bots, provider, browserCfg, ephemeral)
 	chat, err := NewChatHandlerWithBots(filepath.Join(dir, "messages.json"), token, provider, bots)
 	if err != nil {
 		return nil, err
@@ -84,6 +98,13 @@ func newSpace(dir, token string, provider model.Completer, plans *planRuntime) (
 	if err == nil {
 		// Finished scheduled occurrences write their result back into the originating conversation.
 		tasks.SetResultSink(chat.(*chatHandler).store)
+		browser.SetResultSink(chat.(*chatHandler).store)
+		browser.SetSessionLookup(func(botID, sessionID string) bool {
+			store := chat.(*chatHandler).store
+			store.mu.Lock()
+			defer store.mu.Unlock()
+			return store.hasSessionLocked(botID, sessionID)
+		})
 		tasks.SetSessionLookup(func(botID, sessionID string) bool {
 			store := chat.(*chatHandler).store
 			store.mu.Lock()
@@ -113,6 +134,8 @@ func newSpace(dir, token string, provider model.Completer, plans *planRuntime) (
 	}
 	mux.Handle("/api/tasks", taskHandler)
 	mux.Handle("/api/tasks/", taskHandler)
+	mux.Handle("/api/browser", browser.Handler())
+	mux.Handle("/api/browser/", browser.Handler())
 	// Keep the original path for the app asset allowlist; ServeMux can redirect dot segments.
 	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		for _, prefix := range []string{"/api/app-drafts", "/api/generated-apps"} {
@@ -128,7 +151,7 @@ func newSpace(dir, token string, provider model.Completer, plans *planRuntime) (
 		mux.ServeHTTP(w, r)
 	})
 	opened = true
-	return &Space{Handler: handler, Tasks: tasks, chat: chat.(*chatHandler), generated: generated}, nil
+	return &Space{Handler: handler, Tasks: tasks, Browser: browser, chat: chat.(*chatHandler), generated: generated}, nil
 }
 
 func (s *Space) Shutdown(ctx context.Context) error {
@@ -138,6 +161,11 @@ func (s *Space) Shutdown(ctx context.Context) error {
 	}
 	if s.Tasks != nil {
 		if e := s.Tasks.Shutdown(ctx); e != nil {
+			return errors.Join(err, e)
+		}
+	}
+	if s.Browser != nil {
+		if e := s.Browser.Shutdown(ctx); e != nil {
 			return errors.Join(err, e)
 		}
 	}

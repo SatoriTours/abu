@@ -37,6 +37,9 @@ type HouseholdConfig struct {
 	LegacyRecoveryBlocked bool
 	// DevToken is the development token. Empty disables the legacy space entirely.
 	DevToken string
+	// Browser enables the isolated browser feature for every member space. A nil or disabled
+	// configuration leaves chat and tasks untouched and makes browser routes answer 503.
+	Browser *BrowserConfig
 }
 
 // Household routes an authenticated request to the private space of its account. Each space is
@@ -51,6 +54,7 @@ type Household struct {
 	provider model.Completer
 	legacy   http.Handler
 	devToken string
+	browser  *BrowserConfig
 	spaces   map[string]*spaceEntry
 	closed   bool
 	now      func() time.Time
@@ -89,7 +93,7 @@ func NewHousehold(cfg HouseholdConfig) (*Household, http.Handler, error) {
 	}
 	h := &Household{
 		dir: cfg.Dir, accounts: cfg.Accounts, provider: cfg.Provider,
-		legacy: cfg.Legacy, devToken: cfg.DevToken, spaces: map[string]*spaceEntry{},
+		legacy: cfg.Legacy, devToken: cfg.DevToken, browser: cfg.Browser, spaces: map[string]*spaceEntry{},
 	}
 	h.gmail = newGmail(h, cfg.Gmail)
 	for _, name := range h.accounts.PendingDeletions() {
@@ -311,7 +315,7 @@ func (h *Household) openMemberLocked(name string, foreground bool) *spaceEntry {
 	if info, e := os.Lstat(dir); e == nil && !info.IsDir() || e != nil && !os.IsNotExist(e) {
 		entry.err = errors.New("invalid account directory")
 	} else {
-		entry.space, entry.err = newSpace(dir, "", h.provider, runtime)
+		entry.space, entry.err = newSpaceWithBrowser(dir, "", h.provider, runtime, h.browser, false)
 	}
 	if entry.err != nil {
 		log.Printf("household space %q unavailable: %v", name, entry.err)
@@ -379,6 +383,9 @@ func (h *Household) completeDeletion(name string) (accepted bool, err error) {
 		return true, err
 	}
 	h.gmail.retire(name)
+	if err := RemoveBrowserAccountState(filepath.Join(h.dir, "household", name)); err != nil {
+		return true, err
+	}
 	if err := removePrivateDirectory(h.dir, name); err != nil {
 		return true, err
 	}

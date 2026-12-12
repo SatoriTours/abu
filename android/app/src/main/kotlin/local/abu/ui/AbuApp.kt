@@ -35,6 +35,7 @@ import local.abu.data.AppsClient
 import local.abu.data.AuthClient
 import local.abu.data.Bot
 import local.abu.data.BotsClient
+import local.abu.data.BrowserClient
 import local.abu.data.ChatClient
 import local.abu.data.ChatException
 import local.abu.data.DEFAULT_BOT_ID
@@ -62,6 +63,7 @@ import local.abu.ui.model.AccountScopedDraftStorage
 import local.abu.ui.model.AndroidMaterialProcessor
 import local.abu.ui.model.AuthController
 import local.abu.ui.model.BotsState
+import local.abu.ui.model.BrowserState
 import local.abu.ui.model.ChatDistillationContext
 import local.abu.ui.model.ClientAuthService
 import local.abu.ui.model.ClientGmailService
@@ -174,6 +176,10 @@ internal fun AbuApp(
             },
             onUnauthorized = handleUnauthorized,
         )
+    }
+    val browserClient = remember(http) { BrowserClient(http, baseUrl) }
+    val browser = remember(sessionEpoch, activeServerUrl, activeToken, browserClient) {
+        BrowserState(browserClient)
     }
     val scheduleClient = remember(http) { TaskScheduleClient(http, baseUrl) }
     val schedules = remember(scheduleClient) {
@@ -1170,7 +1176,23 @@ internal fun AbuApp(
             }
             Box(Modifier.weight(1f)) {
                 val sidePage = navState.sidePage
-                if (sidePage == SidePage.TASKS) {
+                if (sidePage == SidePage.BROWSER) {
+                    val browserContext = navState.sidePageContext.orEmpty()
+                    val browserBot = browserContext.substringBefore("|").takeIf { it.isNotBlank() }
+                    val browserSession = browserContext.substringAfter("|", "").takeIf { it.isNotBlank() && it != browserContext }
+                    key(activeServerUrl, activeToken) {
+                        BrowserScreen(
+                            state = browser,
+                            token = activeToken,
+                            bots = bots.bots,
+                            initialBotId = browserBot.orEmpty(),
+                            sessionId = browserSession.orEmpty(),
+                            onBack = { navState.closeSidePage() },
+                            onUnauthorized = { handleUnauthorized(activeToken) },
+                            scope = sessionScope,
+                        )
+                    }
+                } else if (sidePage == SidePage.TASKS) {
                     val tasksContext = navState.sidePageContext
                     TasksSidePage(
                         tasks = tasks,
@@ -1379,6 +1401,9 @@ internal fun AbuApp(
                                         onRefreshBots = {
                                             bots.refresh()
                                             bots.refreshModels()
+                                        },
+                                        onOpenBrowser = {
+                                            navState.openSidePage(SidePage.BROWSER, bot.id + "|" + activeSessionId)
                                         },
                                         onOpenTasksForBot = { targetBotId ->
                                             navState.openTasks(targetBotId + "|" + activeSessionId)

@@ -5,6 +5,13 @@
             android:process=":generated_probe" android:excludeFromRecents="true"
             android:taskAffinity="${applicationId}.generated_probe" />
         <activity
+            android:name=".BrowserProbeActivity"
+            android:exported="true"
+            android:process=":browser_probe"
+            android:taskAffinity="${applicationId}.browser_probe"
+            android:excludeFromRecents="true"
+            android:label="Abu Browser Probe" />
+        <activity
             android:name=".miniapps.probe.MiniAppProbeActivity"
             android:exported="true"
             android:process=":miniapps_probe"

@@ -35,6 +35,9 @@ const (
 )
 
 func main() {
+	if len(os.Args) > 1 && os.Args[1] == "--browser-sandbox-helper" {
+		os.Exit(httpapi.RunBrowserSandboxHelper(os.Args[2:]))
+	}
 	gmailFile := flag.String("gmail-config", "", "owner-private Gmail OAuth configuration JSON")
 	modelEnv := flag.String("model-env", "", "private model configuration file")
 	listen := flag.String("listen", "", "listen address, e.g. 127.0.0.1:8080 (default: ABU_LISTEN_ADDR or 127.0.0.1:8080)")
@@ -65,8 +68,15 @@ func main() {
 	if gmailErr != nil {
 		log.Print("Gmail integration disabled: check the private Gmail configuration")
 	}
+	browserCfg := httpapi.LoadBrowserConfig()
+	if browserCfg.Enabled {
+		log.Print("browser feature enabled")
+	} else if browserCfg.Reason != "browser_not_configured" {
+		log.Printf("browser feature disabled: %s", browserCfg.Reason)
+	}
 	srv, err := newServer(serverConfig{
 		gmail:    gmail,
+		browser:  browserCfg,
 		devToken: os.Getenv("ABU_DEV_TOKEN"),
 		dataDir:  os.Getenv("ABU_DATA_DIR"),
 		invite:   os.Getenv("ABU_HOUSEHOLD_INVITE"),
@@ -142,6 +152,7 @@ type serverConfig struct {
 	provider model.Completer
 	now      func() time.Time
 	tls      *tlsFilesPair
+	browser  *httpapi.BrowserConfig
 }
 
 // server is the assembled HTTP surface: the legacy development space (only with a token) and the
@@ -175,7 +186,7 @@ func newServer(cfg serverConfig) (*server, error) {
 	var legacySpace *httpapi.Space
 	var legacyRecoveryBlocked bool
 	if strings.TrimSpace(cfg.devToken) != "" {
-		space, err := httpapi.NewSpace(dir, cfg.devToken, cfg.provider)
+		space, err := httpapi.NewSpaceWithBrowser(dir, cfg.devToken, cfg.provider, cfg.browser, true)
 		switch {
 		case errors.Is(err, httpapi.ErrPendingDeleteWithoutTasks):
 			// This root's private writes are unsafe. Independent account directories
@@ -189,7 +200,7 @@ func newServer(cfg serverConfig) (*server, error) {
 		}
 	}
 	household, private, err := httpapi.NewHousehold(httpapi.HouseholdConfig{
-		Gmail: cfg.gmail, Dir: dir, Now: now, Accounts: accounts, Provider: cfg.provider, Legacy: legacy, DevToken: cfg.devToken, LegacyRecoveryBlocked: legacyRecoveryBlocked,
+		Gmail: cfg.gmail, Dir: dir, Now: now, Accounts: accounts, Provider: cfg.provider, Legacy: legacy, DevToken: cfg.devToken, LegacyRecoveryBlocked: legacyRecoveryBlocked, Browser: cfg.browser,
 	})
 	if err != nil {
 		return nil, err

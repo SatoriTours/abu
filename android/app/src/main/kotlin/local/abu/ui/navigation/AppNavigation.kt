@@ -20,6 +20,7 @@ enum class SidePage(val title: String) {
     CONNECTION_DETAIL("连接详情"),
     DEFAULT_MODEL("默认模型"),
     TASKS("任务与定时"),
+    BROWSER("浏览器"),
     TASK_DETAIL("任务详情"),
     MINIAPP_SWITCHER("我的小程序"),
     SETTINGS_SECURITY("账号与安全"),

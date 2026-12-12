@@ -91,6 +91,8 @@ type TaskAPI struct {
 	sessionExists     func(botID, sessionID string) bool
 	deliveryCursor    int64
 	deliveryScanLimit int
+	// deliveryMu serializes sweeps so two callers never share and advance one cursor.
+	deliveryMu sync.Mutex
 }
 
 // setDeliveryScanLimitForTest bounds one delivery batch; the sweep continues across batches.
@@ -776,6 +778,8 @@ func (s *TaskAPI) pendingDeliveryBatch(cursor int64) ([]pendingDelivery, error) 
 // cursor across batches, attempts each row at most once per call, marks permanent failures terminal,
 // and leaves temporary ones retryable for the next wake (startup, task-list load, new work).
 func (s *TaskAPI) deliverPending() bool {
+	s.deliveryMu.Lock()
+	defer s.deliveryMu.Unlock()
 	sink := s.resultSinkSnapshot()
 	if sink == nil {
 		return false

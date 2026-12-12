@@ -104,6 +104,7 @@ internal fun ChatDetailScreen(
     onEditBot: () -> Unit = {},
     onRefreshBots: suspend () -> Unit = {},
     onOpenTasksForBot: (String) -> Unit = {},
+    onOpenBrowser: () -> Unit = {},
     onPlanChanged: () -> Unit = {},
     onOpenMaterialUri: (Uri, String?) -> Unit = { _, _ -> },
     onUnauthorized: () -> Unit = {},
@@ -1655,6 +1656,13 @@ internal fun ChatDetailScreen(
                         onClick = {
                             composerMenuOpen = false
                             onApps()
+                        },
+                    )
+                    DropdownMenuItem(
+                        text = { Text("浏览器（受控画面/读取网页）") },
+                        onClick = {
+                            composerMenuOpen = false
+                            onOpenBrowser()
                         },
                     )
                 }

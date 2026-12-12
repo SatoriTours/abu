@@ -127,9 +127,8 @@ func TestDeliveryFailureIsDurableAndRecoversOnce(t *testing.T) {
 	}
 
 	sink.fail.Store(false)
-	if !space.Tasks.deliverPending() {
-		t.Fatal("recovery did not deliver")
-	}
+	// The worker may sweep before this call; the durable outcome is what matters.
+	space.Tasks.deliverPending()
 	if got := deliveredCount(t, space.Handler); got != 1 {
 		t.Fatalf("recovered delivered=%d", got)
 	}
@@ -229,9 +228,9 @@ func TestRecoverySkipsPermanentHeadAndDeliversHealthy(t *testing.T) {
 	waitAllDeliverySettled(t, space.Handler, 2)
 
 	sink.fail.Store(false)
-	if !space.Tasks.deliverPending() {
-		t.Fatal("recovery made no progress past the permanent head")
-	}
+	// The worker may observe the cleared failure flag first. Either sweep is valid; the
+	// assertion below checks the durable outcome, not which caller performed it.
+	space.Tasks.deliverPending()
 	list := readTaskList(t, space.Handler)
 	states := map[string]string{}
 	for _, task := range list.Tasks {
@@ -269,16 +268,13 @@ func TestRecoveryAdvancesPastMoreFailuresThanBatchLimit(t *testing.T) {
 	waitAllDeliverySettled(t, space.Handler, len(ids))
 
 	sink.fail.Store(false)
-	progressed := false
 	for i := 0; i < 10; i++ {
-		if space.Tasks.deliverPending() {
-			progressed = true
-		}
+		space.Tasks.deliverPending()
 		if deliveredCount(t, space.Handler) == 1 {
 			break
 		}
 	}
-	if !progressed || deliveredCount(t, space.Handler) != 1 {
+	if deliveredCount(t, space.Handler) != 1 {
 		list := readTaskList(t, space.Handler)
 		t.Fatalf("batch did not advance: %+v", list)
 	}
