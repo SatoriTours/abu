@@ -41,6 +41,8 @@ const (
 // account through the space, to one identity, one holder and one generation; every mobile
 // request carries the generation it believes in, so a stale screen or action is refused.
 type Browser struct {
+	publicHTTP  http.RoundTripper // test transport; production builds the pinned transport per read
+	lookups     map[*webPermit]context.CancelFunc
 	cfg         *BrowserConfig
 	root        string
 	profileRoot string
@@ -513,6 +515,13 @@ func (b *Browser) setGrant(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !input.Granted {
+		b.mu.Lock()
+		for permit, cancel := range b.lookups {
+			if permit.bot == input.BotID && identityID == browserBotIdentityID(permit.bot) {
+				cancel()
+			}
+		}
+		b.mu.Unlock()
 		if cancelErr := b.cancelTasksForBot(identityID, input.BotID); cancelErr != nil {
 			apiError(w, http.StatusServiceUnavailable, "storage_unavailable")
 			return
@@ -1404,6 +1413,9 @@ func (b *Browser) Shutdown(ctx context.Context) error {
 		if s.taskCancel != nil {
 			cancels = append(cancels, s.taskCancel)
 		}
+	}
+	for _, cancel := range b.lookups {
+		cancel()
 	}
 	readCancels := make([]context.CancelFunc, 0, len(b.readCancels))
 	for _, cancel := range b.readCancels {

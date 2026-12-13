@@ -20,6 +20,8 @@ type planRuntime struct {
 	foreground atomic.Bool
 }
 type planInput struct {
+	TargetURL string `json:"targetUrl,omitempty"`
+	Confirmed bool   `json:"confirmed,omitempty"`
 	ID        string `json:"id"`
 	BotID     string `json:"botId"`
 	Content   string `json:"content"`
@@ -34,6 +36,7 @@ type planInput struct {
 	SessionID string `json:"sessionId,omitempty"`
 }
 type taskPlan struct {
+	Failures int `json:"failures,omitempty"`
 	planInput
 	Status     string `json:"status"`
 	NextAt     string `json:"nextAt,omitempty"`
@@ -58,6 +61,13 @@ CREATE INDEX IF NOT EXISTS plan_by_id ON records(bot,id) WHERE kind='plan';
 CREATE INDEX IF NOT EXISTS due_plans ON records(json_extract(data,'$.nextAt'),seq) WHERE kind='plan' AND state='active';
 CREATE INDEX IF NOT EXISTS live_plans ON records(bot,seq) WHERE kind='plan' AND state IN ('active','paused');
 CREATE INDEX IF NOT EXISTS finished_plans ON records(bot,seq) WHERE kind='plan' AND state='finished';
+CREATE TRIGGER IF NOT EXISTS monitor_interrupted AFTER UPDATE OF data ON records
+WHEN old.kind='task' AND old.state='running' AND new.state='interrupted' AND json_extract(old.data,'$.webMonitor')=1
+BEGIN
+ UPDATE records SET data=json_remove(json_set(data,'$.lastStatus','interrupted'),'$.lastTaskId')
+ WHERE kind='plan' AND bot=old.bot AND session=old.session AND id=json_extract(old.data,'$.planId')
+ AND json_extract(data,'$.lastTaskId')=old.id;
+END;
 CREATE TRIGGER IF NOT EXISTS task_outcome_event AFTER UPDATE OF data ON records
 WHEN old.kind='task' AND old.state IN ('queued','running') AND new.state IN ('completed','failed','interrupted','cancelled')
 BEGIN
@@ -69,7 +79,14 @@ END;
 func stamp(at time.Time) string { return at.UTC().Format(time.RFC3339) }
 func (p planInput) validate() (*time.Location, error) {
 	bad := errors.New("invalid plan")
-	if !taskIDPattern.MatchString(p.ID) || !taskIDPattern.MatchString(p.BotID) || !validTaskText(p.Content) || (p.Kind != "reminder" && p.Kind != "ai_task") || p.TimeZone == "" || p.TimeZone == "Local" || strings.Contains(p.TimeZone, "..") || len(p.TimeZone) > 128 || (p.SessionID != "" && !taskIDPattern.MatchString(p.SessionID)) {
+	if p.Kind == "web_monitor" {
+		if p.Frequency != "daily" || !p.Confirmed || p.SessionID == "" || p.TargetURL == "" || p.TargetURL != strings.TrimSpace(p.TargetURL) || len(p.TargetURL) > browserMaxURLLen || len([]rune(p.Content)) > 300 {
+			return nil, bad
+		}
+	} else if p.Confirmed || p.TargetURL != "" || p.Frequency == "daily" {
+		return nil, bad
+	}
+	if !taskIDPattern.MatchString(p.ID) || !taskIDPattern.MatchString(p.BotID) || !validTaskText(p.Content) || (p.Kind != "reminder" && p.Kind != "ai_task" && p.Kind != "web_monitor") || p.TimeZone == "" || p.TimeZone == "Local" || strings.Contains(p.TimeZone, "..") || len(p.TimeZone) > 128 || (p.SessionID != "" && !taskIDPattern.MatchString(p.SessionID)) {
 		return nil, bad
 	}
 	loc, e := time.LoadLocation(p.TimeZone)
@@ -82,9 +99,9 @@ func (p planInput) validate() (*time.Location, error) {
 		if e != nil || t.Nanosecond() != 0 || t.UTC().Year() < 1 || t.UTC().Year() > 9999 || p.LocalTime != "" || p.Weekday != 0 {
 			return nil, bad
 		}
-	case "weekly":
+	case "weekly", "daily":
 		t, e := time.Parse("15:04", p.LocalTime)
-		if e != nil || t.Format("15:04") != p.LocalTime || p.Weekday < 1 || p.Weekday > 7 || p.RunAt != "" {
+		if e != nil || t.Format("15:04") != p.LocalTime || p.Frequency == "weekly" && (p.Weekday < 1 || p.Weekday > 7) || p.Frequency == "daily" && p.Weekday != 0 || p.RunAt != "" {
 			return nil, bad
 		}
 	default:
@@ -105,8 +122,11 @@ func (p planInput) weekly(anchor time.Time, loc *time.Location, forward bool) (t
 		delta -= 7
 	}
 	step := 7
+	if p.Frequency == "daily" {
+		delta, step = 0, 1
+	}
 	if !forward {
-		step = -7
+		step = -step
 	}
 	for i := 0; i < 3; i++ {
 		wall := time.Date(y, m, d+delta+step*i, hh, mm, 0, 0, time.UTC)
@@ -133,7 +153,7 @@ func (p planInput) first(now time.Time) (time.Time, error) {
 	if e != nil {
 		return time.Time{}, e
 	}
-	if p.Frequency == "weekly" {
+	if p.Frequency == "weekly" || p.Frequency == "daily" {
 		return p.weekly(now, loc, true)
 	}
 	t, e := time.Parse(time.RFC3339, p.RunAt)
@@ -203,7 +223,7 @@ func (s *TaskAPI) due() (time.Duration, bool) {
 			s.freeze()
 			return
 		}
-		if p.Frequency == "weekly" {
+		if p.Frequency == "weekly" || p.Frequency == "daily" {
 			last, err := p.weekly(now, loc, false)
 			next, err2 := p.weekly(now, loc, true)
 			if err != nil || err2 != nil || last.Before(at) {
@@ -245,6 +265,18 @@ func (s *TaskAPI) due() (time.Duration, bool) {
 					ev.Status = "task_limit"
 				} else {
 					taskRow := storedTask{task: task{ID: key, BotID: bot.ID, SessionID: p.SessionID, Content: p.Content, Status: "queued", CreatedAt: now.UTC(), UpdatedAt: now.UTC()}, Instructions: bot.Instructions, PlanID: p.ID}
+					if p.Kind == "web_monitor" {
+						state, e := readMonitor(tx, bot.ID, p.SessionID, p.ID)
+						if e != nil {
+							return e
+						}
+						if state.Birth == "" {
+							return errors.New("missing monitor scope")
+						}
+						taskRow.WebMonitor = true
+						taskRow.MonitorBirth = state.Birth
+						taskRow.Instructions = ""
+					}
 					if e := putRow(tx, "task", taskRow); e != nil {
 						return e
 					}

@@ -181,6 +181,7 @@ internal fun AbuApp(
     val browser = remember(sessionEpoch, activeServerUrl, activeToken, browserClient) {
         BrowserState(browserClient)
     }
+    var lookupTurn by remember(browser) { mutableStateOf<local.abu.data.ChatMessage?>(null) }
     val scheduleClient = remember(http) { TaskScheduleClient(http, baseUrl) }
     val schedules = remember(scheduleClient) {
         TaskSchedulesState(
@@ -386,26 +387,9 @@ internal fun AbuApp(
                         ?: accountKeyOf(activeServerUrl, connection.username, connection.authMode),
                 )
             },
-            sessions = object : local.abu.ui.model.PreviewSessionPort {
-                override fun info(botId: String, sessionId: String) = conversations.sessionInfo(botId, sessionId)
-                override fun hasMessages(botId: String, sessionId: String) =
-                    conversations.forSession(botId, sessionId).messages.isNotEmpty()
-                override fun historyLoaded(botId: String, sessionId: String) =
-                    conversations.forSession(botId, sessionId).historyLoaded
-                override suspend fun loadHistory(botId: String, sessionId: String) {
-                    val owned = conversations
-                    val state = owned.forSession(botId, sessionId)
-                    val captured = activeToken
-                    state.refreshHistory(onUnauthorized = { handleUnauthorized(captured) }) {
-                        chat.loadHistory(captured, botId, sessionId = sessionId, limit = 50)
-                    }
-                }
-                override fun replaceSessions(botId: String, sessions: List<local.abu.data.ChatSessionInfo>) =
-                    conversations.setSessions(botId, sessions)
-
-                override fun upsertSession(botId: String, updated: local.abu.data.ChatSessionInfo) =
-                    conversations.upsertSession(botId, updated)
-            },
+            sessions = local.abu.ui.model.ConversationsPreviewPort(
+                conversations, chat, { activeToken }, handleUnauthorized,
+            ),
             bots = { bots.bots },
             models = { bots.models },
         )
@@ -633,6 +617,7 @@ internal fun AbuApp(
                     )
                 } else {
                     Column(Modifier.fillMaxSize()) {
+                        SavedConnectionWarning(savedConnections)
                         if (incomingShare != null) {
                             Surface(
                                 color = MaterialTheme.colorScheme.secondaryContainer,
@@ -654,40 +639,11 @@ internal fun AbuApp(
                             }
                         }
                         Box(Modifier.weight(1f)) {
-                            if (savedConnections.connections.isNotEmpty() &&
-                                auth.phase == SessionPhase.UNAUTHENTICATED
-                            ) {
-                                val saved = savedConnections.active
-                                Surface(
-                                    color = MaterialTheme.colorScheme.surfaceVariant,
-                                    modifier = Modifier.fillMaxWidth(),
-                                ) {
-                                    Row(
-                                        Modifier
-                                            .fillMaxWidth()
-                                            .padding(horizontal = 16.dp, vertical = 6.dp),
-                                        verticalAlignment = androidx.compose.ui.Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.SpaceBetween,
-                                    ) {
-                                        Text(
-                                            text = saved?.let { "已保存 " + it.displayName + " · " + it.origin }
-                                                ?: "有已保存的连接",
-                                            style = MaterialTheme.typography.bodySmall,
-                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                            modifier = Modifier.weight(1f),
-                                            maxLines = 1,
-                                        )
-                                        TextButton(
-                                            enabled = !auth.busy,
-                                            onClick = { scope.launch { auth.resumeSavedConnection() } },
-                                        ) { Text("返回已保存连接") }
-                                    }
-                                }
-                            }
                             AuthGateScreen(
                                 auth = auth,
                                 theme = theme,
                                 onSubmitAuth = { scope.launch { auth.submitAuth() } },
+                                onReturnSaved = { saved -> scope.launch { auth.switchToSavedAccount(saved) } },
                                 onCheckHealth = { scope.launch { auth.checkServerHealth(auth.serverUrlInput) } },
                                 onApplyDevToken = { auth.applyDevToken() },
                                 onRetryRestore = {
@@ -746,7 +702,13 @@ internal fun AbuApp(
                     launch {
                         val current = session.forBot(bot.id)
                         if (!current.historyLoaded && !current.busy) {
-                            current.refreshHistory(onUnauthorized = { handleUnauthorized(session.token) }) {
+                            current.refreshHistory(
+                                onUnauthorized = { handleUnauthorized(session.token) },
+                                isStillCurrent = {
+                                    conversations === session && navState.chatScreen == ChatScreen.LIST &&
+                                        session.activeSessionId(bot.id) == current.sessionId
+                                },
+                            ) {
                                 chat.loadHistory(session.token, bot.id, sessionId = current.sessionId, limit = 50)
                             }
                         }
@@ -1167,6 +1129,7 @@ internal fun AbuApp(
                 )
             }
         } else Column(Modifier.fillMaxSize().safeDrawingPadding()) {
+            SavedConnectionWarning(savedConnections)
             if (navState.currentTab == NavTab.MINIAPPS && navState.sidePage == null && authorShortcut == null) {
                 Box(Modifier.fillMaxWidth().padding(end = 8.dp), contentAlignment = Alignment.CenterEnd) {
                     IconButton(onClick = { navState.openSidePage(SidePage.MINIAPP_SWITCHER) }) {
@@ -1187,6 +1150,9 @@ internal fun AbuApp(
                             bots = bots.bots,
                             initialBotId = browserBot.orEmpty(),
                             sessionId = browserSession.orEmpty(),
+                            lookupTicket = lookupTurn?.takeIf {
+                                it.botId == browserBot && it.sessionId == browserSession
+                            }?.lookup?.lastOrNull()?.handoff,
                             onBack = { navState.closeSidePage() },
                             onUnauthorized = { handleUnauthorized(activeToken) },
                             scope = sessionScope,
@@ -1402,8 +1368,11 @@ internal fun AbuApp(
                                             bots.refresh()
                                             bots.refreshModels()
                                         },
-                                        onOpenBrowser = {
-                                            navState.openSidePage(SidePage.BROWSER, bot.id + "|" + activeSessionId)
+                                        onOpenBrowser = { turn ->
+                                            if (conversations === chatOwner && activeToken == chatToken) {
+                                                lookupTurn = turn
+                                                navState.openSidePage(SidePage.BROWSER, bot.id + "|" + activeSessionId)
+                                            }
                                         },
                                         onOpenTasksForBot = { targetBotId ->
                                             navState.openTasks(targetBotId + "|" + activeSessionId)
@@ -1583,4 +1552,16 @@ private fun TasksSidePage(
             }
         },
     )
+}
+
+@Composable
+private fun SavedConnectionWarning(saved: SavedConnections) {
+    saved.storageWarning?.let { message ->
+        Text(
+            message,
+            Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp),
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.error,
+        )
+    }
 }

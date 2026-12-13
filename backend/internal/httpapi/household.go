@@ -120,6 +120,8 @@ func NewHousehold(cfg HouseholdConfig) (*Household, http.Handler, error) {
 
 // privateHandler resolves the bearer token before touching any store. The development token only
 // opens the legacy space; an account session only opens that account's space.
+type replyLoginKey struct{}
+
 func (h *Household) privateHandler() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
@@ -158,6 +160,14 @@ func (h *Household) privateHandler() http.Handler {
 		if r.URL.Path == "/api/task-events" {
 			h.taskEvents(w, r, username)
 			return
+		}
+		if r.URL.Path == "/api/chat/replies/stream" {
+			login, ok := h.accounts.SessionContext(token, username)
+			if !ok {
+				apiError(w, 401, "unauthorized")
+				return
+			}
+			r = r.WithContext(context.WithValue(r.Context(), replyLoginKey{}, login))
 		}
 		served, err := h.serveMember(username, w, r, false)
 		if err != nil {

@@ -7,6 +7,7 @@
 package auth
 
 import (
+	"context"
 	"crypto/pbkdf2"
 	"crypto/rand"
 	"crypto/sha256"
@@ -184,7 +185,36 @@ func (l *limiter) prune(now time.Time) {
 }
 
 // Store is one snapshot file holding every account and session of a household.
+type sessionWork struct {
+	context.Context
+	cancel context.CancelFunc
+}
+
+// SessionContext outlives a socket, never the login. No bearer token is retained.
+func (s *Store) SessionContext(token, username string) (context.Context, bool) {
+	digest, ok := tokenDigest(token)
+	if !ok {
+		return nil, false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	record, ok := s.sessionLocked(digest)
+	if !ok || record.Username != username {
+		return nil, false
+	}
+	if work := s.work[digest]; work != nil {
+		return work.Context, work.Err() == nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), record.ExpiresAt.Sub(s.now()))
+	if s.work == nil {
+		s.work = map[string]*sessionWork{}
+	}
+	s.work[digest] = &sessionWork{ctx, cancel}
+	return ctx, true
+}
+
 type Store struct {
+	work       map[string]*sessionWork
 	mu         sync.Mutex
 	path       string
 	now        func() time.Time
@@ -705,6 +735,12 @@ func (s *Store) commitWithReserved(accounts []accountRecord, sessions []sessionR
 	}
 	if err := os.Rename(temp, s.path); err != nil {
 		return ErrStorage
+	}
+	for hash, work := range s.work {
+		if !slices.ContainsFunc(sessions, func(r sessionRecord) bool { return r.TokenHash == hash }) {
+			work.cancel()
+			delete(s.work, hash)
+		}
 	}
 	return nil
 }

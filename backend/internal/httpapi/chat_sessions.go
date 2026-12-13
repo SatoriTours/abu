@@ -280,7 +280,7 @@ func (s *chatStore) deleteSession(w http.ResponseWriter, r *http.Request) {
 			if e != nil {
 				return e
 			}
-			for _, kind := range []string{"run", "grant", "material"} {
+			for _, kind := range []string{"run", "grant", "material", "reply_receipt"} {
 				if _, e = tx.Exec(deleteSessionChildrenSQL, kind, bot.ID, id); e != nil {
 					return e
 				}

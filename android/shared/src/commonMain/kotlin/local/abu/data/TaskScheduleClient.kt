@@ -18,6 +18,7 @@ data class TaskPlanInput(
     val timeZone: String, val runAt: String? = null, val weekday: Int? = null, val localTime: String? = null,
     /** Conversation that requested the plan; the finished AI result is delivered back here. */
     val sessionId: String? = null,
+    val targetUrl: String? = null,
 )
 data class TaskPlan(
     val input: TaskPlanInput, val status: String, val nextAt: String?, val lastAt: String?,
@@ -87,23 +88,24 @@ class TaskScheduleClient(
             put("frequency",input.frequency); put("timeZone",input.timeZone)
             input.runAt?.let { put("runAt",it) }; input.weekday?.let { put("weekday",it) }; input.localTime?.let { put("localTime",it) }
             input.sessionId?.let { put("sessionId", it) }
+            input.targetUrl?.let { put("targetUrl", it); put("confirmed", true) }
         }
         return request(token, HttpMethod.Post, plans, body = body) {
             plan(it.getValue("plan").jsonObject, input.botId).also { result -> require(result.input == input) }
         }
     }
 
-    suspend fun setPaused(token: String, botId: String, id: String, paused: Boolean): TaskPlan =
-        request(token,HttpMethod.Put,"$plans/${validId(id)}", query = mapOf("botId" to validateBotId(botId)),
+    suspend fun setPaused(token: String, botId: String, id: String, paused: Boolean, sessionId: String? = null): TaskPlan =
+        request(token,HttpMethod.Put,"$plans/${validId(id)}", query = buildMap { put("botId", validateBotId(botId)); sessionId?.let { put("sessionId", validId(it)) } },
             body = buildJsonObject { put("paused",paused) }) {
             plan(it.getValue("plan").jsonObject, botId).also { p ->
                 val stoppedOnce = paused && p.status == "finished" && p.lastStatus == "cancelled"
-                require(p.input.id == id && (stoppedOnce || p.status == if (paused) "paused" else "active"))
+                require(p.input.id == id && (sessionId == null || p.input.sessionId == sessionId) && (stoppedOnce || p.status == if (paused) "paused" else "active"))
             }
         }
 
-    suspend fun delete(token: String, botId: String, id: String) {
-        request(token,HttpMethod.Delete,"$plans/${validId(id)}", query = mapOf("botId" to validateBotId(botId))) { Unit }
+    suspend fun delete(token: String, botId: String, id: String, sessionId: String? = null) {
+        request(token,HttpMethod.Delete,"$plans/${validId(id)}", query = buildMap { put("botId", validateBotId(botId)); sessionId?.let { put("sessionId", validId(it)) } }) { Unit }
     }
 
     suspend fun events(token: String, after: String, limit: Int = 50): TaskEventPage {
@@ -141,10 +143,15 @@ class TaskScheduleClient(
 
     private fun validate(p: TaskPlanInput) {
         validId(p.id); validateBotId(p.botId)
-        require(p.kind in setOf("reminder","ai_task") && p.content.isNotBlank() && botCodePoints(p.content) in 1..4000)
+        require(p.kind in setOf("reminder","ai_task","web_monitor") && p.content.isNotBlank() && botCodePoints(p.content) in 1..4000)
         require(p.timeZone.isNotBlank() && p.timeZone.length <= 128 && p.timeZone != "Local")
         p.sessionId?.let { validId(it) }
+        if (p.kind == "web_monitor") {
+            require(p.frequency == "daily" && p.sessionId != null && botCodePoints(p.content) <= 300)
+            publicSource(requireNotNull(p.targetUrl))
+        } else require(p.frequency != "daily" && p.targetUrl == null)
         require(when (p.frequency) {
+            "daily" -> p.weekday == null && p.runAt == null && p.localTime?.matches(wallTime) == true
             "once" -> p.runAt != null && Instant.parse(p.runAt).nanosecondsOfSecond == 0 && p.weekday == null && p.localTime == null
             "weekly" -> p.runAt == null && p.weekday in 1..7 && p.localTime?.matches(wallTime) == true
             else -> false
@@ -155,7 +162,8 @@ class TaskScheduleClient(
         val input = TaskPlanInput(obj.string("id"),validateBotId(obj.string("botId")).also { require(it == bot) },obj.string("content"),obj.string("kind"),
             obj.string("frequency"),obj.string("timeZone"),obj.optional("runAt"),
             obj["weekday"]?.jsonPrimitive?.let { require(!it.isString); it.int },obj.optional("localTime"),
-            obj.optional("sessionId")?.let(::validId))
+            obj.optional("sessionId")?.let(::validId), obj.optional("targetUrl"))
+        if (input.kind == "web_monitor") require(obj.getValue("confirmed") == JsonPrimitive(true))
         validate(input)
         val status = obj.string("status")
         val next = obj.optional("nextAt")?.also { Instant.parse(it) }
@@ -163,7 +171,8 @@ class TaskScheduleClient(
         val outcome = obj.optional("lastStatus")
         val task = obj.optional("lastTaskId")?.let(::validId)
         require(status in setOf("active","paused","finished") && (next != null) == (status == "active"))
-        require((last == null) == (outcome == null) && (outcome == null || outcome in skipped || outcome in setOf("reminded","queued","cancelled")))
+        require((last == null) == (outcome == null) && (outcome == null || outcome in skipped || outcome in setOf("reminded","queued","cancelled") ||
+            input.kind == "web_monitor" && outcome in setOf("baseline","changed","unchanged","verification","failed","stopped","interrupted")))
         require((outcome == "queued" || outcome == "cancelled") == (task != null))
         require(outcome != "cancelled" || (status == "finished" && input.frequency == "once" && input.kind == "ai_task"))
         return TaskPlan(input,status,next,last,outcome,task)
@@ -212,7 +221,7 @@ class TaskScheduleClient(
         val wallTime = Regex("(?:[01][0-9]|2[0-3]):[0-5][0-9]")
         val terminal = setOf("completed","cancelled","failed","interrupted")
         val skipped = setOf("missed","model_not_configured","task_limit","id_conflict")
-        val errors = setOf("plan_deleted","unauthorized","invalid_plan","invalid_cursor","invalid_bot_id","plan_not_found","bot_not_found",
+        val errors = setOf("browser_disabled","browser_url_not_allowed","browser_not_authorized","plan_deleted","unauthorized","invalid_plan","invalid_cursor","invalid_bot_id","plan_not_found","bot_not_found",
             "id_conflict","plan_limit","plan_finished","model_not_configured","storage_unavailable","body_too_large","method_not_allowed")
     }
 }

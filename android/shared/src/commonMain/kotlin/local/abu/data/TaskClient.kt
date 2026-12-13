@@ -25,6 +25,7 @@ data class TaskRecord(
     val botId: String = DEFAULT_BOT_ID,
     /** Conversation that requested this occurrence; empty for legacy/unowned tasks. */
     val sessionId: String = "",
+    val webMonitor: Boolean = false,
 )
 
 data class TaskDetail(val task: TaskRecord, val modelConfigured: Boolean, val storageAvailable: Boolean)
@@ -167,7 +168,7 @@ class TaskClient(
         } ?: ""
         return TaskRecord(validateId(task.text("id")), task.text("content"), status,
             task.text("createdAt"), task.text("updatedAt"), task["result"]?.let { task.text("result") }, code,
-            task.responseBotId(scope), sessionId)
+            task.responseBotId(scope), sessionId, "webMonitor" in task && task.flag("webMonitor"))
     }
 
     private fun JsonObject.text(key: String): String =
@@ -187,6 +188,6 @@ class TaskClient(
         val idPattern = Regex("[A-Za-z0-9_-]{1,128}")
         val httpErrors = setOf("unauthorized", "invalid_task", "body_too_large", "task_not_found", "invalid_bot_id", "bot_not_found",
             "id_conflict", "task_limit", "model_not_configured", "storage_unavailable", "shutting_down")
-        val taskErrors = setOf("model_failed", "model_timeout", "interrupted", "storage_uncertain")
+        val taskErrors = setOf("monitor_failed", "monitor_verification", "model_failed", "model_timeout", "interrupted", "storage_uncertain")
     }
 }

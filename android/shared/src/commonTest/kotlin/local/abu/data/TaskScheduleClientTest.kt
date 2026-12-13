@@ -8,6 +8,43 @@ import kotlinx.serialization.json.*
 import kotlin.test.*
 
 class TaskScheduleClientTest {
+    @Test fun confirmedMonitorPinsScopeOnCreatePauseAndDelete() = runBlocking {
+        val calls = mutableListOf<HttpMethod>()
+        val item = """{"id":"m","botId":"abu","sessionId":"work","content":"价格","kind":"web_monitor","frequency":"daily","timeZone":"UTC","localTime":"09:00","targetUrl":"https://example.com/","confirmed":true}"""
+        HttpClient(MockEngine { request ->
+            calls += request.method
+            if (request.method != HttpMethod.Post) assertEquals("work", request.url.parameters["sessionId"])
+            when (request.method) {
+                HttpMethod.Post -> {
+                    assertEquals(Json.parseToJsonElement(item), Json.parseToJsonElement(request.body.toByteArray().decodeToString()))
+                    respond("""{"plan":${item.dropLast(1)},"status":"active","nextAt":"2027-03-02T09:00:00Z"}}""", HttpStatusCode.Created)
+                }
+                HttpMethod.Put -> respond("""{"plan":${item.dropLast(1)},"status":"paused"}}""")
+                HttpMethod.Delete -> respond("", HttpStatusCode.NoContent)
+                else -> error("unexpected request")
+            }
+        }) { followRedirects = false }.use { http ->
+            val client = TaskScheduleClient(http)
+            val input = TaskPlanInput("m","abu","价格","web_monitor","daily","UTC", localTime = "09:00",
+                sessionId = "work", targetUrl = "https://example.com/")
+            assertEquals(input, client.create("tok", input).input)
+            assertEquals("paused", client.setPaused("tok","abu","m",true,"work").status)
+            client.delete("tok","abu","m","work")
+        }
+        assertEquals(listOf(HttpMethod.Post, HttpMethod.Put, HttpMethod.Delete), calls)
+    }
+
+    @Test fun dailyMonitorHistoryIsNotAWeeklyReminder() = runBlocking {
+        val item = """{"id":"m","botId":"abu","sessionId":"default","content":"价格","kind":"web_monitor","frequency":"daily","timeZone":"UTC","localTime":"09:00","targetUrl":"https://example.com/","confirmed":true,"status":"active","nextAt":"2027-03-03T09:00:00Z","lastAt":"2027-03-02T09:00:00Z","lastStatus":"unchanged"}"""
+        HttpClient(MockEngine {
+            respond("""{"plans":[$item]}""")
+        }) { followRedirects = false }.use { http ->
+            val plan = TaskScheduleClient(http).list("tok","abu","default").single()
+            assertEquals("web_monitor", plan.input.kind)
+            assertEquals("unchanged", plan.lastStatus)
+        }
+    }
+
     private val input = TaskPlanInput("p1", "abu", "提醒", "reminder", "weekly", "Asia/Shanghai", weekday = 1, localTime = "09:00")
     private val plan = """{"id":"p1","botId":"abu","content":"提醒","kind":"reminder","frequency":"weekly","timeZone":"Asia/Shanghai","weekday":1,"localTime":"09:00","status":"active","nextAt":"2027-03-01T01:00:00Z"}"""
 

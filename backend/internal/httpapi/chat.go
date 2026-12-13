@@ -40,19 +40,21 @@ const (
 )
 
 type Message struct {
-	UsesSource     bool   `json:"usesSource,omitempty"`
-	MaterialName   string `json:"materialName,omitempty"`
-	QuoteID        string `json:"quoteId,omitempty"`
-	QuoteCreated   string `json:"quoteCreated,omitempty"`
-	ReminderPlanID string `json:"reminderPlanId,omitempty"`
-	TaskDeliveryID string `json:"taskDeliveryId,omitempty"`
-	ID             string `json:"id"`
-	BotID          string `json:"botId"`
-	SessionID      string `json:"sessionId,omitempty"`
-	Content        string `json:"content"`
-	CreatedAt      string `json:"createdAt"`
-	Reply          string `json:"reply,omitempty"`
-	ReplyStatus    string `json:"replyStatus,omitempty"`
+	RunID          string       `json:"runId,omitempty"`
+	Lookup         []lookupStep `json:"lookup,omitempty"`
+	UsesSource     bool         `json:"usesSource,omitempty"`
+	MaterialName   string       `json:"materialName,omitempty"`
+	QuoteID        string       `json:"quoteId,omitempty"`
+	QuoteCreated   string       `json:"quoteCreated,omitempty"`
+	ReminderPlanID string       `json:"reminderPlanId,omitempty"`
+	TaskDeliveryID string       `json:"taskDeliveryId,omitempty"`
+	ID             string       `json:"id"`
+	BotID          string       `json:"botId"`
+	SessionID      string       `json:"sessionId,omitempty"`
+	Content        string       `json:"content"`
+	CreatedAt      string       `json:"createdAt"`
+	Reply          string       `json:"reply,omitempty"`
+	ReplyStatus    string       `json:"replyStatus,omitempty"`
 }
 
 // Session is one named conversation of one role. A role's default session is implicit until it
@@ -87,9 +89,11 @@ type activeReply struct {
 	runID     string
 	cancel    context.CancelFunc
 	cancelled bool
+	partial   string
 }
 
 type chatStore struct {
+	browser *Browser
 	*rowStore
 	workers             map[runKey]context.CancelFunc
 	workersDone         sync.WaitGroup
@@ -181,6 +185,7 @@ func NewChatHandlerWithBots(path, token string, provider model.Completer, bots *
 	mux.HandleFunc("POST /api/chat/replies", store.reply)
 	mux.HandleFunc("POST /api/chat/replies/stream", store.replyStream)
 	mux.HandleFunc("POST /api/chat/replies/cancel", store.cancelReply)
+	mux.HandleFunc("POST /api/chat/replies/handoff", store.lookupHandoff)
 	mux.HandleFunc("GET /api/chat/sessions", store.listSessions)
 	mux.HandleFunc("POST /api/chat/sessions", store.createSession)
 	mux.HandleFunc("PUT /api/chat/sessions/{id}", store.renameSession)
@@ -563,6 +568,8 @@ func (s *chatStore) visibleMessage(m Message) Message {
 	if m.ReplyStatus == "running" {
 		if a := s.active[[2]string{m.BotID, m.SessionID}]; a == nil || a.messageID != m.ID {
 			m.ReplyStatus = "interrupted"
+		} else if len(a.partial) > len(m.Reply) {
+			m.Reply = a.partial
 		}
 	}
 	return m
@@ -798,6 +805,7 @@ func (s *chatStore) editMessage(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		m.Content, m.Reply, m.ReplyStatus = input.Content, "", ""
+		m.RunID, m.Lookup = "", nil
 		if e = s.writeTurn(bot.ID, sessionID, nowStamp(), func(tx *sql.Tx) error { return putRow(tx, "message", m) }); e != nil {
 			apiError(w, 500, "storage_failed")
 			return

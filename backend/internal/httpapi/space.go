@@ -64,6 +64,7 @@ func newSpaceWithBrowser(dir, token string, provider model.Completer, plans *pla
 	if err != nil {
 		return nil, err
 	}
+	chat.(*chatHandler).store.browser = browser
 	var opened bool
 	defer func() {
 		if !opened {
@@ -97,7 +98,8 @@ func newSpaceWithBrowser(dir, token string, provider model.Completer, plans *pla
 	}
 	if err == nil {
 		// Finished scheduled occurrences write their result back into the originating conversation.
-		tasks.SetResultSink(chat.(*chatHandler).store)
+		tasks.chat, tasks.browser = chat.(*chatHandler).store, browser
+		tasks.SetResultSink(tasks.chat)
 		browser.SetResultSink(chat.(*chatHandler).store)
 		browser.SetSessionLookup(func(botID, sessionID string) bool {
 			store := chat.(*chatHandler).store

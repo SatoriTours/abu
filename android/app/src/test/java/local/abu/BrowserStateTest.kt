@@ -32,6 +32,7 @@ class BrowserStateTest {
         val calls = mutableListOf<String>()
         var lastTaskBot = ""
         var lastTaskKind = ""
+        var openedURL: String? = null
 
         override suspend fun status(token: String): BrowserStatus {
             calls += "status"
@@ -54,6 +55,7 @@ class BrowserStateTest {
         }
         override suspend fun openSession(token: String, identityId: String, url: String?): BrowserSession {
             calls += "open"
+            openedURL = url
             return opened
         }
         override suspend fun claimSession(token: String, identityId: String, generation: Long, controlToken: String, force: Boolean): BrowserSession {
@@ -101,6 +103,25 @@ class BrowserStateTest {
             calls += "clearLogin"
             return opened.copy(generation = generation + 1, token = "after-clear")
         }
+    }
+
+    @Test fun chatHandoffChecksIdentityAndRevisionBeforeOpeningOriginalUrl() = runBlocking {
+        val service = FakeBrowserService()
+        service.statusResult = service.statusResult.copy(
+            identities = listOf(BrowserIdentity("bot-abu", "专属", listOf("abu"), null, "abu", 2)),
+        )
+        service.opened = service.opened.copy(identityId = "bot-abu")
+        val state = BrowserState(service)
+        state.ensureBotIdentity("t", "abu")
+        val ticket = local.abu.data.LookupHandoff("manual-1", "https://go.dev/blog/", 2, Long.MAX_VALUE, true)
+        state.openLookup("t", "writer", ticket)
+        state.openLookup("t", "abu", ticket.copy(revision = 1))
+        state.openLookup("t", "abu", ticket.copy(expires = 1))
+        assertNull(service.openedURL)
+        state.openLookup("t", "abu", ticket)
+        assertEquals(ticket.url, service.openedURL)
+        assertEquals(1, service.calls.count { it == "open" })
+        assertFalse(service.calls.any { it in listOf("claim", "submit-login", "createTask") })
     }
 
     @Test fun ensureBotIdentitySelectsDedicatedAndDoesNotInherit() = runBlocking {

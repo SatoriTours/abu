@@ -7,6 +7,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -56,7 +57,7 @@ func (b *Browser) validatePublicPageURL(raw string) (string, error) {
 	}
 	// Fragments are not needed to identify the requested public resource and are commonly
 	// used to carry OAuth tokens. Reject them before the task is persisted.
-	if parsed.Fragment != "" {
+	if parsed.Fragment != "" || !safeReadParts(parsed) || len(parsed.String()) > browserMaxURLLen {
 		return "", errors.New("public page fragment not allowed")
 	}
 	return parsed.String(), nil
@@ -134,75 +135,113 @@ func (b *Browser) runPublicPageReadTask(ctx context.Context, cancel context.Canc
 	if err != nil || updated.Status != browserTaskRunning {
 		return
 	}
-	runtime, profile, home, tmp, runtimeErr := b.newAnonymousReadRuntime(task.ID)
-	if runtimeErr != nil {
-		removeAnonymousReadPaths(profile, home, tmp)
-		b.failPublicPageTask(task.ID, "public_page_unavailable")
+	page, code := b.hybridRead(ctx, task.ID, task.Content)
+	if code != "" {
+		b.failPublicPageTask(task.ID, code)
 		return
 	}
+	result := fmt.Sprintf("读取路线：%s\n网页标题：%s\n最终来源：%s\n可见正文摘录：\n%s", page.route, page.Title, page.URL, page.Text)
+	b.completeAndDeliverBrowserTask(task, result)
+}
+
+type publicPage struct {
+	URL   string `json:"url"`
+	Title string `json:"title"`
+	Text  string `json:"text,omitempty"`
+	links []publicPage
+	route string
+}
+
+func (b *Browser) readAnonymous(ctx context.Context, id, target, query string, render bool) (page publicPage, code string) {
+	if ctx.Err() != nil {
+		return page, "public_page_unavailable"
+	}
+	runtime, profile, home, tmp, err := b.newAnonymousReadRuntime(id)
+	defer removeAnonymousReadPaths(profile, home, tmp)
+	if err != nil {
+		return page, "public_page_unavailable"
+	}
 	defer func() {
-		closeCtx, closeCancel := context.WithTimeout(context.Background(), 15*time.Second)
-		_ = runtime.Close(closeCtx)
-		closeCancel()
-		_ = os.RemoveAll(profile)
-		_ = os.RemoveAll(home)
-		_ = os.RemoveAll(tmp)
-	}()
-	if err := runtime.Open(ctx, task.Content); err != nil {
-		if ctx.Err() != nil {
-			return
+		closeCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		if runtime.Close(closeCtx) != nil {
+			code = "public_page_unavailable"
 		}
-		if failedURL, currentErr := runtime.CurrentURL(ctx); currentErr == nil {
-			if _, validateErr := b.validatePublicPageURL(failedURL); validateErr != nil {
-				b.failPublicPageTask(task.ID, "public_page_source_rejected")
-				return
+	}()
+	if err := runtime.Open(ctx, target); err != nil {
+		if failedURL, e := runtime.CurrentURL(ctx); e == nil {
+			if _, e = b.validatePublicPageURL(failedURL); e != nil {
+				return page, "public_page_source_rejected"
 			}
 		}
-		b.failPublicPageTask(task.ID, "public_page_unavailable")
-		return
+		return page, "public_page_unavailable"
 	}
 	finalURL, err := runtime.CurrentURL(ctx)
 	if err != nil {
-		b.failPublicPageTask(task.ID, "public_page_unavailable")
-		return
+		return page, "public_page_unavailable"
 	}
-	safeFinal, err := b.validatePublicPageURL(finalURL)
+	safe, err := b.validatePublicPageURL(finalURL)
 	if err != nil {
-		b.failPublicPageTask(task.ID, "public_page_source_rejected")
-		return
+		return page, "public_page_source_rejected"
 	}
-	title, _ := runtime.GetTitle(ctx)
-	bodyText, textErr := publicPageVisibleText(ctx, runtime)
-	if textErr != nil {
-		b.failPublicPageTask(task.ID, "public_page_unreadable")
-		return
+	if render {
+		if safe != target {
+			if block := publicPageBlockCode(safe, "", ""); block != "" {
+				return page, block
+			}
+			return page, "public_page_source_rejected"
+		}
+		return renderedProjection(ctx, runtime, safe)
 	}
-	afterURL, afterErr := runtime.CurrentURL(ctx)
-	if afterErr != nil {
-		b.failPublicPageTask(task.ID, "public_page_unavailable")
-		return
+	title, titleErr := runtime.GetTitle(ctx)
+	if titleErr != nil {
+		return page, "public_page_unavailable"
 	}
-	safeAfter, afterValidateErr := b.validatePublicPageURL(afterURL)
-	if afterValidateErr != nil || !sameBrowserResource(safeFinal, safeAfter) {
-		b.failPublicPageTask(task.ID, "public_page_source_rejected")
-		return
+	body, err := publicPageVisibleText(ctx, runtime)
+	if err != nil {
+		return page, "public_page_unreadable"
 	}
-	safeFinal = safeAfter
-	body := truncateRunes(strings.Join(strings.Fields(bodyText), " "), publicPageBodyLimit)
-	if block := publicPageBlockCode(safeFinal, title, body); block != "" {
-		b.failPublicPageTask(task.ID, block)
-		return
+	// Check the full search page before missing organic links can mask
+	// a challenge as an empty result.
+	if query != "" {
+		if googleSearchVerification(googlePage{safe, title, body}) {
+			return page, "public_page_consent_required"
+		}
+		if block := lookupBlock(safe, title, body); block != "" {
+			return page, block
+		}
+	} else if block := publicPageBlockCode(safe, title, body); block != "" {
+		return page, block
 	}
 	if strings.TrimSpace(body) == "" {
-		b.failPublicPageTask(task.ID, "public_page_empty")
-		return
+		return page, "public_page_empty"
 	}
-	title = truncateRunes(strings.TrimSpace(title), publicPageTitleLimit)
-	if title == "" {
-		title = "(无标题)"
+	page = publicPage{URL: safe, Title: truncateRunes(strings.TrimSpace(title), publicPageTitleLimit), Text: truncateRunes(strings.Join(strings.Fields(body), " "), publicPageBodyLimit)}
+	if page.Title == "" {
+		page.Title = "(无标题)"
 	}
-	result := fmt.Sprintf("网页标题：%s\n最终来源：%s\n可见正文摘录：\n%s", title, safeFinal, body)
-	b.completeAndDeliverBrowserTask(task, result)
+	if query != "" {
+		if !b.googleSearchPageForQuery(safe, query) {
+			return page, "public_page_source_rejected"
+		}
+		html, e := runtime.GetHTML(ctx, "#rso")
+		if e != nil || len(html) > 1<<20 {
+			return page, "public_page_unreadable"
+		}
+		page.links = b.searchLinks(safe, html)
+		if len(page.links) == 0 {
+			return page, "public_page_empty"
+		}
+	}
+	after, e := runtime.CurrentURL(ctx)
+	if e != nil {
+		return page, "public_page_unavailable"
+	}
+	page.URL, err = b.validatePublicPageURL(after)
+	if err != nil || !sameBrowserResource(safe, page.URL) {
+		return page, "public_page_source_rejected"
+	}
+	return page, ""
 }
 
 func publicPageVisibleText(ctx context.Context, runtime browserRuntime) (string, error) {
@@ -274,6 +313,27 @@ func removeAnonymousReadPaths(paths ...string) {
 	}
 }
 
+// Open reports browser command success, not the HTTP status. Match error
+// headings at the start of the title or visible document, not references in
+// an article (e.g. a troubleshooting guide listing HTTP status codes).
+const (
+	pageErrorPrefix = `^(?:http(?:/[0-9.]+)?\s+)?(?:error\s*:?\s*)?`
+	pageCodeEnd     = `[ \t]*(?:$|\r?\n)`
+	pageErrorEnd    = `(?:$|[ \t]*(?:[.:：。()!|–—-]|\r?\n)|\s+(?:nginx|apache)\b)`
+)
+
+var (
+	pageAuthHeading = regexp.MustCompile(pageErrorPrefix +
+		`(?:(?:401|403)` + pageCodeEnd + `|(?:40[13](?:\.[0-9]+)?[ \t:.–—-]+)?` +
+		`(?:unauthori[sz]ed|forbidden|access denied|(?:authentication|authorization) (?:is )?required(?: to access[^\n]*)?)` +
+		pageErrorEnd + `)`)
+	pageFailureHeading = regexp.MustCompile(pageErrorPrefix +
+		`(?:5[0-9]{2}` + pageCodeEnd + `|(?:(?:404|429|5[0-9]{2})[ \t:.–—-]+)?` +
+		`(?:page not found|not found|too many requests|internal server error|not implemented|bad gateway|proxy error|` +
+		`service (?:temporarily )?unavailable|gateway time-?out|http version not supported|server error)` +
+		pageErrorEnd + `)`)
+)
+
 func publicPageBlockCode(finalURL, title, body string) string {
 	parsed, _ := url.Parse(finalURL)
 	path := ""
@@ -290,12 +350,16 @@ func publicPageBlockCode(finalURL, title, body string) string {
 			return "public_page_login_required"
 		}
 	}
-	for _, marker := range []string{"404 not found", "404 page not found", "internal server error", "service unavailable"} {
-		if strings.Contains(lowerTitle, marker) || strings.Contains(lowerBody, marker) {
-			return "public_page_unavailable"
+	var failure string
+	for _, text := range []string{lowerTitle, strings.TrimSpace(lowerBody)} {
+		if pageAuthHeading.MatchString(text) || strings.HasPrefix(text, "you don't have permission to access") {
+			return "public_page_login_required"
+		}
+		if pageFailureHeading.MatchString(text) {
+			failure = "public_page_unavailable"
 		}
 	}
-	for _, marker := range []string{"sign in", "log in", "login", "consent", "captcha", "access denied", "just a moment"} {
+	for _, marker := range []string{"sign in", "log in", "login", "consent", "captcha", "just a moment"} {
 		if strings.Contains(lowerTitle, marker) {
 			if marker == "consent" || marker == "captcha" || marker == "just a moment" {
 				return "public_page_consent_required"
@@ -308,10 +372,10 @@ func publicPageBlockCode(finalURL, title, body string) string {
 			return "public_page_consent_required"
 		}
 	}
-	for _, marker := range []string{"please sign in", "sign in to continue", "log in to continue", "access denied"} {
+	for _, marker := range []string{"please sign in", "sign in to continue", "log in to continue"} {
 		if strings.Contains(lowerBody, marker) {
 			return "public_page_login_required"
 		}
 	}
-	return ""
+	return failure
 }

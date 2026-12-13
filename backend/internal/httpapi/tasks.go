@@ -28,8 +28,9 @@ const (
 var taskIDPattern = regexp.MustCompile(`^[A-Za-z0-9_-]{1,128}$`)
 
 type task struct {
-	ID    string `json:"id"`
-	BotID string `json:"botId"`
+	WebMonitor bool   `json:"webMonitor,omitempty"`
+	ID         string `json:"id"`
+	BotID      string `json:"botId"`
 	// SessionID is set only for plan occurrences started from one conversation; the result is
 	// delivered back into that same session by the chat store.
 	SessionID string `json:"sessionId,omitempty"`
@@ -45,7 +46,8 @@ type task struct {
 }
 
 type storedTask struct {
-	PlanID string `json:"planId,omitempty"`
+	MonitorBirth string `json:"monitorBirth,omitempty"`
+	PlanID       string `json:"planId,omitempty"`
 	task
 	Instructions string `json:"instructionsSnapshot"`
 }
@@ -71,8 +73,10 @@ type taskFlight struct {
 
 // TaskAPI owns the dev-only local task store and its single model worker.
 type TaskAPI struct {
-	mu    sync.Mutex
-	plans *planRuntime
+	browser *Browser
+	chat    *chatStore
+	mu      sync.Mutex
+	plans   *planRuntime
 	*rowStore
 	bots              *Bots
 	provider          model.Completer
@@ -654,11 +658,17 @@ func (s *TaskAPI) runNext() bool {
 	s.mu.Unlock()
 
 	var output string
+	var check monitorCheck
 	err := ctx.Err()
 	if err == nil && s.plans != nil && !s.plans.active() {
 		err = context.Canceled
 	}
-	if err == nil {
+	if row.WebMonitor || row.MonitorBirth != "" {
+		check = s.checkMonitor(ctx, row)
+		if check.release != nil {
+			defer check.release()
+		}
+	} else if err == nil {
 		output, err = s.provider.Complete(ctx, append(rolePrompt(row.Instructions), model.Message{Role: "user", Content: row.Content}))
 	}
 	timedOut := errors.Is(ctx.Err(), context.DeadlineExceeded) || errors.Is(err, context.DeadlineExceeded)
@@ -682,6 +692,10 @@ func (s *TaskAPI) runNext() bool {
 		return true
 	}
 	if s.storageFailed || f.cancelled || row.Status != "running" {
+		return true
+	}
+	if row.WebMonitor || row.MonitorBirth != "" {
+		s.finishMonitor(ctx, row, check)
 		return true
 	}
 	switch {
@@ -804,7 +818,13 @@ func (s *TaskAPI) deliverPending() bool {
 			break
 		}
 		for _, pending := range rows {
-			err := sink.DeliverTaskResult(pending.row.BotID, pending.row.SessionID, pending.row.ID, pending.row.Result)
+			row := pending.row
+			var err error
+			if row.MonitorBirth != "" {
+				err = s.chat.deliverTaskResult(row.BotID, row.SessionID, row.ID, row.Result, row.MonitorBirth)
+			} else {
+				err = sink.DeliverTaskResult(row.BotID, row.SessionID, row.ID, row.Result)
+			}
 			if err == nil {
 				deliveredAny = true
 			}

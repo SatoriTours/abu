@@ -17,6 +17,82 @@ import kotlin.coroutines.cancellation.CancellationException
 import kotlin.test.*
 
 class ChatClientTest {
+    @Test fun browsingStepsSurviveRefresh() = runBlocking {
+        val steps = """[{"tool":"browse","route":"chromium","status":"ok","sources":["https://go.dev/blog/"]},{"tool":"open","route":"chromium","status":"verification","handoff":{"id":"manual-1","url":"https://go.dev/blog/go1.25","revision":2,"expires":1999999999}}]"""
+        HttpClient(MockEngine {
+            respond("""{"messages":[{"id":"m","content":"问题","createdAt":"now","lookup":$steps}],"modelConfigured":true}""")
+        }).use { http ->
+            val result = ChatClient(http).history("tok").single().lookup
+            assertEquals(listOf("browse", "open"), result.map { it.tool })
+            assertEquals("chromium", result.first().route)
+            assertEquals("manual-1", result.last().handoff?.id)
+        }
+    }
+
+    @Test fun optedInLookupStreamsStepsAndKeepsServerSources() = runBlocking {
+        val steps = """[{"tool":"read","status":"ok","sources":["https://example.com/news"]}]"""
+        val done = """{"id":"m","content":"新闻","createdAt":"now","runId":"round","replyStatus":"completed","lookup":$steps,"reply":"结果"}"""
+        HttpClient(MockEngine { request ->
+            assertTrue((request.body as TextContent).text.contains("\"autoLookup\":true"))
+            respond("event: lookup\ndata: $steps\n\nevent: done\ndata: $done\n\n", HttpStatusCode.OK, sse())
+        }).use { http ->
+            var live = emptyList<LookupStep>()
+            val msg = ChatClient(http).replyStream("t","m",false,runId = "round",autoLookup = true,onLookup = { live = it }) {}
+            assertEquals("round", msg.runId)
+            assertEquals("https://example.com/news", live.single().sources.single())
+            assertEquals(live, msg.lookup)
+        }
+    }
+
+    @Test fun manualHandoffOpensAndCancelsOnOriginalTurn() = runBlocking {
+        for (cancel in listOf(false, true)) {
+            val action = if (cancel) "cancel" else "open"
+            val ticket = if (cancel) "" else ""","handoff":{"id":"manual-1","url":"https://go.dev/blog/","revision":2,"expires":1999999999,"opened":true}"""
+            HttpClient(MockEngine { request ->
+                assertTrue(request.url.encodedPath.endsWith("replies/handoff"))
+                val payload = (request.body as TextContent).text
+                for (field in listOf("\"ticket\":\"manual-1\"", "\"action\":\"$action\"", "\"botId\":\"abu\"", "\"sessionId\":\"work\"")) {
+                    assertTrue(payload.contains(field))
+                }
+                assertFalse(payload.contains("https:"))
+                respond("""{"id":"m","content":"问题","createdAt":"now","sessionId":"work","lookup":[{"tool":"browse","status":"manual"$ticket}]}""")
+            }).use { http ->
+                val msg = ChatClient(http).handoff("t", "abu", "work", "m", "manual-1", cancel)
+                assertEquals(!cancel, msg.lookup.single().handoff != null)
+            }
+        }
+    }
+
+    @Test fun anonymousRetrySendsOnlyTicketAndScope() = runBlocking {
+        val done = """{"id":"m","content":"新闻","createdAt":"now","sessionId":"work","runId":"next","replyStatus":"completed","reply":"结果"}"""
+        HttpClient(MockEngine { request ->
+            val payload = (request.body as TextContent).text
+            assertTrue(payload.contains("\"resumeLookup\":\"manual-1\""))
+            assertTrue(payload.contains("\"sessionId\":\"work\""))
+            assertTrue(payload.contains("\"autoLookup\":true"))
+            assertFalse(payload.contains("https:"))
+            respond("event: done\ndata: $done\n\n", HttpStatusCode.OK, sse())
+        }).use { http ->
+            ChatClient(http).replyStream("t", "m", false, "abu", "next", true, "work",
+                autoLookup = true, resumeLookup = "manual-1") {}
+        }
+        Unit
+    }
+
+    @Test fun rejectsUnsafeLookupSourceAndMalformedRun() = runBlocking {
+        for (extra in listOf(
+            """"runId":"bad id"""",
+            """"lookup":[{"tool":"read","status":"verification","handoff":{"id":"manual","revision":1,"expires":5,"url":"javascript:alert(1)"}}]"""",
+            """"lookup":[{"tool":"read","status":"ok","sources":["javascript:alert(1)"]}]""",
+        )) {
+            HttpClient(MockEngine {
+                respond("""{"messages":[{"id":"m","content":"问题","createdAt":"now",$extra}],"modelConfigured":true}""")
+            }).use { http ->
+                assertFailsWith<ChatException> { ChatClient(http).history("tok") }
+            }
+        }
+    }
+
     @Test fun sendRejectsAnotherConversationsReceipt() = runBlocking<Unit> {
         HttpClient(MockEngine { respond("""{"id":"one","content":"ok","createdAt":"now","sessionId":"other"}""", HttpStatusCode.Created) }).use {
             val err = assertFailsWith<ChatException> { ChatClient(it).send("token","one","ok",sessionId="here") }
@@ -85,6 +161,7 @@ class ChatClientTest {
             assertEquals("/api/chat/replies/stream", request.url.encodedPath)
             assertEquals("text/event-stream", request.headers[HttpHeaders.Accept])
             assertTrue((request.body as TextContent).text.contains("\"retry\":false"))
+            assertFalse((request.body as TextContent).text.contains("autoLookup"))
             respond(
                 "event: delta\ndata: {\"delta\":\"你\"}\n\n" +
                     ": keep-alive\n\n" +

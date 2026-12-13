@@ -7,7 +7,9 @@ import androidx.compose.runtime.setValue
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.withTimeoutOrNull
 import local.abu.data.ChatClient
 import local.abu.data.ChatHistory
 import local.abu.data.ChatMessage
@@ -134,7 +136,7 @@ internal class ChatSession(
     }
 
     fun removeSession(botId: String, sessionId: String) {
-        conversations.remove(botId to sessionId)?.activeReplyJob?.cancel()
+        conversations.remove(botId to sessionId)?.retire()
         collabStore?.removeSession(botId, sessionId)
         pendingStore?.removeSession(botId, sessionId)
         drafts.removeSession(draftBot(botId), sessionId)
@@ -149,7 +151,7 @@ internal class ChatSession(
 
     fun removeBot(botId: String) {
         val keys = conversations.keys.filter { it.first == botId }
-        keys.forEach { key -> conversations.remove(key)?.activeReplyJob?.cancel() }
+        keys.forEach { key -> conversations.remove(key)?.retire() }
         activeSessions.remove(botId)
         botSessions.remove(botId)
         collabStore?.removeBot(botId)
@@ -160,7 +162,7 @@ internal class ChatSession(
     }
 
     fun cancelAll() {
-        conversations.values.forEach { it.activeReplyJob?.cancel() }
+        conversations.values.forEach { it.retire() }
         conversations.clear()
         activeSessions.clear()
         botSessions.clear()
@@ -333,7 +335,7 @@ internal class ChatState(
         loadReplyHistory: (suspend () -> ChatHistory)? = null,
         isStillCurrent: () -> Boolean = { true },
     ) {
-        if (busy || loadingOlder || replyActivity != null || pendingStorageUnavailable || !isStillCurrent()) return
+        if (busy || loadingOlder || replyActivity != null || remoteReply != null || pendingStorageUnavailable || !isStillCurrent()) return
         val ticket = if (retryOriginal) {
             val shown = pending ?: return
             restorePending()
@@ -433,7 +435,15 @@ internal class ChatState(
     var nextBefore by mutableStateOf<String?>(null)
     var loadingOlder by mutableStateOf(false)
     var busy by mutableStateOf(false)
-    var error by mutableStateOf<String?>(null)
+    private var operationError by mutableStateOf<String?>(null)
+    var historyError by mutableStateOf<String?>(null)
+        private set
+    var error: String?
+        get() = operationError ?: historyError
+        set(value) {
+            operationError = value
+            historyError = null
+        }
     var replyActivity by mutableStateOf<String?>(null)
     var justCompletedReply by mutableStateOf<String?>(null)
     var streamingText by mutableStateOf("")
@@ -442,6 +452,11 @@ internal class ChatState(
     // Every generation of a reply carries its own run id, so a stop request or a late delta from
     // an earlier attempt can never touch a later retry of the same message.
     var activeReplyRunId by mutableStateOf<String?>(null)
+    val remoteReply: ChatMessage?
+        get() = if (replyActivity != null) null else messages.lastOrNull { it.replyStatus == "running" }
+    var streamingLookup by mutableStateOf(emptyList<local.abu.data.LookupStep>())
+        private set
+    var autoLookup by mutableStateOf(false)
     internal var activeReplyJob: Job? = null
 
     suspend fun requestReply(
@@ -450,12 +465,15 @@ internal class ChatState(
         id: String,
         retry: Boolean,
         regenerate: Boolean = false,
+        lookup: Boolean = false,
+        resumeLookup: String? = null,
     ) {
         val runId = startStreaming(id)
         currentCoroutineContext()[Job]?.let { bindReplyJob(runId, it) }
         try {
             val reply = client.replyStream(
-                token, id, retry, botId, runId, regenerate, sessionId,
+                token, id, retry, botId, runId, regenerate, sessionId, autoLookup = lookup, resumeLookup = resumeLookup,
+                onLookup = { if (activeReplyRunId == runId) streamingLookup = it },
             ) { delta -> appendDelta(id, delta, runId) }
             currentCoroutineContext().ensureActive()
             if (activeReplyRunId == runId) acceptReply(reply)
@@ -469,6 +487,7 @@ internal class ChatState(
         activeReplyRunId = runId
         activeReplyJob = null
         streamingText = ""
+        streamingLookup = emptyList()
         stopping = false
         return runId
     }
@@ -498,6 +517,7 @@ internal class ChatState(
         activeReplyRunId = null
         activeReplyJob = null
         streamingText = ""
+        streamingLookup = emptyList()
         stopping = false
     }
 
@@ -540,29 +560,50 @@ internal class ChatState(
         }
     }
 
+    private var refreshing: Job? = null
+    private var retired = false
+
+    fun retire() {
+        retired = true
+        historyGeneration++
+        activeReplyJob?.cancel()
+    }
+
     internal suspend fun refreshHistory(
         onUnauthorized: () -> Unit = {},
+        isStillCurrent: () -> Boolean = { true },
         load: suspend () -> ChatHistory,
     ) {
-        if (busy || loadingOlder || replyActivity != null) return
+        // A list prefetch can still be unwinding when the detail effect starts.
+        // Wait for that cancelled owner only; never queue behind a live refresh or send.
+        refreshing?.takeIf { it.isCancelled }?.join()
+        currentCoroutineContext().ensureActive()
+        if (retired || busy || loadingOlder || replyActivity != null || !isStillCurrent()) return
+        refreshing = currentCoroutineContext()[Job]
         busy = true
-        error = null
+        historyError = null
         try {
-            readLatestHistory(load)
+            readLatestHistory(load, isStillCurrent, recoverTransport = true)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
             currentCoroutineContext().ensureActive()
-            val unauthorized = (e as? local.abu.data.ChatException)?.let {
-                it.statusCode == 401 || it.code == "unauthorized"
-            } == true
-            if (unauthorized) {
+            val api = e as? ChatException
+            if (api?.statusCode == 401 || api?.code == "unauthorized") {
                 error = "登录已失效，请重新登录。"
                 onUnauthorized()
             } else {
-                error = "读取对话失败，请检查连接后刷新。"
+                historyError = when (api?.code) {
+                    "invalid_response" -> "对话记录格式异常，未更新。"
+                    "response_too_large" -> "对话记录过大，未更新。"
+                    "session_not_found" -> "会话不存在，请刷新会话列表。"
+                    "bot_not_found" -> "角色不可用，请刷新角色列表。"
+                    else -> if (api?.statusCode != null) "读取对话失败（HTTP ${api.statusCode}）。"
+                        else "读取对话失败，请检查连接后刷新。"
+                }
             }
         } finally {
+            refreshing = null
             busy = false
         }
     }
@@ -572,18 +613,19 @@ internal class ChatState(
         load: suspend (String) -> ChatHistory,
     ): Int {
         val cursor = nextBefore ?: return 0
-        if (!hasMore || loadingOlder || busy || replyActivity != null) return 0
+        if (retired || !hasMore || loadingOlder || busy || replyActivity != null) return 0
         val revision = transcriptRevision
         loadingOlder = true
         error = null
         return try {
             val older = load(cursor)
             currentCoroutineContext().ensureActive()
-            if (revision == transcriptRevision) prependOlderHistory(older) else 0
+            if (!retired && revision == transcriptRevision) prependOlderHistory(older) else 0
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
             currentCoroutineContext().ensureActive()
+            if (retired || revision != transcriptRevision) return 0
             val unauthorized = (e as? local.abu.data.ChatException)?.let {
                 it.statusCode == 401 || it.code == "unauthorized"
             } == true
@@ -621,12 +663,32 @@ internal class ChatState(
     private suspend fun readLatestHistory(
         load: suspend () -> ChatHistory,
         isStillCurrent: () -> Boolean = { true },
+        recoverTransport: Boolean = false,
     ): Boolean {
         val generation = ++historyGeneration
         val revision = transcriptRevision
-        val history = load()
-        currentCoroutineContext().ensureActive()
-        if (generation != historyGeneration || revision != transcriptRevision || !isStillCurrent()) return false
+        suspend fun current(): Boolean {
+            currentCoroutineContext().ensureActive()
+            return !retired && generation == historyGeneration && revision == transcriptRevision && isStillCurrent()
+        }
+        if (!current()) return false
+        val history = try {
+            try {
+                load()
+            } catch (e: ChatException) {
+                if (!recoverTransport || e.code != "history_transport") throw e
+                if (!current()) return false
+                delay(200)
+                if (!current()) return false
+                withTimeoutOrNull(5_000) { load() } ?: throw e
+            }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (e: Exception) {
+            if (!current()) return false
+            throw e
+        }
+        if (!current()) return false
         require(history.sessionId == sessionId && history.messages.all { it.botId == botId && it.sessionId == sessionId })
         acknowledge(history.messages)
         transcriptRevision++

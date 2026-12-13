@@ -7,6 +7,7 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material3.AlertDialog
@@ -45,34 +46,8 @@ internal fun MarkdownContent(
 ) {
     val blocks = remember(text) { parseMarkdown(text) }
     val colors = MaterialTheme.colorScheme
-    val context = LocalContext.current
     var pendingLink by remember { mutableStateOf<String?>(null) }
-
-    pendingLink?.let { url ->
-        AlertDialog(
-            onDismissRequest = { pendingLink = null },
-            containerColor = colors.surface,
-            shape = RoundedCornerShape(22.dp),
-            title = { Text("打开外部链接？", fontWeight = FontWeight.SemiBold) },
-            text = { Text("将在系统浏览器中打开以下地址：\n$url", color = colors.onSurfaceVariant) },
-            dismissButton = { TextButton(onClick = { pendingLink = null }) { Text("取消") } },
-            confirmButton = {
-                TextButton(
-                    onClick = {
-                        pendingLink = null
-                        if (url.startsWith("https://") || url.startsWith("http://")) {
-                            runCatching {
-                                val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url)).apply {
-                                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                                }
-                                context.startActivity(intent)
-                            }
-                        }
-                    },
-                ) { Text("打开") }
-            },
-        )
-    }
+    pendingLink?.let { url -> ExternalLinkDialog(url) { pendingLink = null } }
 
     val onLinkClick: (String) -> Unit = { url ->
         if (url.startsWith("https://") || url.startsWith("http://")) {
@@ -397,4 +372,33 @@ private fun renderInlineSpans(
             }
         }
     }
+}
+
+@Composable
+internal fun ExternalLinkDialog(url: String, dismiss: () -> Unit) {
+    val colors = MaterialTheme.colorScheme
+    val context = LocalContext.current
+    AlertDialog(
+        onDismissRequest = dismiss,
+        containerColor = colors.surface,
+        shape = RoundedCornerShape(22.dp),
+        title = { Text("打开外部链接？", fontWeight = FontWeight.SemiBold) },
+        text = { Text("将在系统浏览器中打开以下地址：\n$url", Modifier.verticalScroll(rememberScrollState()), color = colors.onSurfaceVariant) },
+        dismissButton = { TextButton(onClick = dismiss) { Text("取消") } },
+        confirmButton = {
+            TextButton(
+                onClick = {
+                    dismiss()
+                    if (url.startsWith("https://") || url.startsWith("http://")) {
+                        runCatching {
+                            val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url)).apply {
+                                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                            }
+                            context.startActivity(intent)
+                        }
+                    }
+                },
+            ) { Text("打开") }
+        },
+    )
 }

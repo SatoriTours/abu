@@ -156,6 +156,24 @@ internal class BrowserState(
         }
     }
 
+    suspend fun openLookup(token: String, botId: String, ticket: local.abu.data.LookupHandoff) {
+        if (busy) return
+        val identity = identities.firstOrNull { it.id == selectedIdentityId }
+        if (enabled != true || !ticket.opened || ticket.expires <= System.currentTimeMillis() / 1000 ||
+            selectedBotId != botId || identity?.ownerBotId != botId || botId !in identity.grants ||
+            identity.revision != ticket.revision
+        ) {
+            error = "接管已过期或当前身份不匹配，请返回原对话重新核对"
+            return
+        }
+        when {
+            session?.open != true -> open(token, ticket.url)
+            isHolder && session?.identityId == identity.id && session?.activeTask.isNullOrBlank() ->
+                input(token, BrowserInput("navigate", url = ticket.url))
+            else -> error = "该身份正在使用中，请先关闭原浏览器或完成原任务"
+        }
+    }
+
     suspend fun open(token: String, url: String? = null) {
         if (busy) return
         val e = begin()

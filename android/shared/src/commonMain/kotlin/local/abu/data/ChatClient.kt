@@ -14,6 +14,22 @@ import kotlin.coroutines.cancellation.CancellationException
 
 const val DEFAULT_SESSION_ID = "default"
 
+data class LookupHandoff(
+    val id: String, val url: String, val revision: Long, val expires: Long, val opened: Boolean,
+)
+
+data class LookupStep(
+    val tool: String, val status: String, val sources: List<String>,
+    val route: String = "", val handoff: LookupHandoff? = null,
+)
+
+internal fun publicSource(raw: String): String {
+    require(raw.startsWith("https://") && raw.length <= 2048 && raw.none { it.isWhitespace() || it.isISOControl() || it == '\\' })
+    val parsed = Url(raw)
+    require(parsed.host.isNotBlank() && parsed.user == null && parsed.password == null && parsed.port == 443 && '#' !in raw)
+    return raw
+}
+
 data class ChatMessage(
     val id: String, val content: String, val createdAt: String,
     val reply: String = "", val replyStatus: String = "", val botId: String = DEFAULT_BOT_ID,
@@ -21,6 +37,8 @@ data class ChatMessage(
     val materialName: String = "", val quoteId: String = "", val reminderPlanId: String = "",
     /** Set on a turn written by a finished scheduled task; rendered as a delivery, not user text. */
     val taskDeliveryId: String = "",
+    val runId: String? = null,
+    val lookup: List<LookupStep> = emptyList(),
 )
 
 data class ChatHistory(
@@ -45,6 +63,8 @@ data class ChatSessionInfo(
         const val MODEL_SOURCE_SELECTED = "selected"
     }
 }
+
+internal expect fun transientHistoryTransport(failure: Exception): Boolean
 
 class ChatException(message: String, val code: String = "http_error", val statusCode: Int? = null) : Exception(message)
 
@@ -220,14 +240,37 @@ class ChatClient(
     /** Shared request body; `regenerate` asks for a fresh answer instead of the stored one. */
     private fun replyBody(
         messageId: String, retry: Boolean, botId: String?, scope: String, runId: String?,
-        regenerate: Boolean, sessionId: String?,
+        regenerate: Boolean, sessionId: String?, autoLookup: Boolean = false, resumeLookup: String? = null,
     ) = buildJsonObject {
         put("messageId", messageId)
         put("retry", retry)
         if (regenerate) put("regenerate", true)
+        if (autoLookup) put("autoLookup", true)
+        if (resumeLookup != null) {
+            require(autoLookup && regenerate && runId != null)
+            put("resumeLookup", validateRunId(resumeLookup))
+        }
         if (botId != null) put("botId", scope)
         if (runId != null) put("runId", validateRunId(runId))
         if (sessionId != null) put("sessionId", sessionId)
+    }
+
+    suspend fun handoff(
+        token: String, botId: String, sessionId: String, messageId: String, ticket: String, cancel: Boolean,
+    ): ChatMessage {
+        val body = buildJsonObject {
+            put("botId", validateBotId(botId))
+            put("sessionId", validateSessionId(sessionId))
+            put("messageId", validateMessageId(messageId))
+            put("ticket", validateRunId(ticket))
+            put("action", if (cancel) "cancel" else "open")
+        }
+        return request(token, HttpMethod.Post, "replies/handoff", body, limit = 256L * 1024) {
+            val msg = parse(it, botId, sessionId, messageId)
+            val handoff = msg.lookup.lastOrNull()?.handoff
+            require(if (cancel) handoff == null else handoff?.id == ticket && handoff.opened)
+            msg
+        }
     }
 
     /** Rewrites the newest turn of one session and clears its stored reply. */
@@ -254,11 +297,12 @@ class ChatClient(
      */
     suspend fun replyStream(
         token: String, messageId: String, retry: Boolean, botId: String? = null, runId: String? = null,
-        regenerate: Boolean = false, sessionId: String? = null, onDelta: (String) -> Unit,
+        regenerate: Boolean = false, sessionId: String? = null, autoLookup: Boolean = false,
+        resumeLookup: String? = null, onLookup: (List<LookupStep>) -> Unit = {}, onDelta: (String) -> Unit,
     ): ChatMessage {
         val scope = botId?.let(::validateBotId) ?: DEFAULT_BOT_ID
         val payload = replyBody(messageId, retry, botId, scope, runId, regenerate,
-            sessionId?.let(::validateSessionId))
+            sessionId?.let(::validateSessionId), autoLookup, resumeLookup)
         // Once the response is a 200 the reply stream is open: everything that happens while
         // reading it, including a failing body cleanup, is a broken stream and not a failed
         // connection.
@@ -292,7 +336,7 @@ class ChatClient(
                 }
                 streaming = true
                 try {
-                    readEventStream(response.bodyAsChannel(), scope, sessionId, messageId, onDelta)
+                    readEventStream(response.bodyAsChannel(), scope, sessionId, messageId, onLookup, onDelta)
                 } catch (cancelled: CancellationException) {
                     throw cancelled
                 } catch (failure: ChatException) {
@@ -441,7 +485,7 @@ class ChatClient(
         }
 
     private suspend fun readEventStream(
-        channel: ByteReadChannel, scope: String, session: String?, id: String, onDelta: (String) -> Unit,
+        channel: ByteReadChannel, scope: String, session: String?, id: String, onLookup: (List<LookupStep>) -> Unit, onDelta: (String) -> Unit,
     ): ChatMessage {
         var event = ""
         val data = StringBuilder()
@@ -451,6 +495,7 @@ class ChatClient(
             if (event.isEmpty() && data.isEmpty()) return
             val payload = data.toString()
             when (event) {
+                "lookup" -> onLookup(requireProtocol { parseLookup(requireElement(payload)) })
                 "delta" -> {
                     val delta = requireProtocol { requireElement(payload).jsonObject.string("delta") }
                     if (delta.isNotEmpty()) onDelta(delta)
@@ -465,7 +510,7 @@ class ChatClient(
             data.clear()
         }
         while (message == null) {
-            val line = channel.readUTF8Line(64 * 1024) ?: break
+            val line = channel.readUTF8Line(256 * 1024) ?: break
             bytes += line.encodeToByteArray().size.toLong() + 1
             if (bytes > 4L * 1024 * 1024) throw ChatException("回复流过大", "response_too_large")
             if (line.isEmpty()) {
@@ -508,7 +553,15 @@ class ChatClient(
             val success = status == 200 ||
                 (method == HttpMethod.Post && status == 201 && (path == "messages" || acceptCreated))
             val bound = if (success) limit else 4096L
-            val packet = response.bodyAsChannel().readBuffer(bound + 1)
+            val packet = try {
+                response.bodyAsChannel().readBuffer(bound + 1)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                // A lost error body must not turn a known rejection (especially 401) into a retry.
+                if (!success && method == HttpMethod.Get && path == "messages") fail(status, "http_error")
+                throw failure
+            }
             if (packet.size > bound) throw ChatException("聊天响应过大", "response_too_large", status)
             val bytes = packet.readByteArray()
             if (!success) {
@@ -525,9 +578,35 @@ class ChatClient(
         throw cancelled
     } catch (failure: ChatException) {
         throw failure
-    } catch (_: Exception) {
-        throw ChatException("无法连接聊天服务，请重试", "connection_failed")
+    } catch (failure: Exception) {
+        val lostRead = method == HttpMethod.Get && path == "messages" && transientHistoryTransport(failure)
+        throw ChatException("无法连接聊天服务，请重试", if (lostRead) "history_transport" else "connection_failed")
     }
+
+    private fun parseLookup(value: JsonElement): List<LookupStep> =
+        value.jsonArray.also { require(it.size <= 8) }.map {
+            val step = it.jsonObject
+            val tool = step.string("tool").also { name -> require(name in setOf("history", "search", "read", "browse", "open", "back")) }
+            val status = step.string("status").also { code -> require(code in setOf("ok", "verification", "manual", "empty", "unavailable")) }
+            val links = step["sources"]?.jsonArray.orEmpty().map { link -> publicSource(link.jsonPrimitive.content) }
+            require(when {
+                status != "ok" || tool == "history" -> links.isEmpty()
+                tool == "search" -> links.size in 1..4
+                else -> links.size == 1
+            })
+            val route = step["route"]?.let { step.string("route") }.orEmpty()
+            require(route in setOf("", "http", "render", "google", "chromium"))
+            val handoff = step["handoff"]?.jsonObject?.let { obj ->
+                require(status in setOf("verification", "manual") && tool != "history")
+                LookupHandoff(
+                    validateRunId(obj.string("id")), publicSource(obj.string("url")),
+                    obj.getValue("revision").jsonPrimitive.long.also { require(it > 0) },
+                    obj.getValue("expires").jsonPrimitive.long.also { require(it > 0) },
+                    "opened" in obj && obj.booleanFlag("opened"),
+                )
+            }
+            LookupStep(tool, status, links, route, handoff)
+        }
 
     private fun parse(value: JsonObject, scope: String, session: String?, id: String? = null): ChatMessage =
         ChatMessage(value.string("id"), value.string("content"), value.string("createdAt"),
@@ -537,7 +616,9 @@ class ChatClient(
             if ("sessionId" in value) validateSessionId(value.string("sessionId")) else DEFAULT_SESSION_ID,
             value["materialName"]?.let { value.string("materialName") } ?: "", value["quoteId"]?.let { value.string("quoteId") } ?: "",
             value["reminderPlanId"]?.let { validateBotId(value.string("reminderPlanId")) } ?: "",
-            value["taskDeliveryId"]?.let { validateBotId(value.string("taskDeliveryId")) } ?: ""
+            value["taskDeliveryId"]?.let { validateBotId(value.string("taskDeliveryId")) } ?: "",
+            value["runId"]?.let { validateRunId(value.string("runId")) },
+            value["lookup"]?.let(::parseLookup).orEmpty(),
         ).also { m -> require(m.sessionId == (session ?: DEFAULT_SESSION_ID) && (id == null || m.id == id)) }
 
     private fun JsonObject.booleanFlag(key: String): Boolean =
@@ -547,6 +628,8 @@ class ChatClient(
         }
 
     private fun fail(status: Int, code: String): Nothing = throw ChatException(when (code) {
+        "stale_lookup_handoff" -> "接管请求已过期、已取消或角色授权已变更，请刷新会话"
+        "reply_limit" -> "当前账号正在生成的回复过多，请稍候再试"
         "material_limit" -> "账号的聊天材料已满，请先删除不再需要的材料消息"
         "vision_not_supported" -> "该角色的模型不能读取图片"
         "model_unavailable" -> "角色所选模型已不可用，请重新选择"
@@ -583,8 +666,8 @@ class ChatClient(
         const val MAX_SESSIONS = 50
         const val MAX_TITLE_LENGTH = 60
         val sessionIdPattern = Regex("[A-Za-z0-9_-]{1,128}")
-        val serverErrors = setOf("material_limit","vision_not_supported","model_unavailable","material_model_changed","invalid_material","source_not_found","invalid_plan","unauthorized", "invalid_bot_id", "bot_not_found", "invalid_message",
-            "invalid_reply_request", "message_not_found", "id_conflict", "reply_in_progress", "history_limit",
+        val serverErrors = setOf("reply_limit","material_limit","vision_not_supported","model_unavailable","material_model_changed","invalid_material","source_not_found","invalid_plan","unauthorized", "invalid_bot_id", "bot_not_found", "invalid_message",
+            "stale_lookup_handoff", "invalid_reply_request", "message_not_found", "id_conflict", "reply_in_progress", "history_limit",
             "invalid_memory", "invalid_request", "memory_not_found", "memory_limit", "storage_unavailable",
             "revision_conflict", "collaboration_disabled", "no_recipient", "collaboration_busy",
             "collaboration_limit", "run_not_found", "storage_failed", "model_not_configured", "reply_in_progress_or_not_latest", "explicit_retry_required",

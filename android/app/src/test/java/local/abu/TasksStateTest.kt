@@ -23,6 +23,16 @@ import kotlin.test.*
 @OptIn(ExperimentalCoroutinesApi::class)
 class TasksStateTest {
     @Test
+    fun failedMonitorIsNeverRerunAsAPlainTextModelTask() = runTest {
+        val old = record("watch", "只看价格", TaskStatus.FAILED).copy(errorCode = "monitor_failed", webMonitor = true)
+        val state = stateWith(old)
+        state.refresh()
+        assertFalse(state.canRerun(old))
+        state.rerun(old.key)
+        assertEquals(listOf(old), state.tasks)
+    }
+
+    @Test
     fun retryAfterLostResponseAndFailedRefreshUsesSameIdAndExactBody() = runTest {
         var saved: TaskRecord? = null
         var offline = false

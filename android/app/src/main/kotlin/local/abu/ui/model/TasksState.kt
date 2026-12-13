@@ -179,10 +179,10 @@ internal class TasksState(
     }
 
     fun canCancel(task: TaskRecord) =
-        canWrite && (task.status == TaskStatus.QUEUED || task.status == TaskStatus.RUNNING)
+        !task.webMonitor && canWrite && (task.status == TaskStatus.QUEUED || task.status == TaskStatus.RUNNING)
 
     fun canRerun(task: TaskRecord) =
-        canCreate && pending == null && when (task.status) {
+        !task.webMonitor && canCreate && pending == null && when (task.status) {
             TaskStatus.FAILED, TaskStatus.INTERRUPTED, TaskStatus.CANCELLED -> true
             else -> false
         }

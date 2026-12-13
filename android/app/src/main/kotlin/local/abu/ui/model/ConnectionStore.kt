@@ -1,6 +1,7 @@
 package local.abu.ui.model
 
 import android.content.Context
+import android.content.SharedPreferences
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.util.Base64
@@ -40,6 +41,7 @@ internal data class StoredConnection(
 }
 
 internal interface ConnectionStorage {
+    val unreadable: Boolean get() = false
     fun load(): StoredConnection
     fun save(connection: StoredConnection): Boolean
     fun clearToken()
@@ -66,38 +68,48 @@ internal class InMemoryConnectionStorage(
  * If the keystore entry or ciphertext is unreadable, it fails closed to an empty token instead of
  * falling back to plaintext storage.
  */
-internal class AndroidConnectionStorage(context: Context) : ConnectionStorage {
-    private val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+internal class AndroidConnectionStorage(private val prefs: SharedPreferences) : ConnectionStorage {
+    constructor(context: Context) : this(context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE))
+
+    override var unreadable = false
+        private set
 
     override fun load(): StoredConnection {
-        val url = prefs.getString(KEY_SERVER_URL, null)?.takeIf { it.isNotBlank() } ?: DEFAULT_SERVER_BASE_URL
-        val storedUsername = prefs.getString(KEY_USERNAME, null)?.let(::normalizeAuthUsername).orEmpty()
-        val storedMode = AuthMode.fromWire(prefs.getString(KEY_AUTH_MODE, null))
+        unreadable = false
+        val savedUrl = prefs.getString(KEY_SERVER_URL, null)?.takeIf { it.isNotBlank() }
+        val url = savedUrl ?: DEFAULT_SERVER_BASE_URL
+        val rawUsername = prefs.getString(KEY_USERNAME, null).orEmpty()
+        val storedUsername = normalizeAuthUsername(rawUsername).orEmpty()
+        val wire = prefs.getString(KEY_AUTH_MODE, null)
+        val storedMode = AuthMode.fromWire(wire)
         val ciphertext = prefs.getString(KEY_TOKEN_ENC, null)
         val iv = prefs.getString(KEY_TOKEN_IV, null)
-        if (ciphertext.isNullOrBlank() || iv.isNullOrBlank()) {
-            return StoredConnection(serverUrl = url, token = "", username = "", authMode = AuthMode.NONE)
+        if (ciphertext == null && iv == null) return StoredConnection(serverUrl = url)
+        val token = if (ciphertext.isNullOrBlank() || iv.isNullOrBlank()) null else decrypt(ciphertext, iv)
+        // The keystore can be temporarily unavailable, including on a background read.
+        // Only records predating the mode field may infer the original legacy mode.
+        val mode = if (wire == null) {
+            if (rawUsername.isEmpty()) AuthMode.DEV_TOKEN else AuthMode.ACCOUNT
+        } else storedMode
+        val record = if (savedUrl != null && token != null && mode != null) {
+            SavedConnection(savedUrl, token, rawUsername, mode)
+        } else null
+        if (record == null || !record.isUsable) {
+            unreadable = true
+            return StoredConnection(serverUrl = url)
         }
-        val token = decrypt(ciphertext, iv)
-        if (token == null) {
-            clearToken()
-            return StoredConnection(serverUrl = url, token = "", username = "", authMode = AuthMode.NONE)
-        }
-        val resolvedMode = when (storedMode) {
-            AuthMode.ACCOUNT -> AuthMode.ACCOUNT
-            AuthMode.DEV_TOKEN -> AuthMode.DEV_TOKEN
-            AuthMode.NONE, null -> if (storedUsername.isNotEmpty()) AuthMode.ACCOUNT else AuthMode.DEV_TOKEN
-        }
-        return StoredConnection(
-            serverUrl = url,
-            token = token,
-            username = if (resolvedMode == AuthMode.ACCOUNT) storedUsername else "",
-            authMode = resolvedMode,
-        )
+        if (prefs.getBoolean(KEY_INACTIVE, false)) return StoredConnection(serverUrl = url)
+        return StoredConnection(url, record.token, storedUsername, record.authMode)
     }
 
     override fun save(connection: StoredConnection): Boolean {
-        val editor = prefs.edit().putString(KEY_SERVER_URL, connection.serverUrl)
+        if (unreadable) {
+            // A user explicitly changed accounts. Keep the old bytes, but do not
+            // silently reactivate the previous login when its key comes back.
+            prefs.edit().putBoolean(KEY_INACTIVE, true).commit()
+            return false
+        }
+        val editor = prefs.edit().remove(KEY_INACTIVE).putString(KEY_SERVER_URL, connection.serverUrl)
         if (connection.token.isBlank()) {
             editor
                 .remove(KEY_TOKEN_ENC)
@@ -122,7 +134,12 @@ internal class AndroidConnectionStorage(context: Context) : ConnectionStorage {
     }
 
     override fun clearToken() {
+        if (unreadable) {
+            prefs.edit().putBoolean(KEY_INACTIVE, true).commit()
+            return
+        }
         prefs.edit()
+            .remove(KEY_INACTIVE)
             .remove(KEY_TOKEN_ENC)
             .remove(KEY_TOKEN_IV)
             .remove(KEY_USERNAME)
@@ -133,6 +150,7 @@ internal class AndroidConnectionStorage(context: Context) : ConnectionStorage {
     private fun getOrCreateKey(): SecretKey? = runCatching {
         val store = KeyStore.getInstance(KEYSTORE_PROVIDER).apply { load(null) }
         (store.getKey(KEY_ALIAS, null) as? SecretKey) ?: run {
+            if (prefs.contains(KEY_TOKEN_ENC)) return null
             val generator = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, KEYSTORE_PROVIDER)
             val spec = KeyGenParameterSpec.Builder(
                 KEY_ALIAS,
@@ -170,6 +188,7 @@ internal class AndroidConnectionStorage(context: Context) : ConnectionStorage {
     private companion object {
         const val PREFS_NAME = "abu_connection"
         const val KEY_SERVER_URL = "server_url"
+        const val KEY_INACTIVE = "previous_login_inactive"
         const val KEY_TOKEN_ENC = "token_enc"
         const val KEY_TOKEN_IV = "token_iv"
         const val KEY_USERNAME = "username"
@@ -200,13 +219,13 @@ internal class ConnectionPreference(
     val allowCleartext: Boolean,
 ) {
     private val initial = storage.load().let { stored ->
-        val safeUrl = normalizeServerBaseUrl(stored.serverUrl, allowCleartext)
-            ?: if (allowCleartext) DEFAULT_SERVER_BASE_URL else ""
+        val origin = normalizeServerBaseUrl(stored.serverUrl, allowCleartext)
+        val safeUrl = origin ?: if (allowCleartext) DEFAULT_SERVER_BASE_URL else ""
         val trimmedToken = stored.token.trim()
         val safeMode = when {
-            safeUrl.isEmpty() || trimmedToken.isEmpty() -> AuthMode.NONE
+            origin == null || trimmedToken.isEmpty() -> AuthMode.NONE
             stored.authMode == AuthMode.ACCOUNT && isValidSessionToken(trimmedToken) -> AuthMode.ACCOUNT
-            trimmedToken.length >= 32 && isValidSessionToken(trimmedToken) -> AuthMode.DEV_TOKEN
+            stored.authMode == AuthMode.DEV_TOKEN && trimmedToken.length >= 32 && isValidSessionToken(trimmedToken) -> AuthMode.DEV_TOKEN
             else -> AuthMode.NONE
         }
         val safeToken = if (safeMode != AuthMode.NONE) trimmedToken else ""
@@ -279,8 +298,13 @@ internal class ConnectionPreference(
         }
     }
 
-    fun clearToken() {
-        storage.clearToken()
+    fun clearToken(suggestedServer: String? = null) {
+        val next = suggestedServer?.let { normalizeServerBaseUrl(it, allowCleartext) }
+        if (next != null && storage.save(StoredConnection(serverUrl = next))) {
+            serverUrl = next
+        } else {
+            storage.clearToken()
+        }
         token = ""
         username = ""
         authMode = AuthMode.NONE

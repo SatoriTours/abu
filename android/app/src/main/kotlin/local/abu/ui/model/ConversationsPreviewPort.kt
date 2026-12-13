@@ -20,10 +20,13 @@ internal class ConversationsPreviewPort(
     override fun historyLoaded(botId: String, sessionId: String): Boolean =
         conversations.forSession(botId, sessionId).historyLoaded
 
-    override suspend fun loadHistory(botId: String, sessionId: String) {
+    override suspend fun loadHistory(botId: String, sessionId: String, isCurrent: () -> Boolean) {
         val captured = token()
         val state = conversations.forSession(botId, sessionId)
-        state.refreshHistory(onUnauthorized = { onUnauthorized(captured) }) {
+        state.refreshHistory(
+            onUnauthorized = { onUnauthorized(captured) },
+            isStillCurrent = isCurrent,
+        ) {
             chat.loadHistory(captured, botId, sessionId = sessionId, limit = 50)
         }
     }

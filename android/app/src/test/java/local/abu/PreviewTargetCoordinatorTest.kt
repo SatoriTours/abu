@@ -48,7 +48,7 @@ class PreviewTargetCoordinatorTest {
         override fun info(botId: String, sessionId: String) = infos[botId to sessionId]
         override fun hasMessages(botId: String, sessionId: String) = (botId to sessionId) in messages
         override fun historyLoaded(botId: String, sessionId: String) = (botId to sessionId) in loaded
-        override suspend fun loadHistory(botId: String, sessionId: String) {
+        override suspend fun loadHistory(botId: String, sessionId: String, isCurrent: () -> Boolean) {
             onLoad(botId, sessionId)
             chat.loadHistory(token, botId, sessionId = sessionId, limit = 50)
             loaded += botId to sessionId
@@ -102,6 +102,36 @@ class PreviewTargetCoordinatorTest {
         bots = { bots },
         models = { models },
     )
+
+    @Test
+    fun closedPreviewCannotPublishALateHistory401() = runTest {
+        val requested = CompletableDeferred<Unit>()
+        val reply = CompletableDeferred<Unit>()
+        HttpClient(MockEngine { req ->
+            assertEquals("/api/chat/messages", req.url.encodedPath)
+            requested.complete(Unit)
+            reply.await()
+            respond("{}", HttpStatusCode.Unauthorized)
+        }).use { http ->
+            val chat = ChatClient(http) { "https://home.example.com" }
+            val session = ChatSession("token")
+            session.setSessions("abu", listOf(ChatSessionInfo("default", "abu", "默认", "", "")))
+            var unauthorized = 0
+            val coordinator = PreviewTargetCoordinator(
+                chat, { "token" }, { 1L }, { ConnectionModelChoice(ConnectionModelMode.SELECTED, "fast") },
+                ConversationsPreviewPort(session, chat, { "token" }, { unauthorized++ }),
+                { emptyList() }, { emptyList() },
+            )
+            val id = coordinator.begin("abu", "default")
+            val preparing = launch { assertIs<PreviewPrepareResult.Stale>(coordinator.prepare(id)) }
+            requested.await()
+            coordinator.invalidate()
+            reply.complete(Unit)
+            preparing.join()
+            assertEquals(0, unauthorized)
+            assertNull(session.forBot("abu").error)
+        }
+    }
 
     @Test
     fun existingSnapshotDoesNotWriteAndTargetChangeBlocksStaleGeneration() = runTest {

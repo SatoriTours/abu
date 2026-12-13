@@ -161,7 +161,7 @@ internal fun TasksScreen(
                 Box {
                     OutlinedButton(
                         onClick = { filterOpen = true },
-                        enabled = state.hasToken && !state.busy,
+                        enabled = state.hasToken && !state.busy && schedules.sessionContextId == null,
                         shape = RoundedCornerShape(12.dp),
                         border = BorderStroke(0.75.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.7f)),
                         modifier = Modifier.heightIn(min = 42.dp),
@@ -661,7 +661,7 @@ private fun ScheduledPlanItem(
                     color = if (isPaused) colors.onSurfaceVariant else colors.primary,
                 )
                 Text(
-                    text = if (isAiTask) "AI 定时任务" else "普通提醒",
+                    text = if (plan.input.kind == "web_monitor") "网页监控" else if (isAiTask) "AI 定时任务" else "普通提醒",
                     style = MaterialTheme.typography.labelSmall,
                     color = colors.onSecondaryContainer,
                     modifier = Modifier
@@ -677,7 +677,10 @@ private fun ScheduledPlanItem(
                 maxLines = 3,
                 overflow = TextOverflow.Ellipsis,
             )
-            val scheduleLabel = if (plan.input.frequency == PlanFrequency.WEEKLY.wire) {
+            plan.input.targetUrl?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
+            val scheduleLabel = if (plan.input.kind == "web_monitor") {
+                "每天 ${plan.input.localTime.orEmpty()}"
+            } else if (plan.input.frequency == PlanFrequency.WEEKLY.wire) {
                 "每周${formatWeekdayLabel(plan.input.weekday)} ${plan.input.localTime.orEmpty()}"
             } else {
                 "单次 · ${formatPlanInstant(plan.input.runAt, plan.input.timeZone)}"
@@ -751,7 +754,7 @@ private fun FinishedPlanItem(plan: TaskPlan) {
                     color = colors.onSurfaceVariant,
                 )
                 Text(
-                    text = if (isAiTask) "AI 定时任务" else "普通提醒",
+                    text = if (plan.input.kind == "web_monitor") "网页监控" else if (isAiTask) "AI 定时任务" else "普通提醒",
                     style = MaterialTheme.typography.labelSmall,
                     color = colors.onSurfaceVariant,
                 )
@@ -785,6 +788,25 @@ private fun CreatePlanDialog(
     val colors = MaterialTheme.colorScheme
     var botMenuOpen by remember { mutableStateOf(false) }
     val locked = schedules.createBusy || schedules.pendingCreate != null
+    val monitor = schedules.createMonitor
+    schedules.monitorReview?.let { input ->
+        AlertDialog(
+            onDismissRequest = schedules::dismissReview,
+            title = { Text("确认每日监控") },
+            text = {
+                Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text("${botName(input.botId)} · 本会话 · 每天 ${input.localTime}（${input.timeZone}）")
+                    Text(input.targetUrl.orEmpty())
+                    Text("分析范围：${input.content}")
+                    Text("服务器匿名只读页面标题和正文前 2000 字。首次建立基线；之后仅变化时将前后摘录和范围发给服务默认模型，可能产生费用，结果回到本会话。")
+                    Text("手机关闭时仍执行。连续失败三次自动暂停。通知须开启，由系统定期同步，可能延迟。可在计划中暂停或删除。")
+                }
+            },
+            confirmButton = { TextButton(onClick = onSubmit, enabled = !locked) { Text("确认并启用") } },
+            dismissButton = { TextButton(onClick = schedules::dismissReview) { Text("返回修改") } },
+        )
+        return
+    }
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -806,7 +828,7 @@ private fun CreatePlanDialog(
                 // Bot picker
                 Box {
                     OutlinedButton(
-                        enabled = !locked,
+                        enabled = !locked && schedules.sessionContextId == null,
                         onClick = { botMenuOpen = true },
                         shape = RoundedCornerShape(12.dp),
                         border = BorderStroke(0.75.dp, colors.outlineVariant),
@@ -828,143 +850,171 @@ private fun CreatePlanDialog(
                     }
                 }
 
-                // Kind selector (Reminder default, AI Task opt-in with explicit explanation)
-                Text("计划类型", style = MaterialTheme.typography.labelMedium, color = colors.onSurfaceVariant)
-                Row(
-                    Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(12.dp))
-                        .background(colors.surfaceVariant)
-                        .padding(4.dp)
-                        .selectableGroup(),
-                    horizontalArrangement = Arrangement.spacedBy(4.dp),
-                ) {
-                    PlanKind.entries.forEach { kind ->
-                        val selected = schedules.createKind == kind
-                        Box(
-                            Modifier
-                                .weight(1f)
-                                .height(36.dp)
-                                .clip(RoundedCornerShape(9.dp))
-                                .background(if (selected) colors.surface else Color.Transparent)
-                                .then(
-                                    if (selected) Modifier.border(0.6.dp, colors.outlineVariant, RoundedCornerShape(9.dp))
-                                    else Modifier
-                                )
-                                .selectable(
-                                    selected = selected,
-                                    enabled = !locked,
-                                    role = Role.RadioButton,
-                                    onClick = { schedules.createKind = kind },
-                                ),
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            Text(
-                                text = if (kind == PlanKind.REMINDER) "普通提醒" else "AI 任务",
-                                style = MaterialTheme.typography.labelMedium,
-                                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
-                                color = if (selected) colors.onSurface else colors.onSurfaceVariant,
-                            )
-                        }
-                    }
-                }
-                Text(
-                    text = if (schedules.createKind == PlanKind.REMINDER) {
-                        "默认普通提醒：到点仅记录提醒事件，不调用 AI 模型。"
-                    } else {
-                        "AI 定时任务：到点会自动发起后台 AI 任务并调用模型，可能产生模型调用与费用。"
-                    },
-                    style = MaterialTheme.typography.bodySmall,
-                    color = colors.onSurfaceVariant,
-                )
-
-                // Frequency selector
-                Text("执行频率", style = MaterialTheme.typography.labelMedium, color = colors.onSurfaceVariant)
-                Row(
-                    Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(12.dp))
-                        .background(colors.surfaceVariant)
-                        .padding(4.dp)
-                        .selectableGroup(),
-                    horizontalArrangement = Arrangement.spacedBy(4.dp),
-                ) {
-                    PlanFrequency.entries.forEach { freq ->
-                        val selected = schedules.createFrequency == freq
-                        Box(
-                            Modifier
-                                .weight(1f)
-                                .height(36.dp)
-                                .clip(RoundedCornerShape(9.dp))
-                                .background(if (selected) colors.surface else Color.Transparent)
-                                .then(
-                                    if (selected) Modifier.border(0.6.dp, colors.outlineVariant, RoundedCornerShape(9.dp))
-                                    else Modifier
-                                )
-                                .selectable(
-                                    selected = selected,
-                                    enabled = !locked,
-                                    role = Role.RadioButton,
-                                    onClick = { schedules.createFrequency = freq },
-                                ),
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            Text(
-                                text = freq.label,
-                                style = MaterialTheme.typography.labelMedium,
-                                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
-                                color = if (selected) colors.onSurface else colors.onSurfaceVariant,
-                            )
-                        }
-                    }
-                }
-
-                if (schedules.createFrequency == PlanFrequency.ONCE) {
-                    AbuTextField(
-                        value = schedules.createOnceDate,
-                        onValueChange = { schedules.createOnceDate = it },
-                        label = "执行日期（YYYY-MM-DD）",
-                        placeholder = "2026-12-03",
+                if ((schedules.sessionContextId != null && !schedules.legacyOnly) || monitor) {
+                    OutlinedButton(
                         enabled = !locked,
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                    AbuTextField(
-                        value = schedules.createOnceTime,
-                        onValueChange = { schedules.createOnceTime = it },
-                        label = "执行时间（HH:mm，未来时刻）",
-                        placeholder = "09:30",
-                        enabled = !locked,
-                        modifier = Modifier.fillMaxWidth(),
-                    )
+                        onClick = { schedules.createMonitor = !monitor },
+                    ) { Text(if (monitor) "改建普通计划" else "每天监控公开网页变化") }
                 } else {
-                    Text("重复星期", style = MaterialTheme.typography.labelMedium, color = colors.onSurfaceVariant)
-                    FlowRow(
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        verticalArrangement = Arrangement.spacedBy(6.dp),
-                    ) {
-                        (1..7).forEach { day ->
-                            val selected = schedules.createWeekday == day
-                            Text(
-                                text = formatWeekdayLabel(day),
-                                style = MaterialTheme.typography.labelSmall,
-                                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
-                                color = if (selected) colors.onPrimary else colors.onSurface,
-                                modifier = Modifier
-                                    .clip(RoundedCornerShape(10.dp))
-                                    .background(if (selected) colors.primary else colors.surfaceVariant)
-                                    .clickable(enabled = !locked) { schedules.createWeekday = day }
-                                    .padding(horizontal = 10.dp, vertical = 6.dp),
-                            )
-                        }
-                    }
+                    Text("监控公开网页：请从目标对话的「计划与网页监控」进入。", style = MaterialTheme.typography.bodySmall)
+                }
+                if (monitor) {
+                    AbuTextField(
+                        value = schedules.monitorUrl,
+                        onValueChange = { schedules.monitorUrl = it },
+                        label = "固定公开网址（白名单 HTTPS）",
+                        placeholder = "https://…",
+                        enabled = !locked,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
                     AbuTextField(
                         value = schedules.createWeeklyTime,
                         onValueChange = { schedules.createWeeklyTime = it },
-                        label = "执行时间（HH:mm）",
+                        label = "每天执行时间（HH:mm）",
                         placeholder = "09:00",
                         enabled = !locked,
                         modifier = Modifier.fillMaxWidth(),
                     )
+                } else {
+                    // Kind selector (Reminder default, AI Task opt-in with explicit explanation)
+                    Text("计划类型", style = MaterialTheme.typography.labelMedium, color = colors.onSurfaceVariant)
+                    Row(
+                        Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(colors.surfaceVariant)
+                            .padding(4.dp)
+                            .selectableGroup(),
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        PlanKind.entries.forEach { kind ->
+                            val selected = schedules.createKind == kind
+                            Box(
+                                Modifier
+                                    .weight(1f)
+                                    .height(36.dp)
+                                    .clip(RoundedCornerShape(9.dp))
+                                    .background(if (selected) colors.surface else Color.Transparent)
+                                    .then(
+                                        if (selected) Modifier.border(0.6.dp, colors.outlineVariant, RoundedCornerShape(9.dp))
+                                        else Modifier
+                                    )
+                                    .selectable(
+                                        selected = selected,
+                                        enabled = !locked,
+                                        role = Role.RadioButton,
+                                        onClick = { schedules.createKind = kind },
+                                    ),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Text(
+                                    text = if (kind == PlanKind.REMINDER) "普通提醒" else "AI 任务",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                                    color = if (selected) colors.onSurface else colors.onSurfaceVariant,
+                                )
+                            }
+                        }
+                    }
+                    Text(
+                        text = if (schedules.createKind == PlanKind.REMINDER) {
+                            "默认普通提醒：到点仅记录提醒事件，不调用 AI 模型。"
+                        } else {
+                            "AI 定时任务：到点会自动发起后台 AI 任务并调用模型，可能产生模型调用与费用。"
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = colors.onSurfaceVariant,
+                    )
+
+                    // Frequency selector
+                    Text("执行频率", style = MaterialTheme.typography.labelMedium, color = colors.onSurfaceVariant)
+                    Row(
+                        Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(colors.surfaceVariant)
+                            .padding(4.dp)
+                            .selectableGroup(),
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        PlanFrequency.entries.forEach { freq ->
+                            val selected = schedules.createFrequency == freq
+                            Box(
+                                Modifier
+                                    .weight(1f)
+                                    .height(36.dp)
+                                    .clip(RoundedCornerShape(9.dp))
+                                    .background(if (selected) colors.surface else Color.Transparent)
+                                    .then(
+                                        if (selected) Modifier.border(0.6.dp, colors.outlineVariant, RoundedCornerShape(9.dp))
+                                        else Modifier
+                                    )
+                                    .selectable(
+                                        selected = selected,
+                                        enabled = !locked,
+                                        role = Role.RadioButton,
+                                        onClick = { schedules.createFrequency = freq },
+                                    ),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Text(
+                                    text = freq.label,
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                                    color = if (selected) colors.onSurface else colors.onSurfaceVariant,
+                                )
+                            }
+                        }
+                    }
+
+                    if (schedules.createFrequency == PlanFrequency.ONCE) {
+                        AbuTextField(
+                            value = schedules.createOnceDate,
+                            onValueChange = { schedules.createOnceDate = it },
+                            label = "执行日期（YYYY-MM-DD）",
+                            placeholder = "2026-12-03",
+                            enabled = !locked,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                        AbuTextField(
+                            value = schedules.createOnceTime,
+                            onValueChange = { schedules.createOnceTime = it },
+                            label = "执行时间（HH:mm，未来时刻）",
+                            placeholder = "09:30",
+                            enabled = !locked,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                    } else {
+                        Text("重复星期", style = MaterialTheme.typography.labelMedium, color = colors.onSurfaceVariant)
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            (1..7).forEach { day ->
+                                val selected = schedules.createWeekday == day
+                                Text(
+                                    text = formatWeekdayLabel(day),
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                                    color = if (selected) colors.onPrimary else colors.onSurface,
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(10.dp))
+                                        .background(if (selected) colors.primary else colors.surfaceVariant)
+                                        .clickable(enabled = !locked) { schedules.createWeekday = day }
+                                        .padding(horizontal = 10.dp, vertical = 6.dp),
+                                )
+                            }
+                        }
+                        AbuTextField(
+                            value = schedules.createWeeklyTime,
+                            onValueChange = { schedules.createWeeklyTime = it },
+                            label = "执行时间（HH:mm）",
+                            placeholder = "09:00",
+                            enabled = !locked,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                    }
+
                 }
 
                 AbuTextField(
@@ -979,8 +1029,8 @@ private fun CreatePlanDialog(
                 AbuTextField(
                     value = schedules.createContent,
                     onValueChange = { schedules.createContent = it },
-                    label = if (schedules.createKind == PlanKind.REMINDER) "提醒内容" else "定时任务正文",
-                    placeholder = if (schedules.createKind == PlanKind.REMINDER) "输入提醒事项…" else "输入到点要执行的 AI 任务…",
+                    label = if (monitor) "变化分析范围（最多 300 字）" else if (schedules.createKind == PlanKind.REMINDER) "提醒内容" else "定时任务正文",
+                    placeholder = if (monitor) "例如：只说明价格和上市日期的变化" else if (schedules.createKind == PlanKind.REMINDER) "输入提醒事项…" else "输入到点要执行的 AI 任务…",
                     enabled = !locked,
                     singleLine = false,
                     minLines = 2,
@@ -1008,12 +1058,13 @@ private fun CreatePlanDialog(
         confirmButton = {
             TextButton(
                 enabled = !schedules.createBusy,
-                onClick = onSubmit,
+                onClick = { if (monitor && schedules.pendingCreate == null) schedules.reviewMonitor() else onSubmit() },
             ) {
                 Text(
                     text = when {
                         schedules.createBusy -> "正在提交…"
                         schedules.pendingCreate != null -> "用同一编号重试"
+                        monitor -> "核对监控计划"
                         else -> "创建计划"
                     },
                     fontWeight = FontWeight.SemiBold,
@@ -1072,6 +1123,8 @@ private fun TaskCard(
                 task.errorCode?.let {
                     Text(
                         when (it) {
+                            "monitor_failed" -> "监控未完成，请检查浏览器授权、页面和模型。未更新基线。"
+                            "monitor_verification" -> "网页要求验证，未更新基线。"
                             "model_failed" -> "模型调用失败。"
                             "model_timeout" -> "模型调用超时。"
                             "interrupted" -> "任务在后台退出或重启时中断。"
@@ -1089,7 +1142,9 @@ private fun TaskCard(
 
         FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
             TextButton(onClick = { expanded = !expanded }) { Text(if (expanded) "收起详情" else "查看详情") }
-            when (task.status) {
+            if (task.webMonitor) {
+                Text("网页监控 · 在计划中管理", style = MaterialTheme.typography.labelMedium)
+            } else when (task.status) {
                 TaskStatus.QUEUED, TaskStatus.RUNNING ->
                     TextButton(onClick = onCancel, enabled = canCancel) { Text("取消任务") }
                 TaskStatus.FAILED, TaskStatus.INTERRUPTED, TaskStatus.CANCELLED ->

@@ -65,6 +65,13 @@ internal fun formatWeekdayLabel(weekday: Int?): String = when (weekday) {
 }
 
 internal fun formatPlanLastStatus(status: String?): String = when (status) {
+    "baseline" -> "已建立基线"
+    "changed" -> "网页有变化"
+    "unchanged" -> "无变化"
+    "verification" -> "网页要求验证，保留原基线"
+    "failed" -> "检查失败，请核对授权和网址"
+    "stopped" -> "已停止"
+    "interrupted" -> "已中断"
     "reminded" -> "已提醒"
     "queued" -> "已入队执行"
     "missed" -> "已错过"
@@ -86,8 +93,8 @@ internal class TaskSchedulesState(
     private val loadPlanHistoryScoped: (suspend (String, String, String?, String?, Boolean) -> TaskPlanHistory)? = null,
     private val loadHistory: suspend (token: String, botId: String, before: String?) -> TaskPlanHistory,
     private val createPlan: suspend (token: String, input: TaskPlanInput) -> TaskPlan,
-    private val setPlanPaused: suspend (token: String, botId: String, id: String, paused: Boolean) -> TaskPlan,
-    private val deletePlan: suspend (token: String, botId: String, id: String) -> Unit,
+    private val setPlanPaused: suspend (token: String, botId: String, id: String, paused: Boolean, sessionId: String?) -> TaskPlan,
+    private val deletePlan: suspend (token: String, botId: String, id: String, sessionId: String?) -> Unit,
     private val newId: () -> String = { UUID.randomUUID().toString() },
     private val clock: () -> Instant = { Instant.now() },
     private val onUnauthorized: (String) -> Unit = {},
@@ -135,6 +142,10 @@ internal class TaskSchedulesState(
         private set
 
     // Create plan form (in-memory only).
+    var createMonitor by mutableStateOf(false)
+    var monitorUrl by mutableStateOf("")
+    var monitorReview by mutableStateOf<TaskPlanInput?>(null)
+        private set
     var createBotId by mutableStateOf("")
     var createKind by mutableStateOf(PlanKind.REMINDER)
     var createFrequency by mutableStateOf(PlanFrequency.ONCE)
@@ -201,6 +212,9 @@ internal class TaskSchedulesState(
         createBusy = false
         createError = null
         createContent = ""
+        monitorUrl = ""
+        createMonitor = false
+        monitorReview = null
     }
 
     /** Invalidates every in-flight plan/history request for a fresh page instance. */
@@ -217,6 +231,7 @@ internal class TaskSchedulesState(
 
     fun setSessionContext(sessionId: String?) {
         if (sessionContextId == sessionId && !legacyOnly) return
+        monitorReview = null
         sessionContextId = sessionId
         legacyOnly = false
         scopeGeneration++
@@ -285,6 +300,9 @@ internal class TaskSchedulesState(
         createKind = PlanKind.REMINDER
         createFrequency = PlanFrequency.ONCE
         createContent = ""
+        monitorUrl = ""
+        createMonitor = false
+        monitorReview = null
         createTimeZone = zoneId
         createOnceDate = PlanDateFormatter.format(suggested)
         createOnceTime = PlanTimeFormatter.format(suggested)
@@ -493,6 +511,34 @@ internal class TaskSchedulesState(
         }
     }
 
+    fun dismissReview() { monitorReview = null }
+
+    fun reviewMonitor() {
+        monitorReview = null
+        val url = monitorUrl.trim()
+        val time = createWeeklyTime.trim()
+        val zone = createTimeZone.trim()
+        createError = when {
+            !createMonitor || sessionContextId == null || legacyOnly || createBotId != selectedBotId ->
+                "请从目标对话的「计划与网页监控」进入。"
+            !PlanWallTimePattern.matches(time) || !isValidIanaTimeZone(zone) -> "请核对每天执行的时间和时区。"
+            createContent.isBlank() || createContent.codePointCount(0, createContent.length) > 300 ->
+                "请填写 1–300 字的变化分析范围。"
+            !runCatching {
+                val uri = java.net.URI(url)
+                url.length <= 2048 && uri.scheme == "https" && uri.host != null && uri.userInfo == null &&
+                    uri.fragment == null && uri.port in setOf(-1, 443)
+            }.getOrDefault(false) -> "请填写不含账号、口令或片段的公开 HTTPS 地址。"
+            else -> null
+        }
+        if (createError == null) {
+            monitorReview = TaskPlanInput(
+                newId(), createBotId, createContent.trim(), "web_monitor", "daily", zone,
+                localTime = time, sessionId = sessionContextId, targetUrl = url,
+            )
+        }
+    }
+
     /**
      * Submits a new scheduled plan with client-generated ID idempotency.
      * Never auto-replays on network or storage uncertainty; retains `pendingCreate` so an explicit
@@ -500,14 +546,19 @@ internal class TaskSchedulesState(
      */
     suspend fun submitCreate(): Boolean {
         if (!familyAccountEnabled || createBusy) return false
-        val input = pendingCreate ?: run {
+        val input = pendingCreate ?: (if (createMonitor) monitorReview ?: return false else run {
             val (validated, validationError) = buildValidatedPlanInput()
             if (validated == null) {
                 createError = validationError
                 return false
             }
             validated
+        })
+        if (input.kind == "web_monitor" && (input.sessionId != sessionContextId || input.botId != selectedBotId || legacyOnly)) {
+            createError = "请回到原对话核对监控计划。"
+            return false
         }
+        monitorReview = null
         val gen = generation
         val tok = activeToken
         pendingCreate = input
@@ -521,11 +572,13 @@ internal class TaskSchedulesState(
             pendingCreate = null
             createContent = ""
             createError = null
-            if (selectedBotId == created.input.botId) {
-                plans = listOf(created) + plans.filterNot { it.input.id == created.input.id }
+            if (selectedBotId == created.input.botId && matchesPlanScope(created, created.input.botId)) {
+                plans = listOf(created) + plans.filterNot { it.input == created.input }
                 loaded = true
             }
-            notice = if (created.input.kind == PlanKind.AI_TASK.wire) {
+            notice = if (created.input.kind == "web_monitor") {
+                "已创建每日网页监控，首次成功读取时建立基线。"
+            } else if (created.input.kind == PlanKind.AI_TASK.wire) {
                 "已创建 AI 定时任务计划。"
             } else {
                 "已创建普通提醒计划（不调用模型）。"
@@ -577,10 +630,10 @@ internal class TaskSchedulesState(
         error = null
         notice = null
         return try {
-            val updated = setPlanPaused(tok, plan.input.botId, plan.input.id, paused)
+            val updated = setPlanPaused(tok, plan.input.botId, plan.input.id, paused, plan.input.sessionId)
             currentCoroutineContext().ensureActive()
             if (gen != generation || scope != scopeGeneration) return false
-            plans = plans.map { if (it.input.id == updated.input.id) updated else it }
+            plans = plans.map { if (it.input == plan.input) updated else it }
             notice = if (paused) "已暂停该定时计划。" else "已恢复该定时计划。"
             true
         } catch (cancelled: CancellationException) {
@@ -589,7 +642,7 @@ internal class TaskSchedulesState(
             currentCoroutineContext().ensureActive()
             handleFailure(gen, scope, tok, failure) { msg ->
                 if (failure.code == "plan_finished" || failure.code == "plan_not_found") {
-                    plans = plans.filterNot { it.input.id == plan.input.id }
+                    plans = plans.filterNot { it.input == plan.input }
                 }
                 error = msg
             }
@@ -616,10 +669,10 @@ internal class TaskSchedulesState(
         error = null
         notice = null
         return try {
-            deletePlan(tok, plan.input.botId, plan.input.id)
+            deletePlan(tok, plan.input.botId, plan.input.id, plan.input.sessionId)
             currentCoroutineContext().ensureActive()
             if (gen != generation || scope != scopeGeneration) return false
-            plans = plans.filterNot { it.input.id == plan.input.id }
+            plans = plans.filterNot { it.input == plan.input }
             notice = "已删除该定时计划。"
             true
         } catch (cancelled: CancellationException) {
@@ -628,7 +681,7 @@ internal class TaskSchedulesState(
             currentCoroutineContext().ensureActive()
             handleFailure(gen, scope, tok, failure) { msg ->
                 if (failure.code == "plan_not_found") {
-                    plans = plans.filterNot { it.input.id == plan.input.id }
+                    plans = plans.filterNot { it.input == plan.input }
                 }
                 error = msg
             }
@@ -665,6 +718,9 @@ internal class TaskSchedulesState(
 
 private fun TaskException.scheduleUserMessage(): String = when (code) {
     "unauthorized" -> "登录已失效，请重新登录。"
+    "browser_disabled" -> "服务端浏览器未启用。"
+    "browser_not_authorized" -> "该角色没有浏览器授权，请核对后重新创建。"
+    "browser_url_not_allowed" -> "网址不在允许范围内，或包含敏感参数。"
     "invalid_plan" -> "定时计划参数无效，请核对时间、时区或内容。"
     "invalid_cursor" -> "历史分页游标无效，请重新展开刷新。"
     "plan_limit" -> "当前角色在用计划已达 100 条上限，请删除或等待部分计划结束后再新建。"

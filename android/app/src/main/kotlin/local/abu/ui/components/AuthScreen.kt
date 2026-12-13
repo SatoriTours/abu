@@ -16,6 +16,10 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -41,6 +45,7 @@ import local.abu.data.BotAvatar as AvatarPreset
 import local.abu.ui.model.AuthController
 import local.abu.ui.model.AuthTab
 import local.abu.ui.model.HealthCheckState
+import local.abu.ui.model.SavedConnection
 import local.abu.ui.model.SessionPhase
 import local.abu.ui.theme.LocalAbuDark
 import local.abu.ui.theme.ThemeMode
@@ -51,6 +56,7 @@ internal fun AuthGateScreen(
     auth: AuthController,
     theme: ThemePreference,
     onSubmitAuth: () -> Unit,
+    onReturnSaved: (SavedConnection) -> Unit,
     onCheckHealth: () -> Unit,
     onApplyDevToken: () -> Unit,
     onRetryRestore: () -> Unit,
@@ -72,6 +78,7 @@ internal fun AuthGateScreen(
             auth = auth,
             theme = theme,
             onSubmitAuth = onSubmitAuth,
+            onReturnSaved = onReturnSaved,
             onCheckHealth = onCheckHealth,
             onApplyDevToken = onApplyDevToken,
         )
@@ -165,6 +172,7 @@ private fun AuthEntryScreen(
     auth: AuthController,
     theme: ThemePreference,
     onSubmitAuth: () -> Unit,
+    onReturnSaved: (SavedConnection) -> Unit,
     onCheckHealth: () -> Unit,
     onApplyDevToken: () -> Unit,
 ) {
@@ -173,6 +181,19 @@ private fun AuthEntryScreen(
     val keyboard = LocalSoftwareKeyboardController.current
     val scrollState = rememberScrollState()
     val imeVisible = WindowInsets.ime.getBottom(LocalDensity.current) > 0
+
+    val saved = auth.returnConnections
+    var returning by remember { mutableStateOf(false) }
+
+    fun submitForm() {
+        keyboard?.hide()
+        returning = false
+        onSubmitAuth()
+    }
+    fun applyDeveloperLogin() {
+        returning = false
+        onApplyDevToken()
+    }
 
     val isRegister = auth.authTab == AuthTab.REGISTER
     val submitEnabled = !auth.busy &&
@@ -200,10 +221,7 @@ private fun AuthEntryScreen(
     @Composable
     fun AuthPrimaryButton() {
         Button(
-            onClick = {
-                keyboard?.hide()
-                onSubmitAuth()
-            },
+            onClick = ::submitForm,
             enabled = submitEnabled,
             shape = RoundedCornerShape(14.dp),
             modifier = Modifier
@@ -435,8 +453,51 @@ private fun AuthEntryScreen(
                         keyboardActions = KeyboardActions(
                             onNext = { focusManager.moveFocus(FocusDirection.Down) },
                         ),
+                        labelTrailing = {
+                            if (!isRegister && saved.isNotEmpty()) {
+                                var expanded by remember { mutableStateOf(false) }
+                                Box {
+                                    Text(
+                                        text = "已存账号",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        fontWeight = FontWeight.Medium,
+                                        color = if (!auth.busy) colors.primary else colors.onSurfaceVariant.copy(alpha = 0.5f),
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(8.dp))
+                                            .clickable(enabled = !auth.busy, role = Role.Button) {
+                                                focusManager.clearFocus()
+                                                keyboard?.hide()
+                                                expanded = true
+                                            }
+                                            .padding(horizontal = 6.dp, vertical = 2.dp),
+                                    )
+                                    DropdownMenu(
+                                        expanded = expanded,
+                                        onDismissRequest = { expanded = false },
+                                    ) {
+                                        saved.forEach { entry ->
+                                            DropdownMenuItem(
+                                                text = {
+                                                    Column {
+                                                        Text(entry.displayName)
+                                                        Text(entry.origin, style = MaterialTheme.typography.bodySmall)
+                                                    }
+                                                },
+                                                enabled = !auth.busy,
+                                                onClick = {
+                                                    expanded = false
+                                                    returning = true
+                                                    onReturnSaved(entry)
+                                                },
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        },
                         modifier = Modifier.fillMaxWidth(),
                     )
+                    if (returning && saved.isNotEmpty()) auth.authError?.let { AuthErrorBanner(it) }
 
                     AbuTextField(
                         value = auth.passwordInput,
@@ -455,7 +516,7 @@ private fun AuthEntryScreen(
                             onNext = { focusManager.moveFocus(FocusDirection.Down) },
                             onDone = {
                                 keyboard?.hide()
-                                if (submitEnabled) onSubmitAuth()
+                                if (submitEnabled) submitForm()
                             },
                         ),
                         modifier = Modifier.fillMaxWidth(),
@@ -478,7 +539,7 @@ private fun AuthEntryScreen(
                             keyboardActions = KeyboardActions(
                                 onDone = {
                                     keyboard?.hide()
-                                    if (submitEnabled) onSubmitAuth()
+                                    if (submitEnabled) submitForm()
                                 },
                             ),
                             modifier = Modifier.fillMaxWidth(),
@@ -486,7 +547,7 @@ private fun AuthEntryScreen(
                     }
 
                     if (!imeVisible) {
-                        auth.authError?.let { errorMessage ->
+                        if (!returning || saved.isEmpty()) auth.authError?.let { errorMessage ->
                             AuthErrorBanner(errorMessage)
                         }
                         AuthPrimaryButton()
@@ -546,7 +607,7 @@ private fun AuthEntryScreen(
                                 keyboardActions = KeyboardActions(
                                     onDone = {
                                         keyboard?.hide()
-                                        if (auth.devTokenInput.trim().length >= 32) onApplyDevToken()
+                                        if (auth.devTokenInput.trim().length >= 32) applyDeveloperLogin()
                                     },
                                 ),
                                 modifier = Modifier.fillMaxWidth(),
@@ -554,7 +615,7 @@ private fun AuthEntryScreen(
                             FilledTonalButton(
                                 onClick = {
                                     keyboard?.hide()
-                                    onApplyDevToken()
+                                    applyDeveloperLogin()
                                 },
                                 enabled = !auth.busy &&
                                     auth.serverUrlInput.isNotBlank() &&
@@ -589,7 +650,7 @@ private fun AuthEntryScreen(
                     .padding(horizontal = 20.dp, vertical = 10.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                auth.authError?.let { errorMessage ->
+                if (!returning || saved.isEmpty()) auth.authError?.let { errorMessage ->
                     AuthErrorBanner(errorMessage)
                 }
                 AuthPrimaryButton()

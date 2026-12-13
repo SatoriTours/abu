@@ -67,6 +67,41 @@ class TaskSchedulesStateTest {
     )
 
     @Test
+    fun webMonitorRequiresConversationAndReviewedTarget() = runTest {
+        var sent: TaskPlanInput? = null
+        val state = TaskSchedulesState(
+            listPlans = { _, _ -> emptyList() },
+            loadHistory = { _, _, _ -> TaskPlanHistory(emptyList(), null) },
+            createPlan = { _, input ->
+                sent = input
+                TaskPlan(input, "active", "2027-01-01T08:00:00Z", null, null, null)
+            },
+            setPlanPaused = { _, _, _, _, _ -> error("unused") },
+            deletePlan = { _, _, _, _ -> error("unused") },
+        )
+        state.setSession("https://home.example.com", "alice", "tok", AuthMode.ACCOUNT)
+        state.selectBot("abu")
+        state.prepareCreateForm("abu")
+        state.createMonitor = true
+        state.createContent = "价格"
+        state.monitorUrl = "https://example.com/news"
+        state.reviewMonitor()
+        assertNull(state.monitorReview)
+        state.setSessionContext("s1")
+        assertFalse(state.submitCreate())
+        state.reviewMonitor()
+        assertNotNull(state.monitorReview)
+        state.setSessionContext("s2")
+        assertFalse(state.submitCreate())
+        assertNull(sent)
+        state.reviewMonitor()
+        assertTrue(state.submitCreate())
+        assertEquals("s2", sent?.sessionId)
+        assertEquals("daily", sent?.frequency)
+        assertEquals("https://example.com/news", sent?.targetUrl)
+    }
+
+    @Test
     fun latePlanResponseFromPreviousConversationCannotFillNewPage() = runTest {
         val aGate = CompletableDeferred<List<TaskPlan>>()
         val bGate = CompletableDeferred<List<TaskPlan>>()
@@ -74,8 +109,8 @@ class TaskSchedulesStateTest {
             listPlans = { _, _ -> error("unscoped loader must not run") },
             loadHistory = { _, _, _ -> TaskPlanHistory(emptyList(), null) },
             createPlan = { _, _ -> error("unused") },
-            setPlanPaused = { _, _, _, _ -> error("unused") },
-            deletePlan = { _, _, _ -> error("unused") },
+            setPlanPaused = { _, _, _, _, _ -> error("unused") },
+            deletePlan = { _, _, _, _ -> error("unused") },
             listPlansScoped = { _, _, session, legacy ->
                 if (legacy) emptyList()
                 else if (session == "s1") aGate.await() else bGate.await()
@@ -109,8 +144,8 @@ class TaskSchedulesStateTest {
                 captured = input
                 TaskPlan(input, "active", "2026-12-03T01:30:00Z", null, null, null)
             },
-            setPlanPaused = { _, _, _, _ -> error("unused") },
-            deletePlan = { _, _, _ -> error("unused") },
+            setPlanPaused = { _, _, _, _, _ -> error("unused") },
+            deletePlan = { _, _, _, _ -> error("unused") },
             clock = { fixedNow },
             newId = { "plan-1" },
         )
@@ -132,8 +167,8 @@ class TaskSchedulesStateTest {
             listPlans = { _, _ -> calls++; emptyList() },
             loadHistory = { _, _, _ -> calls++; TaskPlanHistory(emptyList(), null) },
             createPlan = { _, input -> calls++; samplePlan(input.id, input.botId) },
-            setPlanPaused = { _, botId, id, _ -> calls++; samplePlan(id, botId, status = "paused") },
-            deletePlan = { _, _, _ -> calls++ },
+            setPlanPaused = { _, botId, id, _, _ -> calls++; samplePlan(id, botId, status = "paused") },
+            deletePlan = { _, _, _, _ -> calls++ },
             clock = { fixedNow },
         )
 
@@ -165,8 +200,8 @@ class TaskSchedulesStateTest {
                 if (failNetwork) throw TaskException("connection_failed")
                 TaskPlan(input, "active", "2026-12-03T01:30:00Z", null, null, null)
             },
-            setPlanPaused = { _, _, _, _ -> error("unused") },
-            deletePlan = { _, _, _ -> error("unused") },
+            setPlanPaused = { _, _, _, _, _ -> error("unused") },
+            deletePlan = { _, _, _, _ -> error("unused") },
             newId = { "plan-${++idCounter}" },
             clock = { fixedNow },
         )
@@ -261,8 +296,8 @@ class TaskSchedulesStateTest {
                 }
             },
             createPlan = { _, input -> samplePlan(input.id, input.botId) },
-            setPlanPaused = { _, _, _, _ -> error("unused") },
-            deletePlan = { _, _, _ -> error("unused") },
+            setPlanPaused = { _, _, _, _, _ -> error("unused") },
+            deletePlan = { _, _, _, _ -> error("unused") },
             clock = { fixedNow },
         )
         state.setSession("https://home.example.com", "alice", "tok_alice_0123456789abcdef", AuthMode.ACCOUNT)
@@ -306,8 +341,8 @@ class TaskSchedulesStateTest {
             listPlans = { _, _ -> listGate.await() },
             loadHistory = { _, _, _ -> historyGate.await() },
             createPlan = { _, input -> samplePlan(input.id, input.botId) },
-            setPlanPaused = { _, _, _, _ -> error("unused") },
-            deletePlan = { _, _, _ -> error("unused") },
+            setPlanPaused = { _, _, _, _, _ -> error("unused") },
+            deletePlan = { _, _, _, _ -> error("unused") },
             clock = { fixedNow },
         )
         state.setSession("https://home.example.com", "alice", "tok_alice_0123456789abcdef", AuthMode.ACCOUNT)

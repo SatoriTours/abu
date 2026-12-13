@@ -11,7 +11,7 @@ internal interface PreviewSessionPort {
     fun info(botId: String, sessionId: String): ChatSessionInfo?
     fun hasMessages(botId: String, sessionId: String): Boolean
     fun historyLoaded(botId: String, sessionId: String): Boolean
-    suspend fun loadHistory(botId: String, sessionId: String)
+    suspend fun loadHistory(botId: String, sessionId: String, isCurrent: () -> Boolean)
     /** Whole-directory replace; only for a validated listSessions response. */
     fun replaceSessions(botId: String, sessions: List<ChatSessionInfo>)
     /** Single-session model snapshot update; never replaces the directory. */
@@ -103,7 +103,7 @@ internal class PreviewTargetCoordinator(
                 token() == capturedToken && identityEpoch() == capturedEpoch
 
         if (!current()) return PreviewPrepareResult.Stale
-        suspend fun loadHistory() = sessions.loadHistory(targetBot, targetSession)
+        suspend fun loadHistory() = sessions.loadHistory(targetBot, targetSession, ::current)
         suspend fun writeSnapshot(source: String, modelId: String) {
             try {
                 val updated = chat.setSessionModel(capturedToken, targetSession, source, modelId, targetBot)

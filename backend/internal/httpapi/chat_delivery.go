@@ -23,6 +23,24 @@ const deliveryPrompt = "定时任务执行结果"
 // message id is derived from the task id, so a repeated completion or recovery never duplicates
 // the turn, and a non-existent session/role is reported instead of being attached elsewhere.
 func (s *chatStore) DeliverTaskResult(botID, sessionID, taskID, content string) error {
+	return s.deliverTaskResult(botID, sessionID, taskID, content, "")
+}
+
+func (s *chatStore) sessionBirth(bot, session string) string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.sessionBirthLocked(bot, session)
+}
+func (s *chatStore) sessionBirthLocked(bot, session string) string {
+	if session == defaultSessionID {
+		return defaultSessionID
+	}
+	if i := s.findSessionLocked(bot, session); i >= 0 {
+		return s.sessions[i].CreatedAt
+	}
+	return ""
+}
+func (s *chatStore) deliverTaskResult(botID, sessionID, taskID, content, birth string) error {
 	if !taskIDPattern.MatchString(botID) || !taskIDPattern.MatchString(sessionID) ||
 		!taskIDPattern.MatchString(taskID) || !validReplyText(content) {
 		return permanentDelivery("invalid_delivery")
@@ -32,7 +50,7 @@ func (s *chatStore) DeliverTaskResult(botID, sessionID, taskID, content string) 
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if !s.hasSessionLocked(botID, sessionID) {
+	if !s.hasSessionLocked(botID, sessionID) || birth != "" && birth != s.sessionBirthLocked(botID, sessionID) {
 		return permanentDelivery("unknown_session")
 	}
 	messageID := "task-" + taskID
@@ -48,7 +66,7 @@ func (s *chatStore) DeliverTaskResult(botID, sessionID, taskID, content string) 
 	}
 	now := nowStamp()
 	message := Message{
-		ID: messageID, BotID: botID, SessionID: sessionID, Content: deliveryPrompt,
+		UsesSource: birth != "", ID: messageID, BotID: botID, SessionID: sessionID, Content: deliveryPrompt,
 		Reply: content, ReplyStatus: "completed", CreatedAt: now, TaskDeliveryID: taskID,
 	}
 	if err := s.writeTurn(botID, sessionID, now, func(tx *sql.Tx) error {

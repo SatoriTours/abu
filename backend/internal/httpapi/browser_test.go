@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"html"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -162,7 +163,7 @@ func (f *fakeBrowserRuntime) CurrentURL(context.Context) (string, error) {
 	return f.url, nil
 }
 
-func (f *fakeBrowserRuntime) GetHTML(context.Context, string) (string, error) {
+func (f *fakeBrowserRuntime) GetHTML(_ context.Context, selector string) (string, error) {
 	f.mu.Lock()
 	gate := f.htmlGate
 	f.mu.Unlock()
@@ -171,6 +172,9 @@ func (f *fakeBrowserRuntime) GetHTML(context.Context, string) (string, error) {
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if selector == "body" {
+		return "<p>" + html.EscapeString(f.text) + "</p>", nil
+	}
 	return f.html, nil
 }
 
@@ -400,12 +404,19 @@ func newFakeBrowser(t *testing.T, provider model.Completer) (*Browser, *fakeBrow
 	}
 	cfg := fakeBrowserConfig()
 	b := newBrowser(dir, "", bots, provider, cfg, false)
+	b.publicHTTP = dynamicFixture
 	if b.disabledReason != "" {
 		t.Fatalf("browser unexpectedly disabled: %s", b.disabledReason)
 	}
 	runtimes := &fakeBrowserRuntimes{runtimes: map[string]*fakeBrowserRuntime{}}
 	b.setRuntimeFactoryForTest(func(identityID, sessionName, profileDir, homeDir, tmpDir, keyHex, proxyURL, policyPath string) (browserRuntime, error) {
-		return runtimes.get(identityID), nil
+		runtime := runtimes.get(identityID)
+		if strings.HasPrefix(identityID, "read-") {
+			runtime.mu.Lock()
+			runtime.snapshot = runtime.text
+			runtime.mu.Unlock()
+		}
+		return runtime, nil
 	})
 	runner := &fakeBrowserRunner{}
 	b.setRunnerForTest(runner)

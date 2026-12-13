@@ -104,7 +104,7 @@ internal fun ChatDetailScreen(
     onEditBot: () -> Unit = {},
     onRefreshBots: suspend () -> Unit = {},
     onOpenTasksForBot: (String) -> Unit = {},
-    onOpenBrowser: () -> Unit = {},
+    onOpenBrowser: (ChatMessage?) -> Unit = {},
     onPlanChanged: () -> Unit = {},
     onOpenMaterialUri: (Uri, String?) -> Unit = { _, _ -> },
     onUnauthorized: () -> Unit = {},
@@ -120,6 +120,7 @@ internal fun ChatDetailScreen(
     val context = LocalContext.current
     val keyboard = LocalSoftwareKeyboardController.current
     var refresh by remember { mutableIntStateOf(0) }
+    var historyRetry by remember { mutableIntStateOf(0) }
     var menuOpen by remember { mutableStateOf(false) }
     var composerMenuOpen by remember { mutableStateOf(false) }
     var pendingPickerMimeHint by remember { mutableStateOf<String?>(null) }
@@ -277,17 +278,17 @@ internal fun ChatDetailScreen(
     }
 
     suspend fun refreshVisibleHistory() {
-        state.refreshHistory(onUnauthorized = onUnauthorized) {
+        state.refreshHistory(onUnauthorized = onUnauthorized, isStillCurrent = ::isCurrentConversation) {
             client.loadHistory(token, state.botId, sessionId = state.sessionId, limit = CHAT_PAGE_LIMIT)
         }
-        if (!isCurrentConversation()) return
+        if (!isCurrentConversation() || state.historyError != null) return
         state.messages.lastOrNull { it.taskDeliveryId.isNotEmpty() }?.let { delivery ->
             reminders.reconcileDelivery(token, bot.id, state.sessionId, delivery, scheduleClient)
         }
     }
 
-    LaunchedEffect(state, token, refresh, refreshSignal) {
-        if (token.isBlank() || state.busy) return@LaunchedEffect
+    LaunchedEffect(state, token, refresh, refreshSignal, historyRetry) {
+        if (token.isBlank()) return@LaunchedEffect
         refreshVisibleHistory()
     }
 
@@ -314,11 +315,12 @@ internal fun ChatDetailScreen(
     // Foreground-only reconciliation for late scheduled results. No background service: the loop
     // runs only while this conversation is visible and paused work resumes on the next tick.
     val lifecycleOwner = LocalLifecycleOwner.current
-    LaunchedEffect(state, token) {
+    val remote = state.remoteReply
+    LaunchedEffect(state, token, remote?.id, remote?.runId) {
         while (true) {
-            delay(15_000)
+            delay(if (remote != null) 1_500L else 15_000L)
             if (!lifecycleOwner.lifecycle.currentState.isAtLeast(State.RESUMED)) continue
-            if (token.isBlank() || state.busy || state.replyActivity != null) continue
+            if (token.isBlank() || state.busy || state.replyActivity != null || state.historyError != null) continue
             refreshVisibleHistory()
         }
     }
@@ -347,8 +349,8 @@ internal fun ChatDetailScreen(
     }
 
     fun stopReply() {
-        val activeId = state.replyActivity ?: return
-        val runId = state.activeReplyRunId ?: return
+        val activeId = state.replyActivity ?: remote?.id ?: return
+        val runId = state.activeReplyRunId ?: remote?.runId
         if (state.stopping || token.isBlank()) return
         state.stopping = true
         scope.launch {
@@ -361,7 +363,13 @@ internal fun ChatDetailScreen(
             } catch (_: Exception) {
                 false
             }
-            if (!cancelledRemotely) {
+            if (runId == null || state.activeReplyRunId != runId) {
+                state.stopping = false
+                if (isCurrentConversation()) refreshVisibleHistory()
+                if (!cancelledRemotely && state.remoteReply?.id == activeId) {
+                    state.error = "未确认停止，仍在同步服务端进度。"
+                }
+            } else if (!cancelledRemotely) {
                 // Network dropped, timed out, or server no longer active: abort only this exact run.
                 state.cancelReplyJobIfMatching(runId)
             } else {
@@ -396,7 +404,7 @@ internal fun ChatDetailScreen(
         val capturedState = state
         val capturedSession = capturedState.sessionId
         val seed = sessionModelSeed()
-        suspend fun loadHistory() = capturedState.refreshHistory(onUnauthorized = onUnauthorized) {
+        suspend fun loadHistory() = capturedState.refreshHistory(onUnauthorized = onUnauthorized, isStillCurrent = ::isCurrentConversation) {
             client.loadHistory(capturedToken, bot.id, sessionId = capturedSession, limit = CHAT_PAGE_LIMIT)
         }
         suspend fun writeSnapshot(source: String, modelId: String) {
@@ -446,6 +454,8 @@ internal fun ChatDetailScreen(
             memoryPage = MemoryPage.Choose
             return
         }
+        val lookup = state.autoLookup && !retryOriginal && !state.isReminderSend &&
+            state.quotedMessage == null && classifyMemoryCommand(state.draft) == MemoryCommandKind.NONE
         scope.launch {
             var replyStarted = false
             try {
@@ -471,7 +481,7 @@ internal fun ChatDetailScreen(
                     },
                     startReply = { id ->
                         replyStarted = true
-                        requestReply(id, false)
+                        state.requestReply(client, token, id, retry = false, lookup = lookup)
                     },
                     loadReplyHistory = {
                         client.loadHistory(token, state.botId, sessionId = state.sessionId, limit = CHAT_PAGE_LIMIT)
@@ -519,13 +529,39 @@ internal fun ChatDetailScreen(
         }
     }
 
-    fun retryReply(msg: ChatMessage, regenerate: Boolean = false) {
+    fun handleLookup(msg: ChatMessage, ticket: local.abu.data.LookupHandoff, cancel: Boolean) {
         if (state.busy || token.isBlank()) return
         state.busy = true
         state.error = null
         scope.launch {
             try {
-                requestReply(msg.id, retry = !regenerate && msg.replyStatus.isNotEmpty(), regenerate = regenerate)
+                val updated = client.handoff(token, bot.id, state.sessionId, msg.id, ticket.id, cancel)
+                if (state.messages.lastOrNull() != msg) return@launch
+                state.update(updated)
+                if (!cancel) onOpenBrowser(updated)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                if (!reportIfUnauthorized(e)) {
+                    state.error = (e as? ChatException)?.message ?: "未能确认接管状态，请刷新会话"
+                    refreshAfterError()
+                }
+            } finally {
+                state.busy = false
+            }
+        }
+    }
+
+    fun retryReply(msg: ChatMessage, regenerate: Boolean = false, resume: String? = null) {
+        if (state.busy || token.isBlank()) return
+        state.busy = true
+        state.error = null
+        scope.launch {
+            try {
+                state.requestReply(
+                    client, token, msg.id, retry = !regenerate && msg.replyStatus.isNotEmpty(),
+                    regenerate = regenerate, lookup = resume != null, resumeLookup = resume,
+                )
             } catch (e: CancellationException) {
                 if (scope.isActive) {
                     scope.launch { refreshAfterError() }
@@ -824,8 +860,8 @@ internal fun ChatDetailScreen(
     val subtitle = remember(bot.instructions) {
         bot.instructions.trim().lineSequence().firstOrNull()?.takeIf { it.isNotBlank() } ?: "你的日常小搭子"
     }
-    val canMutateHistory = token.isNotBlank() && !state.busy && state.replyActivity == null
-    val isStreaming = state.replyActivity != null
+    val isStreaming = state.replyActivity != null || remote != null
+    val canMutateHistory = token.isNotBlank() && !state.busy && !isStreaming
 
     Column(Modifier.fillMaxSize().background(colors.background).imePadding()) {
         Row(
@@ -840,7 +876,7 @@ internal fun ChatDetailScreen(
             }
             BotAvatar(
                 size = 40.dp, avatar = bot.avatar, animate = true,
-                working = isStreaming || state.messages.lastOrNull()?.replyStatus == "running",
+                working = isStreaming,
                 completed = state.justCompletedReply,
             )
             Column(
@@ -1219,6 +1255,33 @@ internal fun ChatDetailScreen(
                         )
                     }
 
+                    val steps = if (state.replyActivity == msg.id) state.streamingLookup else msg.lookup
+                    if (steps.isNotEmpty()) LookupTrail(steps)
+                    val ticket = steps.lastOrNull()?.handoff
+                    if (ticket != null && index == state.messages.lastIndex && msg.replyStatus == "completed" &&
+                        state.replyActivity == null
+                    ) {
+                        Text("需人工处理 · ${ticket.url}", style = MaterialTheme.typography.bodySmall)
+                        Text(
+                            "请核对网址后在专属浏览器手动操作。返回后只能匿名复查公开内容，不会使用你的登录状态。",
+                            style = MaterialTheme.typography.bodySmall,
+                        )
+                        Row {
+                            TextButton(enabled = !state.busy, onClick = { handleLookup(msg, ticket, false) }) {
+                                Text("人工接管")
+                            }
+                            TextButton(enabled = !state.busy, onClick = { handleLookup(msg, ticket, true) }) {
+                                Text("取消接管")
+                            }
+                        }
+                        if (ticket.opened) {
+                            OutlinedButton(
+                                enabled = !state.busy,
+                                onClick = { retryReply(msg, regenerate = true, resume = ticket.id) },
+                            ) { Text("已处理，确认匿名重试") }
+                        }
+                    }
+
                     when {
                         state.replyActivity == msg.id -> {
                             ReplyHeading(bot, badge = if (state.stopping) "正在停止…" else "生成中…")
@@ -1238,9 +1301,9 @@ internal fun ChatDetailScreen(
                         }
 
                         msg.replyStatus == "running" -> {
-                            ReplyHeading(bot, badge = "生成中…")
+                            ReplyHeading(bot, badge = if (state.stopping) "正在停止…" else "正在同步…")
                             Text(
-                                "${bot.name}正在生成回复…",
+                                msg.reply.ifBlank { "${bot.name}正在生成回复…" },
                                 color = colors.onSurfaceVariant,
                                 style = MaterialTheme.typography.bodyMedium,
                             )
@@ -1456,8 +1519,20 @@ internal fun ChatDetailScreen(
             if (state.modelKnownUnavailable) {
                 item { Text("后台未配置模型。可以保存文字，暂不生成回复。", color = colors.onSurfaceVariant) }
             }
-            state.error?.let { message ->
+            if (state.historyError == null) state.error?.let { message ->
                 item { Text(message, color = colors.error, style = MaterialTheme.typography.bodyMedium) }
+            }
+        }
+        state.historyError?.let { message ->
+            Row(
+                Modifier.fillMaxWidth().padding(horizontal = 16.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(message, Modifier.weight(1f), color = colors.error, style = MaterialTheme.typography.bodySmall)
+                TextButton(
+                    onClick = { historyRetry++ },
+                    enabled = !state.busy && !state.loadingOlder && state.replyActivity == null,
+                ) { Text("重试读取") }
             }
         }
 
@@ -1578,6 +1653,30 @@ internal fun ChatDetailScreen(
             }
         }
 
+        val allowLookup = !state.isReminderSend && state.quotedMessage == null &&
+            classifyMemoryCommand(state.draft) == MemoryCommandKind.NONE
+        Row(
+            Modifier.fillMaxWidth().padding(horizontal = 14.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            FilterChip(
+                selected = state.autoLookup && allowLookup,
+                onClick = { state.autoLookup = !state.autoLookup },
+                enabled = allowLookup && !isStreaming && !state.busy,
+                label = { Text("自动查询 · " + if (state.autoLookup && allowLookup) "开" else "关") },
+            )
+            if (familyAccountEnabled) {
+                TextButton(onClick = { keyboard?.hide(); onOpenTasksForBot(bot.id) }) { Text("计划与网页监控") }
+            }
+        }
+        if (state.autoLookup && allowLookup) {
+            Text(
+                "普通消息可查本角色历史，或搜索并匿名读网页、浏览支持的列表和详情。可能多次调用模型，不自动交易。",
+                Modifier.padding(horizontal = 18.dp), style = MaterialTheme.typography.labelSmall, color = colors.onSurfaceVariant,
+            )
+        }
+
         val draftCodePoints = state.draft.codePointCount(0, state.draft.length)
         val draftError = remember(state.draft) { newChatTextError(state.draft) }
         if ((draftError != null && state.draft.isNotEmpty()) || draftCodePoints > 3600) {
@@ -1590,7 +1689,7 @@ internal fun ChatDetailScreen(
         }
 
         val canSend = token.isNotBlank() && state.pending == null && !state.pendingStorageUnavailable &&
-            !state.loadingOlder && !state.busy && draftError == null
+            !state.loadingOlder && !state.busy && !isStreaming && draftError == null
         val composerShape = RoundedCornerShape(26.dp)
         Row(
             Modifier
@@ -1662,7 +1761,7 @@ internal fun ChatDetailScreen(
                         text = { Text("浏览器（受控画面/读取网页）") },
                         onClick = {
                             composerMenuOpen = false
-                            onOpenBrowser()
+                            onOpenBrowser(null)
                         },
                     )
                 }
@@ -2035,6 +2134,45 @@ private fun ReplyHeading(bot: Bot, badge: String? = null) {
                 style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
+        }
+    }
+}
+
+@Composable
+private fun LookupTrail(steps: List<local.abu.data.LookupStep>) {
+    var pendingLink by remember { mutableStateOf<String?>(null) }
+    pendingLink?.let { url -> ExternalLinkDialog(url) { pendingLink = null } }
+    Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        steps.forEachIndexed { index, step ->
+            val name = when (step.tool) {
+                "history" -> "检索角色历史"
+                "read" -> "阅读网页"
+                "browse" -> "开始主动浏览"
+                "open" -> "打开页面"
+                "back" -> "返回上页"
+                else -> "搜索公开网页"
+            }
+            val result = when (step.status) {
+                "ok" -> "已获取"
+                "empty" -> "无资料"
+                "verification" -> "需要验证"
+                "manual" -> "仅可人工处理"
+                else -> "查询失败"
+            }
+            val route = when (step.route) {
+                "http" -> " · HTTP 直读"
+                "render" -> " · HTTP → Chromium 渲染"
+                "google" -> " · Google"
+                "chromium" -> " · Chromium"
+                else -> ""
+            }
+            Text("${index + 1}. $name$route · $result", style = MaterialTheme.typography.labelMedium)
+            step.sources.forEach { link ->
+                Text(
+                    link, Modifier.clickable { pendingLink = link }.padding(vertical = 6.dp),
+                    color = MaterialTheme.colorScheme.primary, style = MaterialTheme.typography.bodySmall,
+                )
+            }
         }
     }
 }

@@ -162,9 +162,23 @@ internal class AuthController(
 ) {
     val allowCleartext: Boolean get() = connection.allowCleartext
 
+    private fun canReturnTo(saved: SavedConnection): Boolean =
+        saved.isUsable && saved.authMode != AuthMode.NONE &&
+            normalizeServerBaseUrl(saved.serverUrl, allowCleartext) != null
+
+    // A saved login is a suggestion, never a replacement for an empty active credential.
+    // Resolve it only on entry/logout so recomposition cannot overwrite an edited address.
+    val returnConnections: List<SavedConnection>
+        get() = savedConnections?.connections.orEmpty()
+            .filter(::canReturnTo)
+            .sortedByDescending { it.accountKey == savedConnections?.activeKey }
+
     var phase by mutableStateOf(initialPhase())
         private set
-    var serverUrl by mutableStateOf(connection.serverUrl)
+    var serverUrl by mutableStateOf(
+        if (phase == SessionPhase.UNAUTHENTICATED) returnConnections.firstOrNull()?.serverUrl ?: connection.serverUrl
+        else connection.serverUrl,
+    )
         private set
     var token by mutableStateOf(if (phase == SessionPhase.AUTHENTICATED) connection.token else "")
         private set
@@ -178,7 +192,7 @@ internal class AuthController(
     // Form state (kept strictly in memory; passwords/invite codes are never persisted).
     var authTab by mutableStateOf(AuthTab.LOGIN)
         private set
-    var serverUrlInput by mutableStateOf(connection.serverUrl)
+    var serverUrlInput by mutableStateOf(serverUrl)
         private set
     var usernameInput by mutableStateOf(connection.username)
         private set
@@ -583,7 +597,9 @@ internal class AuthController(
         } finally {
             if (ticket == generation) {
                 savedConnections?.forget(accountKeyOf(oldUrl, username, oldMode))
-                connection.clearToken()
+                connection.clearToken(returnConnections.firstOrNull()?.serverUrl)
+                serverUrl = connection.serverUrl
+                serverUrlInput = serverUrl
                 onClearSession(oldUrl, oldToken)
                 token = ""
                 username = ""
@@ -1081,8 +1097,9 @@ internal class AuthController(
      */
     suspend fun switchToSavedAccount(saved: SavedConnection): Boolean {
         if (busy) return false
-        if (!saved.isUsable) {
-            authError = "该连接信息不完整，请重新登录"
+        fun stillSaved() = saved in savedConnections?.connections.orEmpty()
+        if (!canReturnTo(saved) || !stillSaved()) {
+            authError = "该连接不可用，请重新选择或登录"
             return false
         }
         if (saved.accountKey == accountKeyOf(serverUrl, username, authMode) &&
@@ -1130,7 +1147,7 @@ internal class AuthController(
         try {
             val identity = service.me(saved.token, saved.serverUrl)
             currentCoroutineContext().ensureActive()
-            if (ticket != generation) return false
+            if (ticket != generation || !stillSaved()) return false
             if (saved.authMode == AuthMode.ACCOUNT &&
                 normalizeAuthUsername(identity.username) != saved.username
             ) {
@@ -1171,9 +1188,13 @@ internal class AuthController(
             throw cancelled
         } catch (failure: AuthException) {
             currentCoroutineContext().ensureActive()
-            if (ticket != generation) return false
+            if (ticket != generation || !stillSaved()) return false
             if (failure.statusCode == 401 || failure.code == "unauthorized") {
                 savedConnections?.forget(saved.accountKey)
+                // Cancelling "add another" may be verifying the login still persisted for restart.
+                if (previousPhase == SessionPhase.UNAUTHENTICATED && activeSavedConnection(connection) == saved) {
+                    connection.clearToken(returnConnections.firstOrNull()?.serverUrl)
+                }
                 sessionNotice = "该连接的登录已失效，请重新登录后再切换"
             } else {
                 authError = failure.message ?: "暂时无法连接该服务器，已保留当前会话"
@@ -1182,7 +1203,7 @@ internal class AuthController(
             return false
         } catch (_: Exception) {
             currentCoroutineContext().ensureActive()
-            if (ticket != generation) return false
+            if (ticket != generation || !stillSaved()) return false
             authError = "暂时无法连接该服务器，已保留当前会话"
             phase = previousPhase
             return false
@@ -1193,7 +1214,7 @@ internal class AuthController(
 
     /** Re-enters the saved connection after cancelling "add another connection". */
     suspend fun resumeSavedConnection(): Boolean {
-        val saved = savedConnections?.active ?: return false
+        val saved = returnConnections.firstOrNull() ?: return false
         return switchToSavedAccount(saved)
     }
 

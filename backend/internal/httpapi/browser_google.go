@@ -371,13 +371,17 @@ func (b *Browser) googleAction(ctx context.Context, session *browserSession, tas
 
 // valid.
 func (b *Browser) firstGoogleExternalLink(searchURL, resultsHTML string) (string, error) {
-	base, err := url.Parse(searchURL)
-	if err != nil {
-		return "", browserFlowError{"google_layout_unrecognized"}
+	anchors, err := organicAnchors(resultsHTML)
+	if err != nil || len(anchors) == 0 {
+		return "", err
 	}
+	return googleExternalLink(searchURL, anchors[0])
+}
+
+func organicAnchors(resultsHTML string) ([]*xhtml.Node, error) {
 	document, err := xhtml.Parse(strings.NewReader(resultsHTML))
 	if err != nil {
-		return "", browserFlowError{"google_layout_unrecognized"}
+		return nil, browserFlowError{"google_layout_unrecognized"}
 	}
 	var anchors []*xhtml.Node
 	structuralAd := map[*xhtml.Node]bool{}
@@ -399,17 +403,21 @@ func (b *Browser) firstGoogleExternalLink(searchURL, resultsHTML string) (string
 	walk(document, false)
 	sponsored, err := googleSponsoredGroupAnchors(document, anchors)
 	if err != nil {
-		return "", err
+		return nil, err
 	}
-	var first *xhtml.Node
+	out := anchors[:0]
 	for _, anchor := range anchors {
 		if !structuralAd[anchor] && !sponsored[anchor] {
-			first = anchor
-			break
+			out = append(out, anchor)
 		}
 	}
-	if first == nil {
-		return "", nil
+	return out, nil
+}
+
+func googleExternalLink(searchURL string, first *xhtml.Node) (string, error) {
+	base, err := url.Parse(searchURL)
+	if err != nil {
+		return "", browserFlowError{"google_layout_unrecognized"}
 	}
 	href := ""
 	for _, attr := range first.Attr {

@@ -2,6 +2,7 @@ package httpapi
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -9,6 +10,7 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"abu.local/backend/internal/model"
@@ -40,6 +42,9 @@ func optionalRunID(fields map[string]json.RawMessage, runID string) bool {
 
 // replyPlan is the result of the shared precondition stage of both reply variants.
 type replyPlan struct {
+	autoLookup   bool
+	resume       *lookupHandoff
+	resumeTool   string
 	provider     model.Completer
 	bot          Bot
 	messageID    string
@@ -61,17 +66,19 @@ func (s *chatStore) planReply(w http.ResponseWriter, r *http.Request) (*replyPla
 		return nil, false
 	}
 	var input struct {
-		MessageID string `json:"messageId"`
-		Retry     bool   `json:"retry"`
+		MessageID  string `json:"messageId"`
+		AutoLookup bool   `json:"autoLookup"`
+		Resume     string `json:"resumeLookup"`
+		Retry      bool   `json:"retry"`
 		// Regenerate replaces a stored reply on the newest turn instead of returning it.
 		Regenerate bool   `json:"regenerate"`
 		RunID      string `json:"runId"`
 		SessionID  string `json:"sessionId"`
 	}
 	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 2048))
-	fields, valid := scopedBody(raw, []string{"messageId"}, []string{"retry", "regenerate", "runId", "sessionId"})
+	fields, valid := scopedBody(raw, []string{"messageId"}, []string{"retry", "regenerate", "runId", "sessionId", "autoLookup", "resumeLookup"})
 	if err != nil || !valid || json.Unmarshal(raw, &input) != nil || input.MessageID == "" ||
-		len(input.MessageID) > 128 || !optionalRunID(fields, input.RunID) {
+		(fields["autoLookup"] != nil && (r.URL.Path != "/api/chat/replies/stream" || string(fields["autoLookup"]) == "null")) || len(input.MessageID) > 128 || !optionalRunID(fields, input.RunID) {
 		apiError(w, 400, "invalid_reply_request")
 		return nil, false
 	}
@@ -109,11 +116,41 @@ func (s *chatStore) planReply(w http.ResponseWriter, r *http.Request) (*replyPla
 		if !ok {
 			return
 		}
-		if !input.Regenerate && message.ReplyStatus == "completed" {
+		if input.AutoLookup && !message.lookupTextAllowed() {
+			apiError(w, 400, "lookup_requires_plain_text")
+			return
+		}
+		if fields["resumeLookup"] != nil {
+			h := message.handoff(input.Resume)
+			if !input.AutoLookup || !input.Regenerate || input.RunID == "" || input.RunID == message.RunID || !h.valid(s.browser, bot.ID) || !h.Opened {
+				apiError(w, 409, "stale_lookup_handoff")
+				return
+			}
+			p.resume = h
+			last := message.Lookup[len(message.Lookup)-1]
+			p.resumeTool = last.Tool
+			if last.Status == "manual" {
+				p.resumeTool = "read"
+			}
+		}
+		if input.RunID != "" && input.RunID == message.RunID || !input.Regenerate && message.ReplyStatus == "completed" {
 			p.alreadyDone = true
 			p.message = message
 			plan = p
 			return
+		}
+		// Keep spent round IDs even when the latest round is superseded.
+		receipt := fmt.Sprintf("%x", sha256.Sum256(eventJSON([]string{input.MessageID, input.RunID})))
+		if input.RunID != "" {
+			var used bool
+			if err := s.QueryRow("SELECT EXISTS(SELECT 1 FROM records WHERE kind='reply_receipt' AND bot=? AND session=? AND id=?)", bot.ID, sessionID, receipt).Scan(&used); err != nil {
+				apiError(w, 500, "storage_failed")
+				return
+			}
+			if used {
+				apiError(w, 409, "run_already_used")
+				return
+			}
 		}
 		history, e := scopedPage[Message](s.rowStore, "message", bot.ID, sessionID, "", 20)
 		if e != nil || len(history) == 0 {
@@ -122,6 +159,10 @@ func (s *chatStore) planReply(w http.ResponseWriter, r *http.Request) (*replyPla
 		}
 		if s.generating[p.key] || history[len(history)-1].ID != input.MessageID {
 			apiError(w, 409, "reply_in_progress_or_not_latest")
+			return
+		}
+		if len(s.active) >= 8 {
+			apiError(w, http.StatusTooManyRequests, "reply_limit")
 			return
 		}
 		// Regenerate is an explicit, always allowed replacement of any stored reply on the
@@ -139,14 +180,20 @@ func (s *chatStore) planReply(w http.ResponseWriter, r *http.Request) (*replyPla
 		if !ok {
 			return
 		}
-		message.UsesSource = sensitive
+		p.autoLookup = input.AutoLookup
+		message.UsesSource = sensitive || p.autoLookup
 		next := message
 		next.ReplyStatus = "running"
-		if input.Regenerate {
-			next.Reply = ""
-		}
+		next.Reply, next.RunID, next.Lookup = "", input.RunID, nil
 		history[len(history)-1] = next
-		if e = s.writeTurn(bot.ID, sessionID, next.CreatedAt, func(tx *sql.Tx) error { return putRow(tx, "message", next) }); e != nil {
+		if e = s.writeTurn(bot.ID, sessionID, next.CreatedAt, func(tx *sql.Tx) error {
+			if input.RunID != "" {
+				if e := putRow(tx, "reply_receipt", map[string]string{"botId": bot.ID, "sessionId": sessionID, "id": receipt}); e != nil {
+					return e
+				}
+			}
+			return putRow(tx, "message", next)
+		}); e != nil {
 			apiError(w, 500, "storage_failed")
 			return
 		}
@@ -168,11 +215,23 @@ func (s *chatStore) planReply(w http.ResponseWriter, r *http.Request) (*replyPla
 				contextMessages = append(contextMessages, model.Message{Role: "assistant", Content: m.Reply})
 			}
 		}
-		ctx, cancel := context.WithTimeout(r.Context(), model.DefaultCompletionTimeout)
+		parent := r.Context()
+		timeout := model.DefaultCompletionTimeout
+		if r.URL.Path == "/api/chat/replies/stream" {
+			parent = context.Background()
+			if login, ok := r.Context().Value(replyLoginKey{}).(context.Context); ok {
+				parent = login
+			}
+			if p.autoLookup {
+				timeout = 2 * time.Minute
+				p.autoRevision = 0
+			}
+		}
+		ctx, cancel := context.WithTimeout(parent, timeout)
 		active := &activeReply{messageID: input.MessageID, runID: input.RunID, cancel: cancel}
 		s.workersDone.Add(1)
 		s.active[p.key] = active
-		p.message, p.context = message, contextMessages
+		p.message, p.context = next, contextMessages
 		p.ctx, p.cancel, p.active = ctx, cancel, active
 		plan = p
 	}); code != "" {
@@ -197,7 +256,7 @@ func (s *chatStore) settleReply(plan *replyPlan, result, partial string, callErr
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	// A cancel always wins over a result that arrived at the same moment.
-	wasCancelled := plan.active.cancelled || errors.Is(plan.ctx.Err(), context.Canceled)
+	wasCancelled := plan.active.cancelled || plan.ctx.Err() != nil
 	// Unregister before unlocking so a later cancelReply sees no active generation at all.
 	if current := s.active[plan.key]; current == plan.active {
 		delete(s.active, plan.key)
@@ -265,35 +324,107 @@ func (s *chatStore) replyStream(w http.ResponseWriter, r *http.Request) {
 		_ = writeEvent(w, "done", eventJSON(plan.message))
 		return
 	}
-	startEventStream(w)
-	var partial strings.Builder
-	var result string
-	var callErr error
-	if streamer, canStream := plan.provider.(model.StreamCompleter); canStream {
-		result, callErr = streamer.CompleteStream(plan.ctx, plan.context, func(delta string) error {
+	// Unlike a normal resumable completion, never leave a browsing task
+	// making external requests after its subscriber disconnects.
+	if plan.autoLookup {
+		defer plan.cancel()
+	}
+	// Only the subscriber touches w. A slow or disconnected reader cannot
+	// hold the model or the space worker open.
+	type frame struct {
+		name string
+		data []byte
+	}
+	events := make(chan frame, 64)
+	type terminal struct {
+		message Message
+		outcome string
+	}
+	finished := make(chan terminal, 1)
+	go func() {
+		var partial strings.Builder
+		var last time.Time
+		count := 0
+		var pending strings.Builder
+		emit := func(delta string) error {
 			if delta == "" {
 				return nil
 			}
-			if !utf8.ValidString(delta) ||
-				utf8.RuneCountInString(partial.String())+utf8.RuneCountInString(delta) > replyTextLimit {
+			count += utf8.RuneCountInString(delta)
+			if !utf8.ValidString(delta) || count > replyTextLimit {
 				return errors.New("invalid streamed delta")
 			}
 			partial.WriteString(delta)
-			return writeEvent(w, "delta", eventJSON(struct {
-				Delta string `json:"delta"`
-			}{delta}))
-		})
-	} else {
-		result, callErr = plan.provider.Complete(plan.ctx, plan.context)
-		if callErr == nil && validReplyText(result) {
-			partial.WriteString(result)
-			// A lost client is handled by the stored state, not by failing the reply.
-			_ = writeEvent(w, "delta", eventJSON(struct {
-				Delta string `json:"delta"`
-			}{result}))
+			pending.WriteString(delta)
+			// A disconnected subscriber leaves at most the bounded channel and one aggregate.
+			if len(events) < cap(events) {
+				events <- frame{"delta", eventJSON(map[string]string{"delta": pending.String()})}
+				pending.Reset()
+			}
+			s.mu.Lock()
+			defer s.mu.Unlock()
+			if err := plan.ctx.Err(); err != nil {
+				return err
+			}
+			plan.active.partial = partial.String()
+			if last.IsZero() || time.Since(last) >= 400*time.Millisecond {
+				plan.message.Reply = plan.active.partial
+				last = time.Now()
+				return putRow(s, "message", plan.message)
+			}
+			return nil
+		}
+		var result string
+		err := plan.ctx.Err()
+		if err == nil {
+			if plan.autoLookup {
+				result, err = s.lookupReply(plan, func() {
+					events <- frame{"lookup", eventJSON(plan.message.Lookup)}
+				})
+				if err == nil {
+					err = emit(result)
+				}
+			} else if streamer, ok := plan.provider.(model.StreamCompleter); ok {
+				result, err = streamer.CompleteStream(plan.ctx, plan.context, emit)
+			} else {
+				result, err = plan.provider.Complete(plan.ctx, plan.context)
+				if err == nil && validReplyText(result) {
+					err = emit(result)
+				}
+			}
+		}
+		m, outcome := s.settleReply(plan, result, partial.String(), err)
+		finished <- terminal{m, outcome}
+		close(events)
+	}()
+	startEventStream(w)
+	for {
+		select {
+		case <-r.Context().Done():
+			return
+		case event, ok := <-events:
+			if !ok {
+				end := <-finished
+				writeReplyResult(w, end.message, end.outcome)
+				return
+			}
+			if writeEvent(w, event.name, event.data) != nil {
+				return
+			}
 		}
 	}
-	message, outcome := s.settleReply(plan, result, partial.String(), callErr)
+}
+
+func (s *chatStore) checkpoint(plan *replyPlan) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if plan.ctx.Err() != nil || s.active[plan.key] != plan.active {
+		return context.Canceled
+	}
+	return putRow(s, "message", plan.message)
+}
+
+func writeReplyResult(w http.ResponseWriter, message Message, outcome string) {
 	switch outcome {
 	case "storage_failed":
 		_ = writeEvent(w, "error", eventJSON(map[string]any{"error": "reply_storage_failed"}))
@@ -340,7 +471,7 @@ func (s *chatStore) cancelReply(w http.ResponseWriter, r *http.Request) {
 	// A cancel that names a round must only stop that round: a late stop from a finished
 	// attempt may never interrupt the retry that replaced it.
 	if active := s.active[key]; active != nil && active.messageID == input.MessageID &&
-		(input.RunID == "" || active.runID == input.RunID) {
+		active.runID == input.RunID {
 		active.cancelled = true
 		active.cancel()
 		cancelled = true

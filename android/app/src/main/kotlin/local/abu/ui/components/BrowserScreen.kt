@@ -68,6 +68,7 @@ internal fun BrowserScreen(
     bots: List<Bot>,
     initialBotId: String = "",
     sessionId: String = "",
+    lookupTicket: local.abu.data.LookupHandoff? = null,
     onBack: () -> Unit,
     onUnauthorized: () -> Unit,
     scope: CoroutineScope,
@@ -135,6 +136,15 @@ internal fun BrowserScreen(
         if (state.enabled == false) {
             Text("浏览器功能已禁用：" + state.reason, color = MaterialTheme.colorScheme.error)
             return@Column
+        }
+        if (lookupTicket != null) {
+            Text("人工接管 · 请核对目标", style = MaterialTheme.typography.titleSmall)
+            Text(lookupTicket.url, style = MaterialTheme.typography.bodySmall)
+            Text("这里可能保留登录状态。手动处理后返回聊天确认匿名重试，或取消接管。", style = MaterialTheme.typography.bodySmall)
+            OutlinedButton(
+                enabled = !state.busy && state.enabled == true,
+                onClick = { scope.launch { state.openLookup(token, initialBotId, lookupTicket) } },
+            ) { Text("在专属浏览器打开接管目标") }
         }
         state.error?.let { message ->
             Row(verticalAlignment = Alignment.CenterVertically) {

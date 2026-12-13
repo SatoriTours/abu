@@ -71,6 +71,8 @@ func TestRealFixturePublicPageReadIsAnonymousAndBounded(t *testing.T) {
 		},
 	}
 	b := newBrowser(dir, "", bots, nil, cfg, false)
+	// Exercise the real sandboxed Chromium leg; the fixture has a self-signed TLS certificate.
+	b.publicHTTP = dynamicFixture
 	if b.disabledReason != "" {
 		t.Fatalf("browser disabled: %s", b.disabledReason)
 	}

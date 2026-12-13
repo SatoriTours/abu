@@ -23,11 +23,15 @@ func strictPlanBody(w http.ResponseWriter, r *http.Request, value any) bool {
 	if err == nil {
 		switch value.(type) {
 		case *planInput:
-			fields, valid := scopedBody(raw, []string{"id", "botId", "content", "kind", "frequency", "timeZone"}, []string{"runAt", "weekday", "localTime", "sessionId"})
+			fields, valid := scopedBody(raw, []string{"id", "botId", "content", "kind", "frequency", "timeZone"}, []string{"runAt", "weekday", "localTime", "sessionId", "targetUrl", "confirmed"})
 			if valid {
 				var freq string
 				if json.Unmarshal(fields["frequency"], &freq) == nil {
-					ok = freq == "once" && fields["runAt"] != nil && fields["localTime"] == nil && fields["weekday"] == nil || freq == "weekly" && fields["runAt"] == nil && fields["localTime"] != nil && fields["weekday"] != nil
+					if freq == "daily" {
+						ok = fields["runAt"] == nil && fields["weekday"] == nil && fields["localTime"] != nil && fields["targetUrl"] != nil && fields["confirmed"] != nil
+					} else if fields["targetUrl"] == nil && fields["confirmed"] == nil {
+						ok = freq == "once" && fields["runAt"] != nil && fields["localTime"] == nil && fields["weekday"] == nil || freq == "weekly" && fields["runAt"] == nil && fields["localTime"] != nil && fields["weekday"] != nil
+					}
 				}
 			}
 		default:
@@ -123,7 +127,7 @@ func (s *TaskAPI) createPlan(w http.ResponseWriter, r *http.Request) {
 			apiError(w, 400, "invalid_plan")
 			return
 		}
-		if input.Kind == "ai_task" && s.provider == nil {
+		if input.Kind != "reminder" && s.provider == nil {
 			apiError(w, 503, "model_not_configured")
 			return
 		}
@@ -137,7 +141,30 @@ func (s *TaskAPI) createPlan(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		p := taskPlan{planInput: input, Status: "active", NextAt: stamp(next)}
-		if putRow(s, "plan", p) != nil {
+		var monitor monitorState
+		if p.Kind == "web_monitor" {
+			if s.browser == nil || !s.browser.available() || s.chat == nil {
+				apiError(w, 503, "browser_disabled")
+				return
+			}
+			if safe, e := s.browser.validatePublicPageURL(p.TargetURL); e != nil || safe != p.TargetURL {
+				apiError(w, 400, "browser_url_not_allowed")
+				return
+			}
+			monitor = monitorState{BotID: p.BotID, SessionID: p.SessionID, ID: p.ID, Birth: s.chat.sessionBirth(p.BotID, p.SessionID), Revision: s.browser.webRevision(p.BotID, true)}
+			if monitor.Birth == "" || monitor.Revision == 0 {
+				apiError(w, 403, "browser_not_authorized")
+				return
+			}
+		}
+		if transaction(s.DB, func(tx *sql.Tx) error {
+			if monitor.ID != "" {
+				if e := putRow(tx, "monitor", monitor); e != nil {
+					return e
+				}
+			}
+			return putRow(tx, "plan", p)
+		}) != nil {
 			apiError(w, 503, "storage_unavailable")
 			return
 		}
@@ -320,9 +347,17 @@ func (s *TaskAPI) updatePlan(w http.ResponseWriter, r *http.Request) {
 					apiError(w, 409, "plan_finished")
 					return
 				}
-				if p.Kind == "ai_task" && s.provider == nil {
+				if p.Kind != "reminder" && s.provider == nil {
 					apiError(w, 503, "model_not_configured")
 					return
+				}
+				if p.Kind == "web_monitor" {
+					state, err := readMonitor(s, p.BotID, p.SessionID, p.ID)
+					if err != nil || state.Birth != s.chat.sessionBirth(p.BotID, p.SessionID) || state.Revision != s.browser.webRevision(p.BotID, false) {
+						apiError(w, 403, "browser_not_authorized")
+						return
+					}
+					p.Failures = 0
 				}
 				p.Status = "active"
 				p.NextAt = stamp(next)
@@ -354,11 +389,18 @@ func (s *TaskAPI) updatePlan(w http.ResponseWriter, r *http.Request) {
 			}
 			if del || *input.Paused {
 				// Explicitly cancel previously queued occurrences; already-running calls are in flight.
-				rows, e := readRows[storedTask](tx, "kind='task' AND state='queued' AND bot=? AND session=? AND json_extract(data,'$.planId')=?", bot.ID, p.SessionID, id)
+				rows, e := readRows[storedTask](tx, "kind='task' AND (state='queued' OR (state='running' AND json_extract(data,'$.monitorBirth') IS NOT NULL)) AND bot=? AND session=? AND json_extract(data,'$.planId')=?", bot.ID, p.SessionID, id)
 				if e != nil {
 					return e
 				}
 				for _, row := range rows {
+					if row.MonitorBirth != "" {
+						if f := s.flight; f != nil && f.bot == bot.ID && f.id == row.ID {
+							f.cancelled = true
+							f.cancel()
+						}
+						p.LastStatus, p.LastTaskID = "stopped", ""
+					}
 					row.transition("cancelled", "", "")
 					if e = putRow(tx, "task", row); e != nil {
 						return e
@@ -366,6 +408,9 @@ func (s *TaskAPI) updatePlan(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 			if del {
+				if _, e := tx.Exec("DELETE FROM records WHERE kind='monitor' AND bot=? AND session=? AND id=?", bot.ID, p.SessionID, id); e != nil {
+					return e
+				}
 				return putRow(tx, "plan", map[string]string{"botId": bot.ID, "sessionId": p.SessionID, "id": id, "status": "deleted"})
 			}
 			return putRow(tx, "plan", p)
