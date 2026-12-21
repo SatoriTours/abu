@@ -29,10 +29,16 @@ grep -Exq 'Exec=(/usr/bin/)?abu-desktop' abu-desktop.desktop
 grep -Fxq 'Icon=abu-desktop' abu-desktop.desktop
 
 export ABU_PKGVER="$version.r$GITHUB_RUN_NUMBER.g$sha"
-PKGDEST="$work" PKGEXT=.pkg.tar.zst makepkg --nodeps --nosign --noconfirm
+# Ubuntu runners have no writable system pacman database. makepkg also queries
+# pacman for .BUILDINFO, so give both queries the same private database.
+mkdir "$work/bin" "$work/db"
+printf '#!/bin/bash\nexec %q --dbpath %q "$@"\n' "$(type -P pacman)" "$work/db" > "$work/bin/pacman"
+chmod 700 "$work/bin/pacman"
+PATH="$work/bin:$PATH" PACMAN=pacman PKGDEST="$work" PKGEXT=.pkg.tar.zst \
+    makepkg --nodeps --nosign --noconfirm
 pkg="abu-desktop-$ABU_PKGVER-1-x86_64.pkg.tar.zst"
 zstd -t "$pkg"
-pacman -Qip "$pkg"
+"$work/bin/pacman" -Qip "$pkg"
 mkdir extracted
 bsdtar -xf "$pkg" -C extracted
 grep -Fxq 'depend = gtk4>=4.14' extracted/.PKGINFO

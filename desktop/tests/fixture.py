@@ -262,7 +262,13 @@ class Api(BaseHTTPRequestHandler):
         send("delta", dict(delta="你好，"))
         if mode == "stop-race":
             self.connection.settimeout(4)
-            if not self.connection.recv(1):
+            # WinHTTP can reset a pending SSE read instead of sending a FIN.
+            # Both close this run. A timeout or extra data proves neither.
+            try:
+                closed = self.connection.recv(1) == b""
+            except (ConnectionResetError, ConnectionAbortedError):
+                closed = True
+            if closed:
                 row.pop("runId")
                 row.update(replyStatus="interrupted")
                 disconnected[run].set()
