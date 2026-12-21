@@ -69,7 +69,7 @@ with fixture.serve() as server:
         time.sleep(.8)
         xd("windowsize", window, 420, 610)
         time.sleep(.55)
-        type_at(135, 469, "material-test")
+        type_at(135, 505, "material-test")
         drag()
         click(208, 312)
         click(378, 569)
@@ -81,17 +81,17 @@ with fixture.serve() as server:
         click(221, 366)
         sent(1)
         assert rows[-1]["materialName"] == "face0.png"
-        click(116, 406)  # Quote now aligns with the answer, without an avatar gutter.
-        type_at(135, 469, "next")
+        click(116, 428)  # Quote now aligns with the answer, without an avatar gutter.
+        type_at(135, 505, "next")
         xd("key", "Return")
         sent(2)
         assert rows[-1].get("quoteId") == rows[-2]["id"], "new reply actions not visible"
         print("GTK: confirmed image tail and quote OK", flush=True)
-        type_at(135, 469, "drawer-probe")
+        type_at(135, 505, "drawer-probe")
         click(29, 26)
-        click(378, 554)  # Real send position: modal scrim consumes this click.
+        click(375, 564)  # Real send position: modal scrim consumes this click.
         sent(2)
-        click(378, 554)
+        click(375, 564)
         sent(3)
         assert rows[-1]["content"] == "drawer-probe"
         print("GTK: narrow overlay consumes the first click, preserves draft OK", flush=True)

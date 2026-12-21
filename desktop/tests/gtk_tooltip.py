@@ -437,12 +437,12 @@ def dynamic_text(root):
                   flush=True)
             resize(win, 1120, 740)
             # Sidebar theme button, icon only: 深色外观 -> 浅色外观 -> 深色外观
-            light = open_popup(win, at(202), at(701))
-            toggle_theme(win, at(202), at(701), light[5], True)
-            dark = open_popup(win, at(202), at(701))
+            light = open_popup(win, at(194), at(660))
+            toggle_theme(win, at(194), at(660), light[5], True)
+            dark = open_popup(win, at(194), at(660))
             assert dark[5] < light[5] - .2, ("theme toggle did not apply", light[5], dark[5])
-            toggle_theme(win, at(202), at(701), dark[5], False)
-            light_again = open_popup(win, at(202), at(701), expect=light[3])
+            toggle_theme(win, at(194), at(660), dark[5], False)
+            light_again = open_popup(win, at(194), at(660), expect=light[3])
             assert light_again[5] > dark[5] + .2, ("theme toggle did not return", light_again[5], dark[5])
             assert not same_text(light[3], dark[3]), ("theme tooltip did not follow the label", light[2], dark[2])
             assert same_text(light[3], light_again[3]), ("theme tooltip did not return", light[2], light[3], light_again[2], light_again[3])
@@ -451,26 +451,26 @@ def dynamic_text(root):
             # Send button: 发送 -> 提醒草案 -> 普通消息 back to 发送
             click(win, at(462), at(633))
             type_text("hello")
-            normal = open_popup(win, at(1066), at(699))
+            normal = open_popup(win, at(1047), at(706))
             assert fixture.calls.count(("POST", "/api/chat/messages")) == 0
             click(win, at(462), at(633))
             xd("key", "ctrl+a", "BackSpace")
             type_chinese("提醒我明天下午三点开会")
             time.sleep(.5)
-            reminder = open_popup(win, at(1066), at(699))
+            reminder = open_popup(win, at(1047), at(706))
             assert reminder[2][2] > normal[2][2] + 8, (
                 "send tooltip did not follow the reminder label", normal[2], reminder[2])
             assert not same_text(reminder[3], normal[3]), ("send tooltip text unchanged", normal[2], reminder[2])
-            click(win, at(493), at(699))   # the visible 普通消息 chip
+            click(win, at(520), at(706))   # the visible 普通消息 chip
             time.sleep(.4)
-            ordinary = open_popup(win, at(1066), at(699), expect=normal[3])
+            ordinary = open_popup(win, at(1047), at(706), expect=normal[3])
             assert same_text(ordinary[3], normal[3]), (
                 "send tooltip did not return after 普通消息", normal[2], ordinary[2])
             assert fixture.calls.count(("POST", "/api/chat/messages")) == 0, fixture.calls
             print("GTK send tooltip follows 发送/提醒草案/普通消息 box %s/%s OK"
                   % (normal[2], reminder[2]), flush=True)
             # After 普通消息 the same draft is sent once, with one reply stream.
-            click(win, at(1066), at(699))
+            click(win, at(1047), at(706))
 
             def posted():
                 return (fixture.calls.count(("POST", "/api/chat/messages")),

@@ -57,7 +57,7 @@ try:
     xd("mousemove", 600, 505, "click", 1)
     time.sleep(2)
     field(463, 633, "local draft")
-    xd("mousemove", 85, 184, "click", 1)
+    xd("mousemove", 85, 248, "click", 1)
     wait_for(lambda: not unread("leaf"))
     field(463, 633, "other role draft")
     time.sleep(.6)

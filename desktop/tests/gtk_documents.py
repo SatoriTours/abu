@@ -86,7 +86,7 @@ def main(binary):
         try:
             login(win, f"http://127.0.0.1:{server.server_port}", "docui")
             wait(lambda: ("docui", "abu", "default") in fixture.pages, "initial chat")
-            click(win, at(536), at(699))
+            click(win, at(573), at(706))
             wait(lambda: requests == [("list",)], "open documents")
             choose(296, ("read", ids[0], 0, 20))
             back_to_list()

@@ -60,7 +60,7 @@ def login(user):
 
 
 def send(user,value):
-    click(1066,699)
+    click(1047,706)
     wait(lambda:any(item.get("content")==value for item in fixture.pages[user,"abu","default"]))
     time.sleep(.6)
 
@@ -86,13 +86,13 @@ with ThreadingHTTPServer(("127.0.0.1",0),Api) as server:
         login("second")
         field(515,633,"beta")
         send("second","beta")
-        click(239,700)
+        click(237,660)
         click(387,453)
         wait(lambda:windows()==[main])
         xd("windowfocus",main)
         send("family","alpha")
         print("two independent windows, no credentials on argv, distinct drafts OK",flush=True)
-        click(239,700)
+        click(237,660)
         click(387,407)
         assert main in windows() and checks==0
         print("absent tray preserved window; alerts initially off OK",flush=True)

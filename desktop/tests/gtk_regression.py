@@ -123,7 +123,7 @@ with fixture.serve() as server:
         wait_for(lambda: fixture.calls[-1] == ("GET", "/api/chat/messages"))
         time.sleep(.45)
         enter("after")  # No click between the two fragments.
-        click(1066, 699)
+        click(1047, 706)
         wait_for(lambda: len(rows) == 2)
         assert rows[-1]["content"] == "before-after", rows[-1]["content"]
         print("GTK: continued typing through unbound done + GET OK", flush=True)
@@ -141,10 +141,10 @@ with fixture.serve() as server:
         print("GTK: stream closed before cancel=false, history interrupted OK", flush=True)
         # Switch immediately, before typing or another repaint can unlock stale controls.
         n = fixture.calls.count(("GET", "/api/chat/messages"))
-        click(246, 211)  # Empty trailing space below the role title still switches roles.
+        click(246, 270)  # Empty trailing space below the role title still switches roles.
         wait_for(lambda: fixture.calls.count(("GET", "/api/chat/messages")) > n and ("focus", "star", "default") in fixture.pages)
         time.sleep(.45)
-        click(37, 145)  # The message preview activates the same role as its title.
+        click(65, 180)  # The message preview activates the same role as its title.
         wait_for(lambda: fixture.calls.count(("GET", "/api/chat/messages")) >= n+2)
         time.sleep(.55)
         # Returning to Abu restores the non-default conversation. Open its
@@ -168,7 +168,7 @@ with fixture.serve() as server:
         wait_for(lambda: rows[-1].get("content") == "first\nsecond")
         wait_for(lambda: rows[-1].get("replyStatus") == "completed")
         print("GTK: Shift+Enter preserved one multi-line message OK", flush=True)
-        click(239, 700)
+        click(237, 660)
         time.sleep(.35)
         click(410, 213)
         time.sleep(.5)
@@ -184,7 +184,7 @@ with fixture.serve() as server:
         assert fixture.cursors[-1] == fixture.cursor
         print("GTK: old item loaded, opaque cursor round-trip OK", flush=True)
         # 无回复的中文用户消息：工具栏跟随该条用户气泡右对齐并作用于这条消息。
-        click(239, 700)
+        click(237, 660)
         time.sleep(.35)
         click(410, 213)
         time.sleep(.5)
@@ -196,8 +196,8 @@ with fixture.serve() as server:
         time.sleep(.5)
         before_posts = (fixture.calls.count(("POST", "/api/chat/messages")),
                         fixture.calls.count(("POST", "/api/chat/replies/stream")))
-        click(997, 233)  # 「引用」在中间那条无回复用户消息 u1 的右对齐工具栏上
-        click(462, 626)  # 引用后输入区上移，位置仍在编辑框内
+        click(982, 200)  # 「引用」在中间那条无回复用户消息 u1 的右对齐工具栏上
+        click(462, 640)  # 引用前后均位于输入框内
         enter("quote-u1")
         xd("key", "Return")
         wait_for(lambda: len(quote_rows) == 5 and quote_rows[-1].get("replyStatus") == "completed")
@@ -207,7 +207,7 @@ with fixture.serve() as server:
                 fixture.calls.count(("POST", "/api/chat/replies/stream"))) == (before_posts[0] + 1, before_posts[1] + 1)
         print("GTK: reply-less message actions follow the user bubble; single quote send OK", flush=True)
         # R3：选中引用保留取消按钮和短摘；取消不发送且草稿不丢；再次引用只发送一次。
-        click(239, 700)
+        click(237, 660)
         time.sleep(.35)
         click(410, 213)
         time.sleep(.5)
@@ -220,14 +220,14 @@ with fixture.serve() as server:
         time.sleep(.5)
         before_posts = (fixture.calls.count(("POST", "/api/chat/messages")),
                         fixture.calls.count(("POST", "/api/chat/replies/stream")))
-        click(997, 514)   # q5 右对齐「引用」
-        click(462, 626)
+        click(982, 583)   # q5 右对齐「引用」
+        click(462, 640)
         enter("r3-keep-draft")
-        click(1045, 571)  # 输入台引用短摘行的「取消引用」
+        click(1022, 588)  # 输入台引用短摘行的「取消引用」
         time.sleep(.3)
         assert (fixture.calls.count(("POST", "/api/chat/messages")),
                 fixture.calls.count(("POST", "/api/chat/replies/stream"))) == before_posts
-        click(462, 626)
+        click(462, 640)
         xd("key", "Return")
         wait_for(lambda: len(cancel_rows) == 4 and cancel_rows[-1].get("replyStatus") == "completed")
         assert cancel_rows[-1]["content"] == "r3-keep-draft", cancel_rows[-1]
@@ -235,7 +235,7 @@ with fixture.serve() as server:
         assert (fixture.calls.count(("POST", "/api/chat/messages")),
                 fixture.calls.count(("POST", "/api/chat/replies/stream"))) == (before_posts[0] + 1, before_posts[1] + 1)
         print("GTK: cancel quote keeps draft, sends once without quote OK", flush=True)
-        click(239, 700)
+        click(237, 660)
         time.sleep(.35)
         click(410, 213)
         time.sleep(.5)
@@ -248,8 +248,8 @@ with fixture.serve() as server:
         time.sleep(.5)
         before_posts = (fixture.calls.count(("POST", "/api/chat/messages")),
                         fixture.calls.count(("POST", "/api/chat/replies/stream")))
-        click(997, 514)
-        click(462, 626)
+        click(982, 583)
+        click(462, 640)
         enter("r3-single-quote")
         xd("key", "Return")
         wait_for(lambda: len(quote_rows2) == 4 and quote_rows2[-1].get("replyStatus") == "completed")
