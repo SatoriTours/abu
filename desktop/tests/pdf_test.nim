@@ -1,4 +1,6 @@
 import std/[os, strutils, unittest]
+when defined(windows):
+  {.passC: "-DABU_PDF_TEST".}
 import ../[materials,protocol]
 
 let root=getCurrentDir()

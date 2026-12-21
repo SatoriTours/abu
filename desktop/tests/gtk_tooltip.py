@@ -28,6 +28,8 @@ import tempfile
 import threading
 import time
 
+from gtk_window import wait_for_window
+
 x = c.CDLL("libX11.so.6")
 x.XOpenDisplay.restype = c.c_void_p
 x.XGetImage.restype = c.c_void_p
@@ -177,16 +179,6 @@ def at(value):
     return round(value * SCALE[0])
 
 
-def find(name, timeout=6):
-    deadline = time.monotonic() + timeout
-    while True:
-        try:
-            return xd("search", "--onlyvisible", "--name", name).splitlines()[0]
-        except subprocess.CalledProcessError:
-            assert time.monotonic() < deadline, "window did not appear: " + name
-            time.sleep(.1)
-
-
 def park(win):
     xd("mousemove", x.XDisplayWidth(display, 0) - 6, x.XDisplayHeight(display, 0) - 6)
     time.sleep(.45)
@@ -260,7 +252,7 @@ def close(app):
 
 def open_app(binary, env):
     app = subprocess.Popen([binary], env=env)
-    win = find("Abu")
+    win = wait_for_window(app)
     assert int(xd("getwindowpid", win)) == app.pid
     set_scale(win)
     focus(win)
@@ -322,7 +314,7 @@ def polarity(name, env, native_binary):
     the same environment: light, night and light again."""
     reference = subprocess.Popen([native_binary], env=env)
     try:
-        win = find("AbuTooltipRef")
+        win = wait_for_window(reference, "AbuTooltipRef")
         assert int(xd("getwindowpid", win)) == reference.pid
         focus(win)
         geo = dict(line.split("=") for line in

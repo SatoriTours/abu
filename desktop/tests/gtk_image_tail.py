@@ -5,6 +5,7 @@ import threading
 import time
 
 import fixture
+from gtk_window import wait_for_window
 
 
 def xd(*args):
@@ -25,8 +26,7 @@ def type_at(x, y, value):
 def drag():
     source = sp.Popen([sys.argv[2]])
     try:
-        time.sleep(.7)
-        xd("windowmove", xd("search", "--onlyvisible", "--name", "Abu test drag"), 20, 60)
+        xd("windowmove", wait_for_window(source, "Abu test drag"), 20, 60)
         xd("mousemove", 100, 118, "mousedown", 1)
         for i in range(20):
             xd("mousemove", 100 + i*11, 118 + i*11)
@@ -59,8 +59,7 @@ with fixture.serve() as server:
     thread.start()
     app = sp.Popen([sys.argv[1]])
     try:
-        time.sleep(1.2)
-        window = xd("search", "--onlyvisible", "--name", "Abu").splitlines()[0]
+        window = wait_for_window(app)
         xd("windowfocus", window)
         type_at(467, 263, "http://127.0.0.1:%d" % server.server_port)
         type_at(451, 342, "daily")

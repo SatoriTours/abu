@@ -5,6 +5,7 @@ import sys
 import threading
 import time
 import fixture
+from gtk_window import wait_for_window
 
 
 wrong = threading.Event()
@@ -71,8 +72,7 @@ with ThreadingHTTPServer(("127.0.0.1",0),Origin) as a, ThreadingHTTPServer(("127
         threads.append(t)
     app=subprocess.Popen([sys.argv[1]])
     try:
-        time.sleep(1)
-        xd("windowfocus",xd("search","--onlyvisible","--name","Abu").splitlines()[0])
+        xd("windowfocus", wait_for_window(app))
         login(a)
         until(lambda:("family","abu","default") in fixture.pages)
         click(237,660)

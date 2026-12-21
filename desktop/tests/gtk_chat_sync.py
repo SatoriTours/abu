@@ -6,6 +6,8 @@ import time
 import urllib.request
 from urllib.parse import urlsplit
 
+from gtk_window import wait_for_window
+
 binary, url = sys.argv[1:]
 assert urlsplit(url).hostname == "127.0.0.1"
 token = ""
@@ -48,8 +50,7 @@ api("chat/messages", {"botId": "leaf", "id": "probe", "content": "Leaf only"})
 assert unread("leaf") == {"default"}
 app = subprocess.Popen([binary])
 try:
-    time.sleep(1)
-    window = xd("search", "--onlyvisible", "--name", "Abu").splitlines()[0]
+    window = wait_for_window(app)
     xd("windowfocus", window)
     field(467, 263, url)
     field(451, 342, "family")

@@ -198,7 +198,10 @@ def test():
         else:
             run(binary)
     pdf=nim(local,"pdf","tests/pdf_test.nim")
-    with tempfile.TemporaryDirectory() as sample:
+    with tempfile.TemporaryDirectory() as tmp:
+        # Runner TEMP can contain an 8.3 alias (RUNNER~1). Use the same long
+        # path the PDF reader requires when checking the opened file handle.
+        sample = Path(tmp).resolve(strict=True)
         run(sys.executable,"-B","tests/pdf_sample.py",sample)
         subprocess.run([pdf],cwd=sample,check=True,timeout=45)
     gui=nim(local,"abu-local","abu.nim","-d:release","-d:abuLoopback")

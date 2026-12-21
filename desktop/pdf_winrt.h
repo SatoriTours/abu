@@ -57,7 +57,7 @@ typedef struct {
     INSPECTABLE;
     void *id;
     METHOD(status,Info*,INT32*);
-    void *error;
+    METHOD(error,Info*,HRESULT*);
     METHOD(cancel,Info*);
     METHOD(close,Info*);
 } InfoVtbl;
@@ -74,6 +74,12 @@ static int completed(IUnknown *operation){
     ULONGLONG deadline=GetTickCount64()+6500;
     INT32 state=0;
     while(SUCCEEDED(info->v->status(info,&state)) && !state && GetTickCount64()<deadline)Sleep(10);
+#ifdef ABU_PDF_TEST
+    if(state==3){
+        HRESULT hr;
+        if(SUCCEEDED(info->v->error(info,&hr)))PDF_TRACE(hr);
+    }
+#endif
     if(!state)info->v->cancel(info);
     IUnknown_Release((IUnknown*)info);
     return state==1;
@@ -96,7 +102,7 @@ static int renderPage(IStream *source,IStream *out,UINT32 number){
     int error=10;
     UINT32 count=0;
     PageSize size={0};
-    #define TRY(expr) do {if(FAILED(expr))goto end;error++;} while(0)
+    #define TRY(expr) do {HRESULT hr=(expr);if(FAILED(hr)){PDF_TRACE(hr);goto end;}error++;} while(0)
     TRY(WindowsCreateString(name,ARRAYSIZE(name)-1,&docName));
     TRY(WindowsCreateString(optionName,ARRAYSIZE(optionName)-1,&optsName));
     TRY(RoGetActivationFactory(docName,&pdfStatics,(void**)&factory));

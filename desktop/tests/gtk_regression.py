@@ -5,6 +5,7 @@ import threading
 import time
 
 import fixture
+from gtk_window import wait_for_window
 
 
 def xd(*args, data=None):
@@ -79,8 +80,7 @@ with fixture.serve() as server:
     thread.start()
     app = subprocess.Popen([sys.argv[1]])
     try:
-        time.sleep(1)
-        xd("windowfocus", xd("search", "--onlyvisible", "--name", "Abu").splitlines()[0])
+        xd("windowfocus", wait_for_window(app))
         login("focus")
         xd("key", "ctrl+n")
         wait_for(lambda: len(fixture.sessions["focus", "abu"]) == 2)

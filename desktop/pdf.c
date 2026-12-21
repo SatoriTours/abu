@@ -17,12 +17,22 @@
 #include <roapi.h>
 #include <winstring.h>
 #include <wchar.h>
+#ifdef ABU_PDF_TEST
+/* Only the test child writes this numeric diagnostic. No paths or file data. */
+static DWORD *pdfDetail;
+#define PDF_TRACE(value) (*pdfDetail=(DWORD)(value))
+#else
+#define PDF_TRACE(value) ((void)0)
+#endif
 /* WinRT projection wraps the in-memory IStream with the system ShCore export. */
 #include "pdf_winrt.h"
 
 typedef struct {
     wchar_t path[8192];
     DWORD page,size;
+#ifdef ABU_PDF_TEST
+    DWORD detail;
+#endif
     BYTE pixels[LIMIT];
 } Shared;
 
@@ -30,8 +40,10 @@ static int localFile(wchar_t *path,IStream **input){
     if(!path[0] || path[1]!=L':' || path[2]!=L'\\' || wcschr(path+2,L':') ||
        wcschr(path,L'/') || wcslen(path)>=MAX_PATH)return 0;
     wchar_t root[]={path[0],L':',L'\\',0},drive[]={path[0],L':',0},dev[512],actual[512];
+    PDF_TRACE(__LINE__);
     if(!QueryDosDeviceW(drive,dev,512) || wcsncmp(dev,L"\\Device\\HarddiskVolume",22) ||
        GetDriveTypeW(root)!=DRIVE_FIXED)return 0;
+    PDF_TRACE(__LINE__);
     for(wchar_t *start=path+3,*p=start;;p++){
         if(*p && *p!=L'\\')continue;
         if(p==start || p[-1]==L'.' || p[-1]==L' ')return 0;
@@ -42,9 +54,11 @@ static int localFile(wchar_t *path,IStream **input){
         if(!sep)break;
         start=p+1;
     }
+    PDF_TRACE(__LINE__);
     HANDLE f=CreateFileW(path,GENERIC_READ,FILE_SHARE_READ,NULL,OPEN_EXISTING,
                          FILE_FLAG_OPEN_REPARSE_POINT|FILE_FLAG_SEQUENTIAL_SCAN,NULL);
     if(f==INVALID_HANDLE_VALUE)return 0;
+    PDF_TRACE(__LINE__);
     DWORD n=GetFinalPathNameByHandleW(f,actual,512,FILE_NAME_NORMALIZED);
     BY_HANDLE_FILE_INFORMATION info;
     int ok=n>4 && n<512 && !_wcsicmp(path,actual+4) && GetFileType(f)==FILE_TYPE_DISK &&
@@ -53,6 +67,7 @@ static int localFile(wchar_t *path,IStream **input){
         !info.nFileSizeHigh && info.nFileSizeLow>=5 && info.nFileSizeLow<=MAX_PDF &&
         SUCCEEDED(CreateStreamOnHGlobal(NULL,TRUE,input));
     BYTE buf[65536];DWORD left=ok?info.nFileSizeLow:0;
+    if(ok)PDF_TRACE(__LINE__);
     while(left){
         DWORD count,written;
         if(!ReadFile(f,buf,left>sizeof buf?sizeof buf:left,&count,NULL) || !count ||
@@ -71,9 +86,14 @@ int abuPdfChild(const char *id){
     Shared *s=MapViewOfFile(map,FILE_MAP_ALL_ACCESS,0,0,sizeof(Shared));
     if(!s || s->path[8191] || !s->page || s->page>9999)return 2;
     IStream *input=NULL,*output=NULL;
-    if(FAILED(RoInitialize(RO_INIT_MULTITHREADED)))return 3;
+#ifdef ABU_PDF_TEST
+    pdfDetail=&s->detail;
+#endif
+    HRESULT init=RoInitialize(RO_INIT_MULTITHREADED);
+    if(FAILED(init)){PDF_TRACE(init);return 3;}
     int code=4;
     if(localFile(s->path,&input) && SUCCEEDED(CreateStreamOnHGlobal(NULL,TRUE,&output))){
+        PDF_TRACE(0);
         code=renderPage(input,output,s->page);
         STATSTG stat; ULONG n;
         if(!code){
@@ -151,8 +171,12 @@ int abuPdfPoll(Render *r,void *dest){
     if(GetTickCount64()>=r->end)return -1;
     DWORD state=WaitForSingleObject(r->process,25),code;
     if(state==WAIT_TIMEOUT)return 0;
-    if(state!=WAIT_OBJECT_0 || !GetExitCodeProcess(r->process,&code) || code ||
-       !r->data->size || r->data->size>LIMIT)return -1;
+    if(state!=WAIT_OBJECT_0 || !GetExitCodeProcess(r->process,&code))return -1;
+#ifdef ABU_PDF_TEST
+    if(code)fprintf(stderr,"PDF child exit=%lu detail (path line or HRESULT)=0x%08lx\n",
+                    code,r->data->detail);
+#endif
+    if(code || !r->data->size || r->data->size>LIMIT)return -1;
     memcpy(dest,r->data->pixels,r->data->size);return r->data->size;
 }
 #else
