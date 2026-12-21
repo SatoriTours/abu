@@ -1,5 +1,6 @@
 package local.abu
 
+import io.ktor.client.statement.HttpResponsePipeline
 import java.io.DataInputStream
 import java.net.InetAddress
 import java.net.ServerSocket
@@ -26,12 +27,18 @@ class ChatLoopbackRecoveryTest {
     private lateinit var server: ServerSocket
     private lateinit var activeUrl: String
 
-    private fun loopback(test: suspend CoroutineScope.(ChatClient, String) -> Unit) = runBlocking {
+    private fun loopback(
+        onBody: ((Int) -> Unit)? = null,
+        test: suspend CoroutineScope.(ChatClient, String) -> Unit,
+    ) = runBlocking {
         ServerSocket(0, 2, InetAddress.getByName("127.0.0.1")).use {
             server = it
             server.soTimeout = 4_000
             activeUrl = "http://127.0.0.1:${server.localPort}"
             createHealthHttpClient().use { http ->
+                if (onBody != null) http.responsePipeline.intercept(HttpResponsePipeline.Receive) {
+                    onBody(context.response.status.value)
+                }
                 withTimeout(10_000) { test(ChatClient(http) { activeUrl }, activeUrl) }
             }
         }
@@ -107,8 +114,39 @@ class ChatLoopbackRecoveryTest {
                 val raw = "HTTP/1.1 $status response\r\nContent-Length: $length\r\nConnection: close\r\n\r\n{}"
                 getOutputStream().write(raw.encodeToByteArray())
             }
-            assertEquals(status, read.await().statusCode)
-            if (status == 200) assertEquals("invalid_response", read.await().code)
+            val failure = read.await()
+            assertEquals(status, failure.statusCode, "HTTP $status returned ${failure.code}")
+            if (status == 200) assertEquals("invalid_response", failure.code)
+        }
+    }
+
+    @Test fun summaryKeepsRejectionOnTheRecoveryAttempt() = loopback { client, _ ->
+        for (truncated in listOf(true, false)) {
+            val read = async { assertFailsWith<ChatException> { client.summary(token, "abu", "work") } }
+            receive(summaryPath, "GET") { } // First request lost before headers.
+            receive(summaryPath, "GET") {
+                val body = if (truncated) "{" else """{"error":"unauthorized"}"""
+                val length = if (truncated) 1024 else body.length
+                val raw = "HTTP/1.1 401 Unauthorized\r\nContent-Length: $length\r\nConnection: close\r\n\r\n$body"
+                getOutputStream().write(raw.encodeToByteArray())
+            }
+            val failure = read.await()
+            assertEquals(401, failure.statusCode)
+            if (!truncated) assertEquals("unauthorized", failure.code)
+        }
+    }
+
+    @Test fun cancellationWhileReadingSummaryRejectionIsNotAnHttpFailure() {
+        val readingBody = CompletableDeferred<Int>()
+        loopback(onBody = { readingBody.complete(it) }) { client, _ ->
+            val read = async { client.summary(token, "abu", "work") }
+            receive(summaryPath, "GET") {
+                val raw = "HTTP/1.1 401 Unauthorized\r\nContent-Length: 1024\r\nConnection: close\r\n\r\n{"
+                getOutputStream().write(raw.encodeToByteArray())
+                assertEquals(401, readingBody.await())
+                read.cancel()
+            }
+            assertFailsWith<CancellationException> { read.await() }
         }
     }
 

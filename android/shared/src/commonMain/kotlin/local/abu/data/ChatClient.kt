@@ -3,6 +3,7 @@ package local.abu.data
 import io.ktor.client.HttpClient
 import io.ktor.client.plugins.expectSuccess
 import io.ktor.client.request.*
+import io.ktor.client.statement.HttpResponse
 import io.ktor.client.statement.bodyAsChannel
 import io.ktor.http.*
 import io.ktor.utils.io.ByteReadChannel
@@ -633,7 +634,7 @@ class ChatClient(
                 setBody(rawBody)
             }
         }
-        suspend fun execute() = statement.execute { response ->
+        suspend fun readResponse(response: HttpResponse): T {
             val status = response.status.value
             val success = status == 200 ||
                 (method == HttpMethod.Post && status == 201 && (path == "messages" || acceptCreated))
@@ -644,7 +645,7 @@ class ChatClient(
                 throw cancelled
             } catch (failure: Exception) {
                 // A lost error body must not turn a known rejection (especially 401) into a retry.
-                if (!success && (summaryRead || path.startsWith("documents") || method == HttpMethod.Get && path == "messages")) {
+                if (!success && (path.startsWith("documents") || method == HttpMethod.Get && path == "messages")) {
                     fail(status, errorCode(status, path, null))
                 }
                 throw failure
@@ -658,10 +659,27 @@ class ChatClient(
                 val code = runCatching { Json.parseToJsonElement(bytes.decodeToString()).jsonObject.string("error") }.getOrNull()
                 fail(status, errorCode(status, path, code))
             }
-            try {
+            return try {
                 parse(parseAppJson(bytes))
             } catch (_: Exception) {
                 throw ChatException("聊天响应不符合协议", "invalid_response", status)
+            }
+        }
+        suspend fun execute(): T {
+            var rejection: Int? = null
+            return try {
+                statement.execute { response ->
+                    if (summaryRead && response.status.value != 200) rejection = response.status.value
+                    readResponse(response)
+                }
+            } catch (failure: Exception) {
+                // Ktor can surface a truncated body when finishing execute, outside the body read.
+                // An observed HTTP rejection is authoritative on either attempt.
+                val status = rejection ?: throw failure
+                if (failure is CancellationException) throw failure
+                currentCoroutineContext().ensureActive()
+                if (failure is ChatException) throw failure
+                fail(status, errorCode(status, path, null))
             }
         }
         try {
