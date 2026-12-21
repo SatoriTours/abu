@@ -257,7 +257,7 @@ class ChatWorkflowsUiTest {
     }
 
     @Test
-    fun quotingAndCollapsibleSummaryFollowSessionIsolationAndInvalidationRules() = runTest {
+    fun quotesAreSessionScopedAndClearedOnSourceDeletion() = runTest {
         val store = PendingSendStore(temp.root, "https://one", "alice", "tok")
         val session = ChatSession("tok", pendingStore = store)
         val state = session.forSession("abu", "s1")
@@ -286,17 +286,9 @@ class ChatWorkflowsUiTest {
         assertEquals("继续聊聊这个决定", state.draft)
         assertTrue(state.error?.contains("引用") == true)
 
-        // Summary starts collapsed, loads on demand, and invalidates when messages change or delete.
-        assertFalse(state.summaryExpanded)
-        state.loadSummary { "早期决定周末去爬山。" }
-        assertTrue(state.summaryLoaded)
-        assertEquals("早期决定周末去爬山。", state.summaryText)
-
         state.setQuote(oldMsg)
         state.removeMessage("m-old")
         assertNull(state.quotedMessage)
-        assertFalse(state.summaryLoaded)
-        assertNull(state.summaryText)
     }
 
     @Test

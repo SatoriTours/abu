@@ -1,11 +1,13 @@
 package local.abu
 
+import androidx.compose.runtime.snapshots.Snapshot
 import io.ktor.client.HttpClient
 import io.ktor.client.engine.mock.MockEngine
 import io.ktor.client.engine.mock.respond
 import io.ktor.http.*
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
@@ -35,6 +37,164 @@ import kotlin.test.*
 class ChatHistoryRefreshTest {
     private val previous = ChatMessage("old", "已有记录", "2026-11-22T00:00:00Z")
     private val newer = previous.copy(id = "new", content = "重新读到的记录")
+
+    @Test fun lateDirectoryReadCannotResetNewSelection() = runBlocking {
+        val owner = ChatSession("auth")
+        val entered = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        HttpClient(MockEngine {
+            entered.complete(Unit)
+            release.await()
+            respond("""{"sessions":[{"id":"default","botId":"abu","title":"old","createdAt":"","updatedAt":""}]}""")
+        }).use { http ->
+            withTimeout(3_000) {
+                val read = launch { assertFalse(owner.refreshDirectory("abu", ChatClient(http))) }
+                entered.await()
+                owner.upsertSession("abu", local.abu.data.ChatSessionInfo("work", "abu", "new", "", ""))
+                owner.selectSession("abu", "work")
+                release.complete(Unit)
+                read.join()
+            }
+        }
+        assertEquals("work", owner.activeSessionId("abu"))
+        assertEquals("new", owner.sessionInfo("abu", "work")?.title)
+    }
+
+    @Test fun versionArrivingDuringFirstLoadDoesNotNeedAnotherComposition() = runBlocking {
+        val state = ChatState()
+        val release = CompletableDeferred<Unit>()
+        var gets = 0
+        HttpClient(MockEngine {
+            gets++
+            respond("""{"messages":[{"id":"new","content":"remote","createdAt":"now"}],"modelConfigured":true}""")
+        }).use { http ->
+            withTimeout(3_000) {
+                val initial = launch(start = CoroutineStart.UNDISPATCHED) {
+                    state.refreshHistory {
+                        release.await()
+                        ChatHistory(listOf(previous), true)
+                    }
+                }
+                assertFalse(state.syncIdle)
+                val follow = launch(start = CoroutineStart.UNDISPATCHED) {
+                    state.followVersion(ChatClient(http), "auth", "v2", { true }) { fail("unauthorized") }
+                }
+                release.complete(Unit)
+                initial.join()
+                // Both busy transitions fit in one frame; no effect is relaunched.
+                Snapshot.sendApplyNotifications()
+                follow.join()
+            }
+        }
+        assertEquals("v2", state.renderedVersion)
+        assertEquals("new", state.messages.single().id)
+        assertEquals(1, gets)
+    }
+
+    @Test fun lateFirstPageCannotCommitForAReplacedVersionOrTriggerDuplicateLoads() = runBlocking {
+        val state = ChatState()
+        val entered = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        var gets = 0
+        HttpClient(MockEngine {
+            val id = if (++gets == 1) {
+                entered.complete(Unit)
+                release.await()
+                "old"
+            } else "new"
+            respond("""{"messages":[{"id":"$id","content":"remote","createdAt":"now"}],"modelConfigured":true}""")
+        }).use { http ->
+            withTimeout(3_000) {
+                val chat = ChatClient(http)
+                var version = "v1"
+                val first = launch { state.followVersion(chat, "auth", "v1", { version == "v1" }) {} }
+                entered.await()
+                version = "v2"
+                release.complete(Unit)
+                first.join()
+                assertNull(state.renderedVersion)
+                assertFalse(state.historyLoaded)
+                assertTrue(state.messages.isEmpty())
+                repeat(2) { state.followVersion(chat, "auth", "v2", { version == "v2" }) {} }
+            }
+        }
+        assertEquals("v2", state.renderedVersion)
+        assertEquals("new", state.messages.single().id)
+        assertEquals(2, gets)
+    }
+
+    @Test fun syncNeverConsumesPendingSendOrAcceptsAReplacedOwner() = runTest {
+        val state = withPendingDraft()
+        assertTrue(state.syncHistory("v1", { true }) {
+            ChatHistory(listOf(previous.copy(id = "keep-this-id", content = state.draft)), true)
+        })
+        assertDraft(state)
+        var current = true
+        assertFalse(state.syncHistory("v2", { current }) {
+            current = false
+            ChatHistory(emptyList(), true)
+        })
+        assertEquals("v1", state.renderedVersion)
+        assertDraft(state)
+    }
+
+    @Test fun legacyAndRevokedSyncStopWithoutRetrying() = runBlocking {
+        for (status in listOf(HttpStatusCode.NotFound, HttpStatusCode.Unauthorized)) {
+            var calls = 0
+            var revoked = false
+            HttpClient(MockEngine {
+                calls++
+                respond("{}", status)
+            }).use { http ->
+                val owner = ChatSession("auth")
+                withTimeout(2_000) { owner.watchChat("abu", ChatClient(http)) { revoked = true } }
+                assertEquals(1, calls)
+                assertEquals(status == HttpStatusCode.Unauthorized, revoked)
+                assertFalse(owner.hasUnread("abu"))
+            }
+        }
+    }
+
+    @Test fun syncDoesNotFetchAnotherPageForEveryIncomingMessage() = runTest {
+        val state = ChatState()
+        val loaded = (1..50).map { previous.copy(id = it.toString()) }
+        state.refreshHistory { ChatHistory(loaded, true, hasMore = true, nextBefore = "1") }
+        val tail = loaded.drop(1) + newer
+        assertTrue(state.syncHistory("next", { true }) { before ->
+            assertNull(before)
+            ChatHistory(tail, true, hasMore = true, nextBefore = "2")
+        })
+        assertEquals(tail, state.messages)
+        assertEquals("2", state.nextBefore)
+    }
+
+    @Test fun syncPreservesPagesAndDraftAndRejectsLateHistory() = runTest {
+        val state = ChatState()
+        state.draft = "local"
+        state.refreshHistory { ChatHistory(listOf(previous, newer), true) }
+        val loaded = mutableListOf<String?>()
+        assertTrue(state.syncHistory("v1", { true }) { before ->
+            loaded += before
+            if (before == null) ChatHistory(listOf(newer.copy(reply = "edited")), true, hasMore = true, nextBefore = "new")
+            else ChatHistory(listOf(previous), true)
+        })
+        assertEquals(listOf(null, "new"), loaded)
+        assertEquals("edited", state.messages.last().reply)
+        assertEquals(previous, state.messages.first())
+        assertEquals("v1", state.renderedVersion)
+        assertFalse(state.syncHistory("late", { true }) {
+            state.update(newer.copy(reply = "local reply"))
+            ChatHistory(emptyList(), true)
+        })
+        assertEquals("local reply", state.messages.last().reply)
+        assertEquals("local", state.draft)
+        state.stopping = true
+        assertFalse(state.syncHistory("v3", { true }) { error("stopping") })
+        state.stopping = false
+        assertTrue(state.syncHistory("v4", { true }) { ChatHistory(emptyList(), true) })
+        assertTrue(state.messages.isEmpty())
+        assertEquals("local", state.draft)
+    }
 
     @Test
     fun reopenedTurnKeepsPartialAndNeverResendsWhileServerIsWorking() = runTest {

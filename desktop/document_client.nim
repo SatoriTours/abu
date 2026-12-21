@@ -1,0 +1,310 @@
+# Included by client; only this UI-thread state machine can enqueue a document job.
+proc documentFeedback(status:int,code:string,op:DocumentOp):string =
+  case code
+  of "document_not_found": "文档已删除或不可用"
+  of "bot_not_found","session_not_found": "原角色或会话已不可用，请回到聊天刷新"
+  of "pdf_extraction_unavailable": "整本 PDF 提取不可用（501）；请用原有「材料」入口预览并选发单页"
+  of "document_limit": "超出文档限制（文件 4 MiB、解析文本 256 KiB、最多 512 段）"
+  of "invalid_document_name": "文件名无效，请改用不含路径或控制字符的名称"
+  of "unsupported_document_format": "文档仅支持 TXT、Markdown、CSV、DOCX"
+  of "local_document_unreadable": "无法读取本地普通文件，文件可能已改变或不可用"
+  of "invalid_document","empty_document","unsafe_document": "没有可安全读取的正文：文件为空、损坏或格式无效"
+  of "document_quota": "文档或导入回执额度已满（账号 32 份、会话 8 份、持久回执 4096）"
+  of "document_busy": "服务器正忙，可以稍后手动重试"
+  of "document_upload_conflict": "原操作键与文件、范围不符，或原文档已删除。不会重建原文档"
+  of "document_in_use": "文档正在生成回复；请等回复结束，或回到聊天停止后再删除"
+  of "document_no_match": "没有实质命中，未调用模型。请用原文中更明确的关键词"
+  of "document_summary_limit": "全文超出总结上限，未截断、未调用模型"
+  of "document_scope_changed","document_selection_changed","material_model_changed",
+      "session_model_unavailable","document_repreview_required":
+    "文档、会话或模型目标已变化或不可用，请刷新后重新预览确认"
+  of "reply_in_progress": "该会话已有回复在进行，请先核对历史"
+  else:
+    case status
+    of 404,405: (if op == docList: "此服务器未提供文档接口；原有材料和 PDF 单页不受影响"
+                 else: "文档接口或原位置不可用，请刷新核对")
+    of 501: "此服务器不支持这项文档操作（501），不会改用旧附件"
+    of 413: "超出文档大小限制"
+    of 415: "服务器不支持此文档格式"
+    of 429: "服务器正忙，可以稍后手动重试"
+    of 409: "文档或目标发生冲突，请刷新核对"
+    else: "无法核实文档操作，请检查连接或刷新"
+
+proc newDocumentDesk(m:Model,area=temporaryDocs,source=DocumentSource()):DocumentDesk =
+  DocumentDesk(owner:m.binding,bot:m.scope.bot,session:m.scope.session,area:area,source:source)
+
+proc canUseDocuments*(m:Model):bool =
+  let d = m.documents
+  m.panel == documentsPanel and m.bound and d.owner == m.binding and
+    d.bot == m.scope.bot and d.session == m.scope.session and m.ready and
+    m.phase == idle and m.checkFrom == idle and d.chooser == 0
+
+proc documentJob(m:var Model,call:DocumentRequest,path="") =
+  if not m.canUseDocuments: return
+  inc m.epoch
+  m.documents.work = call
+  m.phase = documentWork
+  submit Job(phase:documentWork,epoch:m.epoch,server:m.server,username:m.username,
+    token:m.token,binding:m.binding,scope:m.scope,document:call,before:path)
+
+proc listDocuments(m:var Model,keepNote=false) =
+  if not m.canUseDocuments: return
+  m.discardDocumentPreview()
+  m.documents.refreshDue = false
+  m.documents.listReady = false
+  if not keepNote: m.note = ""
+  m.documentJob(DocumentRequest(kind:docList,area:m.documents.area))
+
+proc refreshDocuments*(m:var Model) =
+  if m.panel != documentsPanel or not m.bound: return
+  m.discardDocumentPreview()
+  if m.canUseDocuments: m.listDocuments()
+  else: m.documents.refreshDue = true
+
+proc openDocuments*(m:var Model) =
+  if m.panel != home or not m.bound or not m.ready or m.phase != idle or m.checkFrom != idle: return
+  m.documents = m.newDocumentDesk()
+  m.panel = documentsPanel
+  m.documentReceiptHold = true
+  m.listDocuments()
+
+proc leaveDocuments*(m:var Model) =
+  if m.panel != documentsPanel or m.navigationLocked: return
+  if m.phase == documentWork:
+    inc m.epoch
+    invalidate(m.epoch)
+    m.phase = idle
+  let fromSource = m.documents.source.id != ""
+  m.documents = DocumentDesk()
+  m.note = ""
+  m.panel = if fromSource: reading else: home
+
+proc documentRange*(m:var Model,area:DocumentArea) =
+  if not m.canUseDocuments or m.documents.source.id != "" or m.documents.area == area: return
+  m.documents = m.newDocumentDesk(area)
+  m.listDocuments()
+
+proc documentListView*(m:var Model) =
+  if not m.canUseDocuments or m.documents.source.id != "": return
+  let area = m.documents.area
+  m.documents = m.newDocumentDesk(area)
+  m.listDocuments()
+
+proc documentReadAt(m:var Model,id:string,offset,limit:int,page=0) =
+  if not m.canUseDocuments: return
+  m.discardDocumentPreview()
+  m.documents.page = DocumentPage(next: -1)
+  m.documents.hits = @[]
+  m.documents.searched = false
+  m.documents.view = documentRead
+  m.documents.id = id
+  m.note = ""
+  m.documentJob(DocumentRequest(kind:docRead,area:m.documents.area,id:id,offset:offset,limit:limit,page:page))
+
+proc readListedDocument*(m:var Model,id:string,epoch:uint64) =
+  if not m.canUseDocuments or m.epoch != epoch or m.documents.view != documentList: return
+  for item in m.documents.list:
+    if item.id == id:
+      m.documentReadAt(id,0,20)
+      return
+
+proc nextDocumentPage*(m:var Model,epoch:uint64,offset:int) =
+  let d = m.documents
+  if not m.canUseDocuments or m.epoch != epoch or d.view != documentRead or d.page.info.id != d.id or
+      offset < 0: return
+  m.documentReadAt(d.id,offset,20)
+
+proc documentQuery*(m:var Model,value:string,epoch:uint64) =
+  if not m.canUseDocuments or m.epoch != epoch or m.documents.view notin {documentList,documentRead}:return
+  m.documents.query = value
+  m.documents.hits = @[]
+  m.documents.searched = false
+
+proc searchDocuments*(m:var Model,onlyCurrent=false) =
+  if not m.canUseDocuments: return
+  let query = unicode.strip(m.documents.query)
+  if validateUtf8(query) != -1 or '\0' in query or query.runeLen notin 1..120:
+    m.note = "请输入 1–120 字关键词"
+    return
+  m.documents.hits = @[]
+  m.documents.searched = false
+  m.note = ""
+  m.documentJob(DocumentRequest(kind:docSearch,area:m.documents.area,query:query,
+    id:(if onlyCurrent: m.documents.id else: "")))
+
+proc openDocumentHit*(m:var Model,hit:DocumentHit,epoch:uint64) =
+  if not m.canUseDocuments or m.epoch != epoch or hit notin m.documents.hits: return
+  try:
+    let call = hit.source.sourceRequest(m.scope)
+    m.documentReadAt(call.id,call.offset,call.limit,call.page)
+  except ValueError: m.note = "原文位置不可用，请重新搜索"
+
+proc openDocumentSource*(m:var Model,msg:Message,cite:DocumentSource,epoch:uint64) =
+  if m.phase != idle or m.checkFrom != idle or not m.bound or not m.ready or m.epoch != epoch or
+      m.panel != reading or m.selected != msg.id or cite notin msg.documentSources: return
+  for row in m.page.rows:
+    if row.id == msg.id and row.created == msg.created and cite in row.documentSources:
+      try:
+        let call = cite.sourceRequest(m.scope)
+        m.documents = m.newDocumentDesk(cite.area,cite)
+        m.panel = documentsPanel
+        m.documentReceiptHold = true
+        m.documentReadAt(call.id,call.offset,call.limit,call.page)
+      except ValueError: m.note = "原文位置不可用"
+      return
+  m.note = "原消息或其位置已变化，请重新查看"
+
+proc startDocumentPicker*(m:var Model):uint64 =
+  if not m.canUseDocuments or m.documents.view != documentList or not m.documents.listReady: return
+  inc m.epoch
+  m.documents.chooser = m.epoch
+  m.note = ""
+  m.epoch
+
+proc pickedDocument*(m:var Model,serial:uint64,path:string) =
+  if m.panel != documentsPanel or not m.bound or m.phase != idle or m.epoch != serial or
+      serial == 0 or m.documents.chooser != serial: return
+  m.documents.chooser = 0
+  if path != "":
+    m.documentJob(DocumentRequest(kind:docLoadFile,area:m.documents.area),path)
+  elif m.documents.refreshDue:
+    m.listDocuments()
+
+proc stageDocumentWrite*(m:var Model,kind:DocumentOp,epoch:uint64) =
+  let d = m.documents
+  if not m.canUseDocuments or m.epoch != epoch or d.view != documentRead or
+      d.source.id != "" or d.id == "" or d.page.info.id != d.id or kind notin {docCopy,docDelete} or
+      (kind == docCopy and d.area != temporaryDocs): return
+  inc m.epoch
+  m.documents.write = DocumentRequest(kind:kind,area:d.area,id:d.id,name:d.page.info.name,
+    key:(if kind == docCopy: newId() else: ""))
+  m.documents.view = documentWrite
+  m.note = ""
+
+proc confirmDocumentWrite*(m:var Model,epoch:uint64) =
+  let d = m.documents
+  if not m.canUseDocuments or m.epoch != epoch or d.view != documentWrite or
+      d.write.kind notin {docUpload,docCopy,docDelete} or d.area != d.write.area: return
+  m.note = ""
+  m.documentJob(d.write)
+
+proc startDocumentQuestion*(m:var Model,epoch:uint64,mode:string) =
+  let d = m.documents
+  if not m.canUseDocuments or m.epoch != epoch or m.older or not m.page.configured or m.running or
+      d.view != documentRead or d.source.id != "" or d.id == "" or d.page.info.id != d.id or
+      mode notin ["ask","summarize"]: return
+  if m.quote != "" or m.material.name != "" or m.pdfPath != "":
+    m.note = "文档不能与引用或普通材料一起发送。请返回聊天，明确移除后再试"
+    return
+  m.documents.view = documentQuestion
+  m.documents.mode = mode
+  m.documents.question = if mode == "summarize": "请总结这份文档的全文。" else: ""
+  m.note = ""
+
+proc setDocumentQuestion*(m:var Model,value:string,epoch:uint64) =
+  if not m.canUseDocuments or m.epoch != epoch or m.documents.view notin {documentQuestion,documentReview}: return
+  m.discardDocumentPreview()
+  m.documents.question = value
+
+proc previewDocument*(m:var Model) =
+  if not m.canUseDocuments or m.documents.view != documentQuestion or m.older or m.running or
+      not m.page.configured or m.quote != "" or m.material.name != "" or m.pdfPath != "": return
+  let d = m.documents
+  if validateUtf8(d.question) != -1 or '\0' in d.question or d.question.isSpace or d.question.runeLen notin 1..4000:
+    m.note = "请输入 1–4000 字的问题或总结指令"
+    return
+  m.note = ""
+  m.documentJob(DocumentRequest(kind:docPreview,area:d.area,id:d.id,mode:d.mode,question:d.question))
+
+proc confirmDocument*(m:var Model,epoch:uint64) =
+  if not m.documentAuthorized(epoch):
+    if m.panel == documentsPanel:
+      if m.documents.grant.epoch == epoch: m.discardDocumentPreview()
+      m.note = "文档预览已失效，未发送。请重新预览确认"
+    return
+  let g = m.documents.grant
+  let selection = parseJson(g.preview.selection)
+  m.scope.message = newId()
+  m.scope.run = newId()
+  let body = %*{"id":m.scope.message,"botId":m.scope.bot,"sessionId":m.scope.session,
+    "content":g.call.question,"document":selection}
+  m.documentPost = DocumentPost(content:g.call.question,id:g.call.id)
+  m.documents = DocumentDesk()
+  m.note = ""
+  m.panel = home
+  m.documentReceiptHold = false
+  m.request(posting,$body)
+
+proc documentResult(m:var Model,u:Update) =
+  if not m.canUseDocuments: return
+  let call = m.documents.work
+  let d = u.document
+  m.documents.work = DocumentRequest()
+  if call.area != m.documents.area: return
+  if u.status != 200:
+    m.note = documentFeedback(u.status,u.code,call.kind)
+    if call.kind == docRead and m.documents.source.id != "":
+      m.note = "原文已删除或不可用 · " & m.note
+    if call.kind == docList:
+      m.documents.list = @[]
+      m.documents.page = DocumentPage(next: -1)
+      m.documents.hits = @[]
+      m.documents.searched = false
+    if call.kind == docUpload or call.kind == docCopy:
+      if u.status in [0,408,429,500,502,503,504]:
+        m.note.add "；如重试将沿用同一操作键，不会重复建立文档"
+      else:
+        m.documents.write = DocumentRequest()
+        m.documents.view = documentList
+        m.listDocuments(keepNote=true)
+    if call.kind == docDelete and u.status == 404 and u.code == "document_not_found":
+      m.documents = m.newDocumentDesk(call.area)
+      m.note = "文档已删除或不可用，正在刷新清单"
+      m.listDocuments(keepNote=true)
+    if call.kind == docPreview and u.status in [404,409]:
+      m.listDocuments(keepNote=true)
+  else:
+    case call.kind
+    of docLoadFile:
+      m.documents.write = DocumentRequest(kind:docUpload,area:call.area,name:d.name,raw:d.raw,key:newId())
+      m.documents.view = documentWrite
+    of docUpload,docCopy,docDelete:
+      let area = if call.kind == docCopy: libraryDocs else: call.area
+      m.documents = m.newDocumentDesk(area)
+      case call.kind
+      of docUpload: m.note = "文档已导入"
+      of docCopy: m.note = "已复制到个人知识库，原临时文档保留"
+      else: m.note = "已删除，先前已发送的内容或回复不会撤回"
+      m.listDocuments(keepNote=true)
+    of docList:
+      m.documents.list = d.list
+      m.documents.listReady = true
+      m.documents.hits = @[]
+      m.documents.searched = false
+      if m.documents.id != "":
+        var available = false
+        for item in d.list:
+          if item.id == m.documents.id: available = true
+        if not available:
+          m.documents.page = DocumentPage(next: -1)
+          if m.documents.view != documentWrite or m.documents.write.kind != docUpload:
+            m.documents.write = DocumentRequest()
+            m.documents.view = if m.documents.source.id == "": documentList else: documentRead
+          m.note = "文档已删除或在此范围内不可用"
+    of docRead:
+      if m.documents.id == call.id: m.documents.page = d.page
+    of docSearch:
+      m.documents.hits = d.hits
+      m.documents.more = d.more
+      m.documents.searched = true
+      if d.hits.len == 0: m.note = "没有匹配的原文"
+    of docPreview:
+      if not m.documents.refreshDue and m.documents.view == documentQuestion and
+          (call.id,call.mode,call.question) == (m.documents.id,m.documents.mode,m.documents.question):
+        m.roles = u.roles
+        m.sessions = u.list
+        m.catalogItems = @[d.preview.target]
+        m.freezeDocument(call,d.preview)
+      else: m.note = "预览已过时，未发送；请重新预览"
+    else: discard
+  if m.documents.refreshDue and m.canUseDocuments: m.listDocuments(keepNote=true)

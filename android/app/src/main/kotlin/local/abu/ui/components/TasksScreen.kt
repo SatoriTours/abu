@@ -28,14 +28,19 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.rememberTextMeasurer
+import androidx.compose.ui.text.style.LineBreak
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LifecycleEventEffect
+import local.abu.R
 import local.abu.data.Bot
 import local.abu.data.TaskPlan
 import local.abu.data.TaskRecord
@@ -106,27 +111,135 @@ internal fun TasksScreen(
 
     Box(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background).imePadding()) {
         LazyColumn(
-            modifier = Modifier.fillMaxSize(),
+            modifier = Modifier.fillMaxSize().wrapContentWidth().widthIn(max = 720.dp),
             contentPadding = PaddingValues(start = 20.dp, end = 20.dp, top = 16.dp, bottom = 20.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp)
         ) {
             item {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        if (onBack != null) {
-                            TextButton(onClick = onBack) { Text("返回") }
+                val density = LocalDensity.current
+                val textMeasurer = rememberTextMeasurer()
+                val titleStyle = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.SemiBold)
+                val actionStyle = MaterialTheme.typography.labelLarge
+                val refreshEnabled = state.hasToken && !state.busy && !schedules.busy
+                BoxWithConstraints(Modifier.fillMaxWidth()) {
+                    val titleWidth = textMeasurer.measure(
+                        text = "任务与定时",
+                        style = titleStyle,
+                        density = density,
+                    ).size.width
+                    val minTextButtonPx = with(density) { 58.dp.toPx() }
+                    val textButtonHPadPx = with(density) { 24.dp.toPx() }
+                    val backTextWidth = maxOf(
+                        minTextButtonPx,
+                        textMeasurer.measure(
+                            text = "返回对话",
+                            style = actionStyle,
+                            density = density,
+                        ).size.width + textButtonHPadPx,
+                    )
+                    val refreshTextWidth = maxOf(
+                        minTextButtonPx,
+                        textMeasurer.measure(
+                            text = "刷新",
+                            style = actionStyle,
+                            density = density,
+                        ).size.width + textButtonHPadPx,
+                    )
+                    val actionTextWidth = (if (onBack != null) backTextWidth else 0f) + refreshTextWidth
+                    val textLayoutNeeded = actionTextWidth + titleWidth + with(density) { 4.dp.toPx() }
+                    val availableWidth = constraints.maxWidth.toFloat()
+                    val iconButtonPx = with(density) { 48.dp.toPx() }
+                    val iconGapPx = with(density) { 4.dp.toPx() }
+                    val singleRowTitleAvail = availableWidth -
+                        (if (onBack != null) iconButtonPx + iconGapPx else 0f) -
+                        iconButtonPx - iconGapPx
+                    when {
+                        availableWidth >= textLayoutNeeded -> {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Row(Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically) {
+                                    if (onBack != null) {
+                                        TextButton(onClick = onBack) { Text("返回对话") }
+                                    }
+                                    Text("任务与定时", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold)
+                                }
+                                TextButton(
+                                    onClick = onRefresh,
+                                    enabled = refreshEnabled,
+                                ) {
+                                    Text("刷新")
+                                }
+                            }
                         }
-                        Text("任务与定时", fontSize = 22.sp, fontWeight = FontWeight.SemiBold)
-                    }
-                    TextButton(
-                        onClick = onRefresh,
-                        enabled = state.hasToken && !state.busy && !schedules.busy,
-                    ) {
-                        Text("刷新")
+                        titleWidth <= singleRowTitleAvail - 1f -> {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                if (onBack != null) {
+                                    IconButton(
+                                        onClick = onBack,
+                                        modifier = Modifier.size(48.dp),
+                                    ) {
+                                        Icon(painterResource(R.drawable.ic_arrow_back), contentDescription = "返回对话")
+                                    }
+                                    Spacer(Modifier.width(4.dp))
+                                }
+                                Text(
+                                    "任务与定时",
+                                    style = MaterialTheme.typography.titleLarge,
+                                    fontWeight = FontWeight.SemiBold,
+                                    maxLines = 1,
+                                    softWrap = false,
+                                    modifier = Modifier.weight(1f),
+                                )
+                                Spacer(Modifier.width(4.dp))
+                                IconButton(
+                                    onClick = onRefresh,
+                                    enabled = refreshEnabled,
+                                    modifier = Modifier.size(48.dp),
+                                ) {
+                                    Icon(painterResource(R.drawable.ic_refresh), contentDescription = "刷新")
+                                }
+                            }
+                        }
+                        else -> {
+                            Column(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalArrangement = Arrangement.spacedBy(2.dp),
+                            ) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    if (onBack != null) {
+                                        IconButton(
+                                            onClick = onBack,
+                                            modifier = Modifier.size(48.dp),
+                                        ) {
+                                            Icon(painterResource(R.drawable.ic_arrow_back), contentDescription = "返回对话")
+                                        }
+                                    }
+                                    Spacer(Modifier.weight(1f))
+                                    IconButton(
+                                        onClick = onRefresh,
+                                        enabled = refreshEnabled,
+                                        modifier = Modifier.size(48.dp),
+                                    ) {
+                                        Icon(painterResource(R.drawable.ic_refresh), contentDescription = "刷新")
+                                    }
+                                }
+                                Text(
+                                    "任务与定时",
+                                    style = titleStyle.copy(lineBreak = LineBreak.Heading),
+                                    fontWeight = FontWeight.SemiBold,
+                                    modifier = Modifier.fillMaxWidth(),
+                                )
+                            }
+                        }
                     }
                 }
             }

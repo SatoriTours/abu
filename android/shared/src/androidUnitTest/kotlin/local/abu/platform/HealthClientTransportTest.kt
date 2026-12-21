@@ -7,15 +7,51 @@ import java.io.BufferedInputStream
 import java.io.IOException
 import java.net.InetAddress
 import java.net.ServerSocket
+import java.net.Socket
 import java.net.SocketTimeoutException
 import java.security.MessageDigest
 import java.util.concurrent.FutureTask
 import java.util.concurrent.TimeUnit
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import kotlin.test.*
 
 class HealthClientTransportTest {
+    @Test fun idleSocketIsRetiredAndNextReadGetsAFreshConnection() = runBlocking<Unit> {
+        ServerSocket(0, 2, InetAddress.getByName("127.0.0.1")).use { listener ->
+            listener.soTimeout = 4_000
+            val url = "http://127.0.0.1:${listener.localPort}"
+            fun Socket.answer(path: String) {
+                soTimeout = 4_000
+                val input = BufferedInputStream(getInputStream())
+                assertEquals("GET /$path HTTP/1.1", line(input))
+                while (line(input).isNotEmpty()) { /* Consume headers. */ }
+                val response = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\nok"
+                getOutputStream().write(response.encodeToByteArray())
+            }
+            // Scale down the production idle interval while using the real Ktor/OkHttp engine.
+            createHealthHttpClient(idleSeconds = 1).use { client ->
+                withTimeout(10_000) {
+                    fun get(path: String) = async(Dispatchers.IO) { client.get("$url/$path").bodyAsText() }
+                    val first = get("prime")
+                    listener.accept().use { socket ->
+                        socket.answer("prime")
+                        assertEquals("ok", first.await())
+                        val second = get("reuse")
+                        socket.answer("reuse")
+                        assertEquals("ok", second.await())
+                        assertEquals(-1, socket.getInputStream().read(), "Client must retire idle connection")
+                    }
+                    val third = get("fresh")
+                    listener.accept().use { it.answer("fresh") }
+                    assertEquals("ok", third.await())
+                }
+            }
+        }
+    }
+
     @Test fun committedWriteWithLostHeadersIsNotReplayed() = runBlocking<Unit> {
         // An HTTP proxy may silently close after reading the full body. A reused connection
         // exercises OkHttp's real response-header recovery (a fresh route might not be retried).

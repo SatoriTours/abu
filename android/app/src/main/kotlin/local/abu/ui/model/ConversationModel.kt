@@ -43,22 +43,24 @@ internal fun findMessageSnippet(
     maxLength: Int = 44,
 ): String? {
     val needle = query.trim()
-    if (needle.isEmpty()) return null
+    if (needle.isEmpty() || maxLength <= 0) return null
     for (msg in messages.asReversed()) {
-        val sources = listOf(msg.reply, msg.content)
+        val sources = listOf(msg.reply, msg.content, msg.materialName)
         for (source in sources) {
             if (source.isBlank()) continue
             val normalized = source.replace(Regex("\\s+"), " ").trim()
             val hit = normalized.indexOf(needle, ignoreCase = true)
             if (hit >= 0) {
-                if (normalized.length <= maxLength) return normalized
-                val half = ((maxLength - needle.length).coerceAtLeast(8)) / 2
-                val start = (hit - half).coerceAtLeast(0)
-                val end = (start + maxLength).coerceAtMost(normalized.length)
-                val adjustedStart = (end - maxLength).coerceAtLeast(0)
-                val prefix = if (adjustedStart > 0) "…" else ""
-                val suffix = if (end < normalized.length) "…" else ""
-                return prefix + normalized.substring(adjustedStart, end) + suffix
+                val length = normalized.codePointCount(0, normalized.length)
+                if (length <= maxLength) return normalized
+                val hitPoint = normalized.codePointCount(0, hit)
+                val context = (maxLength - needle.codePointCount(0, needle.length)).coerceAtLeast(0) / 2
+                val start = (hitPoint - context).coerceIn(0, length - maxLength)
+                val from = normalized.offsetByCodePoints(0, start)
+                val to = normalized.offsetByCodePoints(from, maxLength)
+                val prefix = if (from > 0) "…" else ""
+                val suffix = if (to < normalized.length) "…" else ""
+                return prefix + normalized.substring(from, to) + suffix
             }
         }
     }
@@ -154,12 +156,25 @@ fun formatPreview(messages: List<ChatMessage>): String {
     val last = messages.last()
     val answered = last.reply.isNotBlank() &&
         (last.replyStatus == "completed" || last.replyStatus == "interrupted")
-    val raw = if (answered) last.reply else last.content
+    val raw = when {
+        answered -> last.reply
+        last.materialName.isNotBlank() -> "附件 · " + last.materialName
+        else -> last.content
+    }
     val firstLine = raw.lineSequence()
         .map { it.trim() }
         .firstOrNull { it.isNotEmpty() }
         .orEmpty()
-    return firstLine
+    val preview = plainPreview(firstLine)
+    val short = truncateCodePoints(preview, 80)
+    return if (short.length < preview.length) "$short…" else short
+}
+
+internal fun searchPreview(snippet: String, query: String): String =
+    plainPreview(snippet).takeIf { it.contains(query, ignoreCase = true) } ?: snippet
+
+private fun plainPreview(firstLine: String): String =
+    firstLine
         .replace(Regex("^>+\\s+"), "")
         .replace(Regex("^#{1,6}\\s+"), "")
         .replace(Regex("^(?:[-*+]|\\d+[.)])\\s+"), "")
@@ -169,5 +184,4 @@ fun formatPreview(messages: List<ChatMessage>): String {
         .replace(Regex("\\*([^*]+)\\*"), "$1")
         .replace(Regex("(?<![\\w])_([^_]+)_(?![\\w])"), "$1")
         .trim()
-        .ifEmpty { raw.trim() }
-}
+        .ifEmpty { firstLine }

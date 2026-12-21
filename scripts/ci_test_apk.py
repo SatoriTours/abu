@@ -487,7 +487,16 @@ def publish(repository, folder, backend_folder, run_id, attempt, build, commit_s
     if release is not None and not release.get("prerelease"):
         raise ValueError("同名 " + TEST_RELEASE_TAG + " 不是预发行（可能是正式发行），拒绝覆盖。")
 
-    previous_sha = previous_source_sha((release or {}).get("body"))
+    # Job 排队按就绪时间而非提交顺序；同一 SHA 的旧 run 重试也会通过 main_head。
+    # 只比较已公开的首行链接，不能用可能仅上传一半的资产列表判断。
+    body = (release or {}).get("body") or ""
+    first_asset = body.partition("\n")[0].strip().rsplit("/", 1)[-1].removesuffix(")")
+    published = run_key(first_asset)
+    if published and published[0] == "apk" and published[1] > (build, attempt):
+        print("测试入口已指向较新构建，跳过本次投递。")
+        return None
+
+    previous_sha = previous_source_sha(body)
     summary = build_summary(repository, previous_sha, commit_sha, release is None)
 
     if release is None:

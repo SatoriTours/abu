@@ -1,0 +1,26 @@
+布灵 · Abu Desktop
+版本见 VERSION。此包不含账号、私钥、测试服务器、模型或第三方 DLL。应用不下载、自动更新或运行网络上的程序。
+
+环境
+- Linux x86_64：GTK 4.14+、glibc 2.39+ 兼容系统、中文字体、OpenSSL 3、系统 CA。桌面菜单按默认用户数据目录安装。托盘需要桌面提供 StatusNotifierWatcher 和 Host；系统通知需会话 D-Bus 服务。可选 secret-tool + Secret Service；本地 PDF 选页需已有 /usr/bin/pdftoppm。
+- Windows 10/11 x64：使用系统 WinHTTP、Schannel 和系统证书信任链，不需要自行下载、复制 DLL 或安装根证书。直连家庭服务，不自动使用 Windows 凭据、Cookie 或代理。不支持必须通过系统代理的网络。安装版与便携版均用系统 Windows.Data.Pdf 本地转换选中页，无需额外程序。仅支持普通本地文件；最多 32 MiB、页码 1–9999、图片 512 KiB，超时可取消或改用单页图片。不把额外文件放入安装器管理目录。
+- 可选组件均不自动安装。无密钥库时仅保留内存登录。生产版仅连接输入的 HTTPS 服务器，不跟随重定向。使用模型或远端任务可能计费。Gmail 只读授权和普通外部链接需显式确认。
+
+安全使用与安装
+1. 从另一个可信渠道取得整个归档的 SHA-256。不要只信同目录附带的校验文件。运行任何程序前，先用 sha256sum 或 Get-FileHash -Algorithm SHA256 核对原始归档；不一致就停止。没有代码签名，不信任来源时请勿执行。
+2. 在新的个人目录解压，不覆盖现有文件。便携运行：Linux ./abu；Windows .\abu.exe。关闭所有正在运行的窗口再安装、升级、回滚或卸载；从安装目录外的可信解压目录运行安装器，勿用管理员或 root。
+3. 在终端中使用下列命令。Windows 将 ./abu-setup 换成 .\abu-setup.exe；ARCHIVE 为原始 ZIP 或 tar.gz 的本地路径，SHA256 为独立核实的完整 64 位十六进制值；含空格的路径请加引号。
+    ./abu-setup check ARCHIVE SHA256
+    ./abu-setup install ARCHIVE SHA256
+    ./abu-setup status
+    ./abu-setup upgrade ARCHIVE SHA256
+    ./abu-setup rollback
+    ./abu-setup uninstall
+   check 只校验包并显示平台与版本，不安装。升级前用已受信的安装器检查新包；upgrade 只接受更高版本，保留上一个版本。rollback 切换当前与上一版本。操作不自动执行新程序。
+4. Linux 安装至 ~/.local/share/abu-desktop/current，创建 local.abu.Desktop.desktop；Windows 安装至 %LOCALAPPDATA%\Programs\abu-desktop\current，直接运行其中的 abu.exe。升级或卸载校验文件清单，出现额外文件、修改或同名未知目标时停止，不强制覆盖。中断导致目录异常时请先备份并核对当前、previous、switching 和锁目录，不要盲删。
+5. 卸载仅移除安装器管理的程序和菜单，保留个人数据及外部运行库。要清除保存的凭据，请在卸载前从主窗口注销并确认没有清除失败提示。
+
+窗口与通知
+左栏直接选角色。右上「历史」可筛选或新开独立对话，按 Esc 或点击遮罩收起。窄窗左上打开角色列表。预览仅来自本次登录已加载的消息，不写入本地配置。
+Omarchy / Arch 系统包使用 abu-desktop 命令和菜单，用户安装器保留独立入口；配置按同一系统用户共享，首个主窗口持有写入权。
+Ctrl+Shift+N 新建独立窗口，单独登录且不读写主窗口凭据和草稿。Ctrl+N 新会话；Ctrl+K 搜所有角色，Ctrl+F 本会话，点击范围可选当前角色；Ctrl+, 打开设置；Esc 在聊天输入框停止生成，子页优先返回；Enter 发送，Shift+Enter 换行。设置中可隐藏到托盘，点击托盘图标恢复。没有托盘时保持窗口可见；关闭窗口即退出该实例。任务通知仅本次窗口显式开启，按当前角色轮询最近任务，正文不进入通知。第一次读取作为基线，不通知旧任务。详情以服务器记录为准；退出不会取消已提交的远端任务。

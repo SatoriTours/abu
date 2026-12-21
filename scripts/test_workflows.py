@@ -1,6 +1,8 @@
 """静态核对发布流水线：触发方式、权限边界与共用的签名模块。"""
 
 from pathlib import Path
+import subprocess
+import sys
 import unittest
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -45,6 +47,48 @@ def top_level(text):
 class CiWorkflowTest(unittest.TestCase):
     def setUp(self):
         self.jobs = job_blocks(CI)
+
+    def test_branch_builds_cannot_cancel_each_other_or_elevate(self):
+        triggers = top_level(CI)["on"]
+        self.assertEqual(["push:", "branches: ['**']", "workflow_dispatch:"],
+                         [line.strip() for line in triggers.splitlines() if line.strip()])
+        self.assertNotIn("concurrency", top_level(CI))
+        for name, job in self.jobs.items():
+            if "secrets." in job or "contents: write" in job:
+                self.assertIn(MAIN_GUARD, job)
+            if name.startswith("publish-"):
+                self.assertIn("concurrency:", job)
+                self.assertIn("queue: max", job)
+            else:
+                self.assertNotIn("concurrency:", job)
+        self.assertNotIn("cancel-in-progress: true", CI)
+        self.assertNotIn("secrets: inherit", CI)
+        self.assertIn("uses: ./.github/workflows/desktop.yml", self.jobs["desktop"])
+
+    def test_native_builds_are_independent_read_only_and_pinned(self):
+        path = ROOT / ".github/workflows/desktop.yml"
+        self.assertTrue(path.is_file())
+        workflow = path.read_text(encoding="utf-8")
+        self.assertEqual("workflow_call:", top_level(workflow)["on"].strip())
+        self.assertEqual("contents: read", top_level(workflow)["permissions"].strip())
+        self.assertNotIn("secrets.", workflow)
+        self.assertNotIn(": write", workflow)
+        self.assertNotIn("windows-check", workflow)
+        for marker in ("fail-fast: false", "windows-2022", "ubuntu-24.04", "x86_64-w64-mingw32",
+                       "--atleast-version=4.14 gtk4", "repository: SatoriTours/Leaf",
+                       "desktop/LEAF_COMMIT", "ref: ${{ steps.lock.outputs.sha }}",
+                       "git -C leaf rev-parse HEAD", "go-version-file: backend/go.mod",
+                       "nim-2.2.6-linux_x64.tar.xz", "nim-2.2.6-windows_x64.zip",
+                       "release.py build", "release.py test", "release.py pack",
+                       "scripts/package_arch.sh", "Omarchy-Arch", "if-no-files-found: error"):
+            self.assertIn(marker, workflow)
+        for text in (CI, CHECKS, workflow, RELEASE, ACTION):
+            for line in text.splitlines():
+                if "uses:" in line and "./" not in line:
+                    self.assertRegex(line, r"@[0-9a-f]{40}(?:\s|$)")
+            for job in job_blocks(text).values() if "jobs:" in text else ():
+                if "runs-on:" in job:
+                    self.assertRegex(job, r"timeout-minutes: [1-9][0-9]*")
 
     def test_debug_artifact_is_still_produced_on_main_push(self):
         call = self.jobs["test-and-package"]
@@ -171,7 +215,7 @@ class ChecksWorkflowTest(unittest.TestCase):
         self.jobs = job_blocks(CHECKS)
 
     def test_backend_artifact_is_built_after_go_tests_and_uploaded_separately(self):
-        checks_job = job_blocks(CHECKS)["test-and-package"]
+        checks_job = self.jobs["server"]
         self.assertIn("go build ./...", checks_job)
         self.assertIn("go vet ./...", checks_job)
         self.assertIn("go test -race", checks_job)
@@ -198,7 +242,7 @@ class ChecksWorkflowTest(unittest.TestCase):
         # 顺序：Go 测试 -> Linux 构建 -> 上传后端工件
         self.assertLess(checks_job.index("go test -race"), checks_job.index("CGO_ENABLED=0"))
         self.assertLess(checks_job.index("CGO_ENABLED=0"), checks_job.index("name: abu-backend-linux-amd64"))
-        # 只读、无 secrets，后端工件不进测试预发行也不进正式发布
+        # 检查只读，无 secrets；联合投递仅在调用方 main push 中执行。
         self.assertNotIn("contents: write", CHECKS)
         self.assertNotIn("secrets.", CHECKS)
         self.assertEqual(1, CI.count("name: abu-backend-linux-amd64"))
@@ -208,7 +252,13 @@ class ChecksWorkflowTest(unittest.TestCase):
         self.assertIn("workflow_call:", triggers)
         self.assertNotIn("push:", triggers)
         self.assertNotIn("workflow_dispatch", triggers)
-        self.assertEqual(["test-and-package"], list(self.jobs))
+        self.assertEqual({"test-and-package", "server"}, set(self.jobs))
+        for name, kind in (("test-and-package", "android"), ("server", "server")):
+            job = self.jobs[name]
+            self.assertNotIn("needs:", job)
+            self.assertIn("scripts/ci_artifacts.py " + kind, job)
+            self.assertIn("name: ${{ steps.package.outputs.name }}", job)
+        self.assertIn("apksigner", self.jobs["test-and-package"])
         self.assertIn("permissions:\n  contents: read", CHECKS)
         self.assertNotIn("contents: write", CHECKS)
         self.assertNotIn("secrets.", CHECKS)
@@ -233,6 +283,102 @@ class SigningContractTest(unittest.TestCase):
             self.assertNotIn("curl ", text)
             self.assertNotIn("git ls-remote", text)
         self.assertIn("gh ", CI + RELEASE)
+
+
+
+
+class DesktopSyncWorkflowTest(unittest.TestCase):
+    """桌面 Linux CI 接入真实 Go 家庭服务同步联测的行为契约。"""
+
+    def setUp(self):
+        self.workflow = (ROOT / ".github/workflows/desktop.yml").read_text(encoding="utf-8")
+        self.release = (ROOT / "desktop/release.py").read_text(encoding="utf-8")
+
+    def steps(self):
+        blocks = {}
+        current = None
+        for line in self.workflow.splitlines():
+            if line.startswith("      - name: "):
+                current = line.strip()[2:]
+                blocks[current] = [line]
+            elif current is not None:
+                blocks[current].append(line)
+        return {name: "\n".join(lines) for name, lines in blocks.items()}
+
+    def release_cli(self, *arguments):
+        return subprocess.run(
+            [sys.executable, "-B", str(ROOT / "desktop/release.py"), *arguments],
+            cwd=ROOT, capture_output=True, text=True, timeout=30)
+
+    def test_linux_caches_backend_modules_once_without_writing_sums(self):
+        steps = self.steps()
+        cache = [name for name, body in steps.items() if "go mod download" in body]
+        self.assertEqual(1, len(cache), list(steps))
+        body = steps[cache[0]]
+        self.assertIn("if: runner.os == 'Linux'", body)
+        self.assertIn("working-directory: backend", body)
+        self.assertNotIn("go get", body)
+        self.assertNotIn("go mod tidy", body)
+        # 下载后必须确认 go.mod/go.sum 未被改写。
+        self.assertIn("go.mod", body)
+        self.assertIn("go.sum", body)
+        self.assertIn("--exit-code", body)
+        tests = [name for name, body in steps.items() if "release.py test" in body]
+        self.assertEqual(2, len(tests), tests)
+        self.assertLess(self.workflow.index(cache[0]), self.workflow.index("release.py test"))
+
+    def test_only_linux_test_step_passes_the_backend_snapshot(self):
+        steps = self.steps()
+        linux = [body for body in steps.values()
+                 if "release.py test" in body and "runner.os == 'Linux'" in body]
+        windows = [body for body in steps.values()
+                   if "release.py test" in body and "runner.os == 'Windows'" in body]
+        self.assertEqual(1, len(linux), list(steps))
+        self.assertEqual(1, len(windows), list(steps))
+        self.assertIn('--backend "$GITHUB_WORKSPACE/backend"', linux[0])
+        self.assertNotIn("--backend", windows[0])
+        self.assertNotIn("BUILD_ROOT/backend", self.workflow)
+        self.assertNotIn("windows-check", self.workflow)
+        self.assertNotIn("secrets.", self.workflow)
+        self.assertLess(self.workflow.index("release.py test"),
+                        self.workflow.index("release.py pack"))
+
+    def test_release_cli_exposes_backend_only_for_linux(self):
+        listed = self.release_cli("--help")
+        self.assertEqual(0, listed.returncode, listed.stderr)
+        self.assertIn("--backend", listed.stdout)
+        rejected = self.release_cli(
+            "test", "--target", "windows", "--out", str(ROOT / "unused-out"),
+            "--leaf", str(ROOT), "--backend", str(ROOT))
+        self.assertEqual(2, rejected.returncode, rejected.stderr)
+        self.assertIn("--backend", rejected.stderr)
+        self.assertIn("linux", rejected.stderr.lower())
+
+    def test_integration_is_opt_in_offline_and_propagates_failures(self):
+        self.assertIn('parser.add_argument("--backend"', self.release)
+        self.assertIn("def sync_integration(", self.release)
+        body = self.release[self.release.index("def test():"):self.release.index("def verify_binary")]
+        guard = body.index("if args.backend:")
+        self.assertIn("sync_integration(", body[guard:])
+        self.assertNotIn("sync_integration(", body[:guard])
+        region = self.release[self.release.index("def sync_integration("):self.release.index("def test():")]
+        # 临时模块只读引用后端，不修改后端模块；离线 Go 构建。
+        self.assertIn("tests/household.go", region)
+        self.assertIn('"-mod=readonly"', region)
+        self.assertIn("TemporaryDirectory", region)
+        self.assertIn("replace abu.local/backend => ", region)
+        for flag in ('CGO_ENABLED="0"', 'GOPROXY="off"', 'GOSUMDB="off"',
+                     'GOTOOLCHAIN="local"', 'GOWORK="off"'):
+            self.assertIn(flag, region)
+        for case in ("tests/features_test.nim", "tests/chat_sync_test.nim", "tests/gtk_chat_sync.py"):
+            self.assertIn(case, region)
+        self.assertIn('"xvfb-run"', region)
+        # 每个子进程都有有限超时，失败直接抛出而不是被吞掉。
+        self.assertRegex(region, r"timeout=\d+")
+        self.assertIn("check=True", region)
+        self.assertNotIn("except", region)
+        self.assertNotIn("check=False", self.release)
+        self.assertNotIn("|| true", self.release)
 
 
 if __name__ == "__main__":

@@ -85,6 +85,8 @@ internal fun SettingsScreen(
         Column(
             Modifier
                 .fillMaxSize()
+                .wrapContentWidth()
+                .widthIn(max = 680.dp)
                 .verticalScroll(rememberScrollState())
                 .padding(horizontal = 18.dp, vertical = 18.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp),
@@ -181,16 +183,16 @@ private fun SettingsEntryRow(title: String, subtitle: String, onClick: () -> Uni
             horizontalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                Text(title, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+                Text(title, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
                 Text(
                     subtitle,
-                    style = MaterialTheme.typography.bodySmall,
+                    style = MaterialTheme.typography.bodyMedium,
                     color = colors.onSurfaceVariant,
-                    maxLines = 1,
+                    maxLines = 2,
                     overflow = TextOverflow.Ellipsis,
                 )
             }
-            Text("›", color = colors.onSurfaceVariant)
+            Text("›", style = MaterialTheme.typography.titleLarge, color = colors.primary)
         }
     }
 }
@@ -209,7 +211,7 @@ private fun SettingsPageHeader(title: String, backLabel: String = "返回", onBa
 @Composable
 private fun AppearanceSettingsPage(theme: ThemePreference, onBack: () -> Unit) {
     val colors = MaterialTheme.colorScheme
-    Column(Modifier.fillMaxSize().background(colors.background)) {
+    Column(Modifier.fillMaxSize().background(colors.background).wrapContentWidth().widthIn(max = 680.dp).verticalScroll(rememberScrollState())) {
         SettingsPageHeader("外观", onBack = onBack)
         Text(
             "只影响本机显示，不改变账号或会话数据。",

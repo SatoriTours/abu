@@ -87,7 +87,7 @@ internal fun GeneratedCenter(
         LaunchedEffect(state, author?.id) { state.refreshCenter() }
     }
 
-    Column(Modifier.fillMaxSize().imePadding()) {
+    Column(Modifier.fillMaxSize().imePadding().wrapContentWidth().widthIn(max = 720.dp)) {
         if (route != GeneratedRoute.Center || author != null) {
             Row(Modifier.fillMaxWidth().padding(end = 16.dp), verticalAlignment = Alignment.CenterVertically) {
                 IconButton(onClick = ::back, enabled = !state.busy) {

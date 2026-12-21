@@ -74,7 +74,7 @@ func (s *chatStore) lookupHandoff(w http.ResponseWriter, r *http.Request) {
 		}
 		ticket.Opened = true
 	}
-	if putRow(s, "message", m) != nil {
+	if s.saveReply(m) != nil {
 		apiError(w, 500, "storage_failed")
 		return
 	}

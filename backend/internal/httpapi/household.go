@@ -161,7 +161,7 @@ func (h *Household) privateHandler() http.Handler {
 			h.taskEvents(w, r, username)
 			return
 		}
-		if r.URL.Path == "/api/chat/replies/stream" {
+		if r.URL.Path == "/api/chat/replies/stream" || r.URL.Path == "/api/chat/sync" || r.URL.Path == "/api/chat/read" {
 			login, ok := h.accounts.SessionContext(token, username)
 			if !ok {
 				apiError(w, 401, "unauthorized")

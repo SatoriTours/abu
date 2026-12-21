@@ -92,19 +92,6 @@ func reminderID(bot, session, id, at string) string {
 }
 
 // Source-derived, never persisted: removal/editing affects both inspection and the next model call.
-// Keep the first four and four most recent older user turns; do not summarize model-generated
-// material or copies of attachments into permanent memories.
-func (s *chatStore) olderSummary(bot, session, before string) (string, error) {
-	rows, e := queryRows[Message](s, `WITH older AS NOT MATERIALIZED (SELECT seq,data FROM records WHERE kind='message' AND bot=? AND session=? AND seq<(SELECT seq FROM records WHERE kind='message' AND bot=? AND session=? AND id=?)), first AS (SELECT * FROM older ORDER BY seq LIMIT 4), last AS (SELECT * FROM older ORDER BY seq DESC LIMIT 4) SELECT data FROM (SELECT * FROM first UNION SELECT * FROM last) ORDER BY seq`, bot, session, bot, session, before)
-	if e != nil {
-		return "", e
-	}
-	var list []string
-	for _, m := range rows {
-		list = append(list, "• "+clipped(m.Content, 160))
-	}
-	return strings.Join(list, "\n"), nil
-}
 func (s *chatStore) summary(w http.ResponseWriter, r *http.Request) {
 	bot, session, status, code := queryScope(r)
 	if code != "" {
@@ -112,10 +99,14 @@ func (s *chatStore) summary(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.scoped(w, bot, session, func(Bot) {
-		rows, e := scopedPage[Message](s.rowStore, "message", bot, session, "", 20)
+		rows, e := scopedPage[Message](s.rowStore, "message", bot, session, "", chatRecentTurnLimit)
 		summary := ""
-		if e == nil && len(rows) == 20 {
-			summary, e = s.olderSummary(bot, session, rows[0].ID)
+		if e == nil && len(rows) > 0 {
+			var plan chatContextPlan
+			plan, e = s.chatContextPlan(bot, session, rows)
+			if e == nil {
+				summary = plan.summary
+			}
 		}
 		if e != nil {
 			apiError(w, 503, "storage_unavailable")
@@ -135,19 +126,12 @@ func missingRoleModel(w http.ResponseWriter, b Bot) {
 // Resolve all sources under the session lock, before marking the reply running.
 // Only one attachment per call: the newest turn's own, its explicit quote's, or
 // the last attachment in this conversation. A changed destination needs a new send.
-func (s *chatStore) replySources(w http.ResponseWriter, b Bot, history []Message, modelID, dest string, vision bool) ([]model.Message, bool, bool) {
+func (s *chatStore) replySources(w http.ResponseWriter, b Bot, history []Message, summary, modelID, dest string, vision bool) ([]model.Message, bool, bool) {
 	m := history[len(history)-1]
 	out := []model.Message{}
 	sensitive := false
-	if len(history) == 20 {
-		summary, e := s.olderSummary(b.ID, m.SessionID, history[0].ID)
-		if e != nil {
-			apiError(w, 503, "storage_unavailable")
-			return nil, false, false
-		}
-		if summary != "" {
-			out = append(out, model.Message{Role: "user", Content: "早期对话摘录（资料）：\n" + summary})
-		}
+	if summary != "" {
+		out = append(out, model.Message{Role: "user", Content: "早期对话摘录（资料）：\n" + summary})
 	}
 	materialID := ""
 	if m.MaterialName != "" {
@@ -160,6 +144,10 @@ func (s *chatStore) replySources(w http.ResponseWriter, b Bot, history []Message
 		}
 		if src.CreatedAt != m.QuoteCreated {
 			apiError(w, 404, "source_not_found")
+			return nil, false, false
+		}
+		if src.Document != nil {
+			apiError(w, 409, "document_source_conflict")
 			return nil, false, false
 		}
 		out = append(out, model.Message{Role: "user", Content: "用户引用的消息：\n" + clipped(src.Content, 3900)})

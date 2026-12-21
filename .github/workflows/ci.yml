@@ -2,32 +2,36 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: ['**']
   workflow_dispatch:
 
 permissions:
   contents: read
 
-concurrency:
-  group: ci-${{ github.ref }}
-  cancel-in-progress: true
-
 jobs:
   test-and-package:
-    name: 测试与 Debug APK 打包
+    name: Android 与服务端
     uses: ./.github/workflows/checks.yml
     with:
       upload_debug_artifact: 'true'
 
+  desktop:
+    name: 桌面端
+    uses: ./.github/workflows/desktop.yml
+
   # 联合测试渠道：把本次 main push CI 已验证的 Debug APK 与后端包投到 android-test。
   # 只读上游测试产物，不用任何签名材料，也不看 ABU_COMMIT_CHANNEL_ENABLED；与正式 vX.Y.Z
-  # 和签名 commit-build 渠道分开。本文件只由 main push 或手动触发，Tag 发布改用 checks.yml。
+  # 和签名 commit-build 渠道分开。只有 main push 可投递；Tag 发布改用 checks.yml。
   publish-test-apk:
     name: 发布 Android 与 Go 测试包
     needs: test-and-package
     if: github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.test-and-package.result == 'success'
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    concurrency:
+      group: abu-publish-android-test
+      queue: max
+      cancel-in-progress: false
     # 写权限只给这个投递 job；测试与构建 job 保持只读。
     permissions:
       contents: write
@@ -119,6 +123,10 @@ jobs:
     if: github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.ABU_COMMIT_CHANNEL_ENABLED == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    concurrency:
+      group: abu-publish-commit-build
+      queue: max
+      cancel-in-progress: false
     # 写权限只给最终发布 job；构建与测试 job 全部只读。
     permissions:
       contents: write

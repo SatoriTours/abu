@@ -17,6 +17,34 @@ import kotlin.coroutines.cancellation.CancellationException
 import kotlin.test.*
 
 class ChatClientTest {
+    @Test fun syncIsRoleScopedAndReadIsExplicitAndVersioned() = runBlocking {
+        var reads = 0
+        HttpClient(MockEngine { req ->
+            assertEquals("Bearer auth", req.headers[HttpHeaders.Authorization])
+            if (req.method == HttpMethod.Get) {
+                assertEquals("/api/chat/sync", req.url.encodedPath)
+                assertEquals("leaf", req.url.parameters["botId"])
+                val role = if (req.url.parameters["cursor"] == "bad") "abu" else "leaf"
+                respond("""{"cursor":"next","directory":"dir","sessions":[{"botId":"$role","sessionId":"default","version":"v2","unread":true}]}""")
+            } else {
+                reads++
+                assertEquals("/api/chat/read", req.url.encodedPath)
+                assertTrue((req.body as TextContent).text.contains("\"version\":\"v2\""))
+                respond("""{"read":true}""")
+            }
+        }).use { http ->
+            val client = ChatClient(http)
+            val snapshot = client.syncChat("auth", "leaf")
+            assertEquals("next", snapshot.cursor)
+            val row = snapshot.sessions.getValue("default")
+            assertTrue(row.unread)
+            assertFailsWith<ChatException> { client.syncChat("auth", "leaf", "bad") }
+            assertEquals(0, reads)
+            client.readChat("auth", "leaf", "default", row.version)
+            assertEquals(1, reads)
+        }
+    }
+
     @Test fun browsingStepsSurviveRefresh() = runBlocking {
         val steps = """[{"tool":"browse","route":"chromium","status":"ok","sources":["https://go.dev/blog/"]},{"tool":"open","route":"chromium","status":"verification","handoff":{"id":"manual-1","url":"https://go.dev/blog/go1.25","revision":2,"expires":1999999999}}]"""
         HttpClient(MockEngine {

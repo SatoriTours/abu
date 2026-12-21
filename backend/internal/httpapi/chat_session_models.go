@@ -184,6 +184,7 @@ func (s *chatStore) setSessionModel(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		s.sessions = sessions
+		s.wakeChat(bot.ID, true)
 		writeJSON(w, 200, session)
 	}); code != "" {
 		apiError(w, status, code)

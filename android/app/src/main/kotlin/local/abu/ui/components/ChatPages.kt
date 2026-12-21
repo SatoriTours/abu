@@ -30,6 +30,7 @@ internal fun ChatSessionListPage(
     botName: String,
     sessions: List<ChatSessionInfo>,
     currentId: String,
+    unread: Set<String>,
     models: List<RoleModel>,
     busy: Boolean,
     error: String?,
@@ -41,14 +42,14 @@ internal fun ChatSessionListPage(
 ) {
     val colors = MaterialTheme.colorScheme
     var title by remember { mutableStateOf("") }
-    Column(Modifier.fillMaxSize().background(colors.background)) {
+    Column(Modifier.fillMaxSize().background(colors.background).wrapContentWidth().widthIn(max = 720.dp)) {
         Row(
             Modifier.fillMaxWidth().padding(start = 8.dp, end = 16.dp, top = 8.dp, bottom = 4.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             TextButton(onClick = onBack) { Text("返回对话") }
             Text(
-                botName + " 的会话",
+                "历史对话 · $botName",
                 fontSize = 20.sp,
                 fontWeight = FontWeight.SemiBold,
                 maxLines = 1,
@@ -60,10 +61,10 @@ internal fun ChatSessionListPage(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            OutlinedTextField(
+            AbuTextField(
                 value = title,
                 onValueChange = { if (it.length <= 120) title = it },
-                placeholder = { Text("新会话标题（可选）") },
+                placeholder = "新对话标题（可选）",
                 singleLine = true,
                 enabled = !busy,
                 modifier = Modifier.weight(1f),
@@ -75,8 +76,8 @@ internal fun ChatSessionListPage(
                 },
                 enabled = !busy,
                 shape = RoundedCornerShape(12.dp),
-                modifier = Modifier.height(46.dp),
-            ) { Text("新建") }
+                modifier = Modifier.heightIn(min = 48.dp),
+            ) { Text("新对话") }
         }
         error?.takeIf { it.isNotBlank() }?.let {
             Text(it, Modifier.padding(horizontal = 18.dp, vertical = 6.dp), style = MaterialTheme.typography.bodySmall, color = colors.error)
@@ -108,7 +109,7 @@ internal fun ChatSessionListPage(
                     ) {
                         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                             Text(
-                                item.title,
+                                (if (item.id in unread) "● 未读 · " else "") + item.title,
                                 style = MaterialTheme.typography.bodyMedium,
                                 fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
                                 maxLines = 1,
@@ -159,7 +160,7 @@ internal fun ChatDetailActionsPage(
     onBack: () -> Unit,
 ) {
     val colors = MaterialTheme.colorScheme
-    Column(Modifier.fillMaxSize().background(colors.background)) {
+    Column(Modifier.fillMaxSize().background(colors.background).wrapContentWidth().widthIn(max = 720.dp)) {
         Row(
             Modifier.fillMaxWidth().padding(start = 8.dp, end = 16.dp, top = 8.dp, bottom = 4.dp),
             verticalAlignment = Alignment.CenterVertically,
@@ -213,7 +214,7 @@ internal fun ChatDetailActionsPage(
                                 )
                             }
                         }
-                        Text("›", color = colors.onSurfaceVariant)
+                        Text("›", style = MaterialTheme.typography.titleLarge, color = colors.primary)
                     }
                 }
             }

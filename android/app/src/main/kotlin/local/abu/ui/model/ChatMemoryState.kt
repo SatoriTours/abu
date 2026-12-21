@@ -63,6 +63,7 @@ internal fun extractRememberCandidates(
 ): List<RememberCandidate> {
     val result = ArrayList<RememberCandidate>()
     for (msg in messages.asReversed()) {
+        if (msg.isDocumentTurn) continue
         if (msg.reply.isNotBlank()) {
             result += RememberCandidate(
                 key = "reply:${msg.id}",

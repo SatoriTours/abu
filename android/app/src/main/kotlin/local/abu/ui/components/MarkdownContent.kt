@@ -21,6 +21,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.LinkAnnotation
 import androidx.compose.ui.text.SpanStyle
@@ -33,6 +34,7 @@ import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.withLink
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.delay
 import local.abu.ui.model.InlineSpan
 import local.abu.ui.model.MarkdownBlock
@@ -55,10 +57,11 @@ internal fun MarkdownContent(
         }
     }
 
-    Column(modifier = modifier, verticalArrangement = Arrangement.spacedBy(8.dp)) {
+    val body = MaterialTheme.typography.bodyLarge.copy(lineHeight = 26.sp, letterSpacing = 0.15.sp)
+    Column(modifier = modifier, verticalArrangement = Arrangement.spacedBy(10.dp)) {
         if (blocks.isEmpty()) {
             SelectionContainer {
-                Text(text, style = MaterialTheme.typography.bodyLarge, color = colors.onSurface)
+                Text(text, style = body, color = colors.onSurface)
             }
             return@Column
         }
@@ -67,9 +70,9 @@ internal fun MarkdownContent(
                 is MarkdownBlock.Heading -> {
                     val style = when (block.level) {
                         1 -> MaterialTheme.typography.titleLarge
-                        2 -> MaterialTheme.typography.titleMedium
-                        3 -> MaterialTheme.typography.titleSmall
-                        4 -> MaterialTheme.typography.bodyLarge
+                        2 -> MaterialTheme.typography.titleMedium.copy(fontSize = 19.sp, lineHeight = 27.sp)
+                        3 -> MaterialTheme.typography.titleMedium.copy(fontSize = 17.sp)
+                        4 -> body
                         else -> MaterialTheme.typography.bodyMedium
                     }.copy(fontWeight = FontWeight.SemiBold)
                     val headingColor = if (block.level >= 5) colors.onSurfaceVariant else colors.onSurface
@@ -82,7 +85,7 @@ internal fun MarkdownContent(
                     SelectionContainer {
                         Text(
                             renderInlineSpans(block.spans, colors, onLinkClick),
-                            style = MaterialTheme.typography.bodyLarge,
+                            style = body,
                             color = colors.onSurface,
                         )
                     }
@@ -103,15 +106,15 @@ internal fun MarkdownContent(
                             Row(
                                 Modifier
                                     .fillMaxWidth()
-                                    .padding(start = (entry.indent.coerceAtMost(6) * 16).dp),
+                                    .padding(start = (entry.indent.coerceAtMost(4) * 12).dp),
                                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                                 verticalAlignment = Alignment.Top,
                             ) {
-                                Text(marker, style = MaterialTheme.typography.bodyLarge, color = colors.primary)
+                                Text(marker, style = body, color = colors.primary)
                                 SelectionContainer(Modifier.weight(1f)) {
                                     Text(
                                         renderInlineSpans(entry.spans, colors, onLinkClick),
-                                        style = MaterialTheme.typography.bodyLarge,
+                                        style = body,
                                         color = colors.onSurface,
                                     )
                                 }
@@ -126,20 +129,20 @@ internal fun MarkdownContent(
                             Row(
                                 Modifier
                                     .fillMaxWidth()
-                                    .padding(start = (entry.indent.coerceAtMost(6) * 16).dp),
+                                    .padding(start = (entry.indent.coerceAtMost(4) * 12).dp),
                                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                                 verticalAlignment = Alignment.Top,
                             ) {
                                 Text(
                                     "${entry.number}.",
-                                    style = MaterialTheme.typography.bodyLarge,
+                                    style = body,
                                     color = colors.primary,
                                     fontWeight = FontWeight.Medium,
                                 )
                                 SelectionContainer(Modifier.weight(1f)) {
                                     Text(
                                         renderInlineSpans(entry.spans, colors, onLinkClick),
-                                        style = MaterialTheme.typography.bodyLarge,
+                                        style = body,
                                         color = colors.onSurface,
                                     )
                                 }
@@ -166,7 +169,7 @@ internal fun MarkdownContent(
                             .fillMaxWidth()
                             .height(IntrinsicSize.Min)
                             .clip(RoundedCornerShape(8.dp))
-                            .background(colors.surfaceVariant.copy(alpha = 0.55f))
+                            .background(colors.secondaryContainer)
                             .padding(end = 10.dp),
                     ) {
                         Box(
@@ -178,8 +181,8 @@ internal fun MarkdownContent(
                         SelectionContainer(Modifier.padding(horizontal = 10.dp, vertical = 7.dp)) {
                             Text(
                                 renderInlineSpans(block.spans, colors, onLinkClick),
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = colors.onSurfaceVariant,
+                                style = MaterialTheme.typography.bodyMedium.copy(lineHeight = 22.sp),
+                                color = colors.onSecondaryContainer,
                             )
                         }
                     }
@@ -197,10 +200,10 @@ private fun MarkdownTableCard(
 ) {
     val shape = RoundedCornerShape(12.dp)
     val columnCount = maxOf(table.headers.size, table.rows.maxOfOrNull { it.size } ?: 0).coerceAtLeast(1)
-    val stretchToWidth = columnCount <= 3
     BoxWithConstraints(Modifier.fillMaxWidth()) {
-        val colWidth = if (stretchToWidth) null else maxOf(maxWidth / columnCount, 108.dp)
-        val scrollModifier = if (stretchToWidth) Modifier else Modifier.horizontalScroll(rememberScrollState())
+        val minimum = with(LocalDensity.current) { 108.sp.toDp() }
+        val colWidth = if (maxWidth / columnCount >= minimum) null else minimum
+        val scrollModifier = if (colWidth == null) Modifier else Modifier.horizontalScroll(rememberScrollState())
         val contentModifier = if (colWidth == null) Modifier.fillMaxWidth() else Modifier.width(colWidth * columnCount)
         Box(
             Modifier

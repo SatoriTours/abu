@@ -4,18 +4,25 @@
 交叉构建 Linux amd64 服务，并在同一个只读 job 里上传成独立 Artifact。它只是**构建产物**，不等于已部署或已安装的服务。
 
 ## 产出
-- Artifact 名：`abu-backend-linux-amd64`
+- 推荐下载 [全平台构建包](ci-builds.md) 中的 `Abu-Server-Linux-amd64-b<run>-<sha12>`。包含同名 `.tar.gz` 与 `.tar.gz.sha256`，在空目录校验并解包：
+  ```sh
+  sha256sum -c *.tar.gz.sha256
+  tar -xzf ./*.tar.gz
+  sha256sum -c SHA256SUMS
+  ./abu-linux-amd64 -h
+  ```
+  归档保留执行权限；执行前还须独立核实来源和摘要。
+- 兼容旧流程的原始 Artifact 名：`abu-backend-linux-amd64`
 - 内容：`abu-linux-amd64`（静态链接的 ELF 64-bit x86-64 可执行文件）与 `SHA256SUMS`（只记录二进制文件名）
 - 构建参数：
   `CGO_ENABLED=0 GOOS=linux GOARCH=amd64 GOAMD64=v1 go build -mod=readonly -trimpath -o <runner temp>/abu-linux-amd64 ./cmd/abu`
-- 触发：push 到 main、手动运行 `CI`，以及正式 Tag 复用只读检查（`checks.yml`）都会构建并上传该 Artifact；
-  它只留在 Actions，不进入任何 Release（`android-test` 与正式 `vX.Y.Z` 都不包含它）。
+- 触发：任意分支 push、手动运行 `CI`，以及正式 Tag 复用只读检查（`checks.yml`）都会构建并上传该 Artifact；
+  仅 main push 会按下述联合测试渠道另行投递，正式标签不会发布服务端。
 - 保留期 14 天；Go 测试没过就不会产出该 Artifact（上传步骤在 build/vet/race 之后）。
 - 上传前用 runner 自带的 `file` 断言产物是 `ELF 64-bit LSB executable, x86-64 … statically linked`，
   不符合就直接失败（不做 `|| true` 式容错），CI 日志会打印断言结果。
-- 只留在 Actions Artifact 里，不进入任何 Release。
 
-## 下载与校验
+## 原始 Artifact 的下载与校验
 ```sh
 # 任选其一
 gh run download <run-id> --repo SatoriTours/abu --name abu-backend-linux-amd64 -D abu-backend-linux-amd64
@@ -37,7 +44,7 @@ ABU_DATA_DIR=/path/to/data ./abu-linux-amd64 -listen 127.0.0.1:8080
 
 ## 也在测试预发行 android-test 里（与 APK 同一页）
 
-main push 的 CI 通过后，除 Actions Artifact 外，后端归档还会和 Debug APK 一起发布到固定公共预发行
+main push 的 Android 与 Go 检查通过后，除 Actions Artifact 外，后端归档还会和 Debug APK 一起发布到固定公共预发行
 `android-test`（标题「Abu 测试版」）。两者来自**同一个 CI run**，文件名只用构建号与尝试次数：
 
 - APK：`Abu-Android-Test-b<GITHUB_RUN_NUMBER>-r<attempt>.apk`
@@ -51,7 +58,7 @@ Actions Artifact 与 Releases 资产是两份独立产物，各自保留。
 
 ```sh
 gh release download android-test --repo SatoriTours/abu --pattern "Abu-Server-Linux-x86_64-Test-*.tar.gz"
-tar -xzf Abu-test-backend-linux-amd64-*.tar.gz
+tar -xzf Abu-Server-Linux-x86_64-Test-*.tar.gz
 sha256sum -c SHA256SUMS
 chmod +x abu-linux-amd64
 ABU_DATA_DIR=/path/to/data ./abu-linux-amd64 -listen 127.0.0.1:8080

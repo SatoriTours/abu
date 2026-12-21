@@ -8,6 +8,8 @@ import io.ktor.http.*
 import io.ktor.utils.io.ByteReadChannel
 import io.ktor.utils.io.readBuffer
 import io.ktor.utils.io.readUTF8Line
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.io.readByteArray
 import kotlinx.serialization.json.*
 import kotlin.coroutines.cancellation.CancellationException
@@ -39,7 +41,15 @@ data class ChatMessage(
     val taskDeliveryId: String = "",
     val runId: String? = null,
     val lookup: List<LookupStep> = emptyList(),
-)
+    val usesSource: Boolean = false,
+    val documentId: String? = null,
+    val documentSources: List<DocumentSource> = emptyList(),
+) {
+    val isDocumentTurn get() = documentId != null || documentSources.isNotEmpty()
+}
+
+data class ChatRevision(val version: String, val unread: Boolean)
+data class ChatSync(val cursor: String, val directory: String, val sessions: Map<String, ChatRevision>)
 
 data class ChatHistory(
     val messages: List<ChatMessage>, val modelConfigured: Boolean,
@@ -88,22 +98,62 @@ class ChatClient(
         }
         val scope = botId ?: DEFAULT_BOT_ID
         val sessionScope = sessionId ?: DEFAULT_SESSION_ID
-        val query = queryOf(
-            "botId" to botId, "sessionId" to sessionId, "before" to before, "limit" to limit?.toString(),
-        )
-        return request(token, HttpMethod.Get, "messages", query = query, limit = 10L * 1024 * 1024) { root ->
-            val rows = root.getValue("messages").jsonArray
-            require(rows.size <= MAX_PAGE_LIMIT)
-            val configured = root.getValue("modelConfigured").jsonPrimitive
-            require(!configured.isString)
-            val wired = if ("sessionId" in root) validateSessionId(root.string("sessionId")) else DEFAULT_SESSION_ID
-            // A page that belongs to another conversation must never be shown as this one.
-            require(wired == sessionScope)
-            val hasMore = if ("hasMore" in root) root.booleanFlag("hasMore") else false
-            val nextBefore = if ("nextBefore" in root) root.string("nextBefore").ifEmpty { null } else null
-            if (hasMore) require(nextBefore != null)
-            ChatHistory(rows.map { parse(it.jsonObject, scope, sessionScope) }, configured.boolean, wired, hasMore, nextBefore)
+        suspend fun load(pageLimit: Int?): ChatHistory {
+            val query = queryOf(
+                "botId" to botId, "sessionId" to sessionId, "before" to before, "limit" to pageLimit?.toString(),
+            )
+            return request(token, HttpMethod.Get, "messages", query = query, limit = 10L * 1024 * 1024) { root ->
+                val rows = root.getValue("messages").jsonArray
+                require(rows.size <= MAX_PAGE_LIMIT)
+                val configured = root.getValue("modelConfigured").jsonPrimitive
+                require(!configured.isString)
+                val wired = if ("sessionId" in root) validateSessionId(root.string("sessionId")) else DEFAULT_SESSION_ID
+                // A page that belongs to another conversation must never be shown as this one.
+                require(wired == sessionScope)
+                val hasMore = if ("hasMore" in root) root.booleanFlag("hasMore") else false
+                val nextBefore = if ("nextBefore" in root) root.string("nextBefore").ifEmpty { null } else null
+                if (hasMore) require(nextBefore != null)
+                ChatHistory(rows.map { parse(it.jsonObject, scope, sessionScope) }, configured.boolean, wired, hasMore, nextBefore)
+            }
         }
+        return try {
+            load(limit)
+        } catch (e: ChatException) {
+            // Several long source lists can exceed the history byte budget. Keep the same
+            // cursor and let the server page the records; never truncate a parsed response.
+            if (e.code != "response_too_large" || e.statusCode != 200 || limit == null || limit <= 8) throw e
+            load(8)
+        }
+    }
+
+    private fun syncKey(key: String) = key.also {
+        require(it.length in 1..128 && it.all { c -> c in 'a'..'z' || c in 'A'..'Z' || c in '0'..'9' || c == '-' || c == '_' })
+    }
+
+    suspend fun syncChat(token: String, botId: String, cursor: String? = null): ChatSync {
+        validateBotId(botId)
+        val query = queryOf("botId" to botId, "cursor" to cursor?.let(::syncKey))
+        return request(token, HttpMethod.Get, "sync", query = query) { root ->
+            val rows = root.getValue("sessions").jsonArray
+            require(rows.size in 1..MAX_SESSIONS)
+            val revisions = rows.associate { element ->
+                val row = element.jsonObject
+                require(row.string("botId") == botId)
+                validateSessionId(row.string("sessionId")) to
+                    ChatRevision(syncKey(row.string("version")), row.booleanFlag("unread"))
+            }
+            require(revisions.size == rows.size && DEFAULT_SESSION_ID in revisions)
+            ChatSync(syncKey(root.string("cursor")), syncKey(root.string("directory")), revisions)
+        }
+    }
+
+    suspend fun readChat(token: String, botId: String, sessionId: String, version: String) {
+        validateBotId(botId)
+        request(token, HttpMethod.Post, "read", buildJsonObject {
+            put("botId", botId)
+            put("sessionId", validateSessionId(sessionId))
+            put("version", syncKey(version))
+        }) { require(it.booleanFlag("read")) }
     }
 
     suspend fun listSessions(token: String, botId: String? = null): List<ChatSessionInfo> {
@@ -207,22 +257,29 @@ class ChatClient(
     suspend fun send(
         token: String, id: String, content: String, botId: String? = null, sessionId: String? = null,
         material: ChatMaterial? = null, quoteId: String? = null, reminder: Boolean = false,
+        document: DocumentSelection? = null,
     ): ChatMessage {
         val scope = botId?.let(::validateBotId) ?: DEFAULT_BOT_ID
         val sessionScope = sessionId?.let(::validateSessionId)
+        if (document != null && (material != null || quoteId != null || reminder)) {
+            throw ChatException("文档不能与附件、引用或提醒同时发送", "document_source_conflict")
+        }
         val payload = buildJsonObject {
             put("id", id)
             put("content", content)
+            document?.let { put("document", it.wire(this@ChatClient, token, scope, sessionScope ?: DEFAULT_SESSION_ID, content)) }
             material?.let { put("material", it.wire()) }
             quoteId?.let { put("quoteId", validateMessageId(it)) }
             if (reminder) put("reminder", true)
             if (botId != null) put("botId", scope)
             if (sessionScope != null) put("sessionId", sessionScope)
         }
-        return request(token, HttpMethod.Post, "messages", payload) {
+        return request(token, HttpMethod.Post, "messages", payload,
+            limit = if (document != null) MESSAGE_RESPONSE_BYTES else 64L * 1024) {
             parse(it, scope, sessionScope, id).also { m ->
                 require(m.materialName == material?.name.orEmpty() && m.quoteId == quoteId.orEmpty())
-                require(m.reminderPlanId.isNotEmpty() == reminder)
+                require(m.reminderPlanId.isNotEmpty() == reminder && m.documentId == document?.id)
+                if (document != null) require(m.usesSource && m.content == content)
             }
         }
     }
@@ -234,7 +291,7 @@ class ChatClient(
         val scope = botId?.let(::validateBotId) ?: DEFAULT_BOT_ID
         val payload = replyBody(messageId, retry, botId, scope, runId, regenerate,
             sessionId?.let(::validateSessionId))
-        return request(token, HttpMethod.Post, "replies", payload) { parse(it, scope, sessionId, messageId) }
+        return request(token, HttpMethod.Post, "replies", payload, limit = MESSAGE_RESPONSE_BYTES) { parse(it, scope, sessionId, messageId) }
     }
 
     /** Shared request body; `regenerate` asks for a fresh answer instead of the stored one. */
@@ -273,6 +330,13 @@ class ChatClient(
         }
     }
 
+    suspend fun getMessage(token: String, id: String, botId: String, sessionId: String): ChatMessage =
+        request(token, HttpMethod.Get, "messages/" + validateMessageId(id).encodeURLPathPart(),
+            query = queryOf("botId" to validateBotId(botId), "sessionId" to validateSessionId(sessionId)),
+            limit = MESSAGE_RESPONSE_BYTES) {
+            parse(it, botId, sessionId, id)
+        }
+
     /** Rewrites the newest turn of one session and clears its stored reply. */
     suspend fun editMessage(
         token: String, messageId: String, content: String, botId: String? = null, sessionId: String? = null,
@@ -298,11 +362,15 @@ class ChatClient(
     suspend fun replyStream(
         token: String, messageId: String, retry: Boolean, botId: String? = null, runId: String? = null,
         regenerate: Boolean = false, sessionId: String? = null, autoLookup: Boolean = false,
-        resumeLookup: String? = null, onLookup: (List<LookupStep>) -> Unit = {}, onDelta: (String) -> Unit,
+        resumeLookup: String? = null, onLookup: (List<LookupStep>) -> Unit = {},
+        expectedDocumentId: String? = null, onDelta: (String) -> Unit,
     ): ChatMessage {
         val scope = botId?.let(::validateBotId) ?: DEFAULT_BOT_ID
         val payload = replyBody(messageId, retry, botId, scope, runId, regenerate,
             sessionId?.let(::validateSessionId), autoLookup, resumeLookup)
+        if (expectedDocumentId != null && (autoLookup || resumeLookup != null)) {
+            throw ChatException("文档回复不使用联网或自动查询", "document_source_conflict")
+        }
         // Once the response is a 200 the reply stream is open: everything that happens while
         // reading it, including a failing body cleanup, is a broken stream and not a failed
         // connection.
@@ -336,7 +404,7 @@ class ChatClient(
                 }
                 streaming = true
                 try {
-                    readEventStream(response.bodyAsChannel(), scope, sessionId, messageId, onLookup, onDelta)
+                    readEventStream(response.bodyAsChannel(), scope, sessionId, messageId, expectedDocumentId, onLookup, onDelta)
                 } catch (cancelled: CancellationException) {
                     throw cancelled
                 } catch (failure: ChatException) {
@@ -391,7 +459,7 @@ class ChatClient(
         }
     }
 
-    private fun endpoint(): String = baseUrl().trimEnd('/') + "/api/chat/"
+    internal fun endpoint(): String = baseUrl().trimEnd('/') + "/api/chat/"
 
     private fun queryOf(vararg entries: Pair<String, String?>): List<Pair<String, String>> {
         val result = ArrayList<Pair<String, String>>(entries.size)
@@ -485,7 +553,8 @@ class ChatClient(
         }
 
     private suspend fun readEventStream(
-        channel: ByteReadChannel, scope: String, session: String?, id: String, onLookup: (List<LookupStep>) -> Unit, onDelta: (String) -> Unit,
+        channel: ByteReadChannel, scope: String, session: String?, id: String, expectedDocumentId: String?,
+        onLookup: (List<LookupStep>) -> Unit, onDelta: (String) -> Unit,
     ): ChatMessage {
         var event = ""
         val data = StringBuilder()
@@ -495,12 +564,22 @@ class ChatClient(
             if (event.isEmpty() && data.isEmpty()) return
             val payload = data.toString()
             when (event) {
-                "lookup" -> onLookup(requireProtocol { parseLookup(requireElement(payload)) })
+                "lookup" -> onLookup(requireProtocol {
+                    require(expectedDocumentId == null)
+                    parseLookup(requireElement(payload))
+                })
                 "delta" -> {
                     val delta = requireProtocol { requireElement(payload).jsonObject.string("delta") }
                     if (delta.isNotEmpty()) onDelta(delta)
                 }
-                "done" -> message = requireProtocol { parse(requireElement(payload).jsonObject, scope, session, id) }
+                "done" -> message = requireProtocol {
+                    parse(requireElement(payload).jsonObject, scope, session, id).also { result ->
+                        if (expectedDocumentId != null) require(
+                            (result.documentId ?: result.documentSources.firstOrNull()?.documentId) == expectedDocumentId &&
+                                (result.replyStatus != "completed" || result.documentSources.isNotEmpty()),
+                        )
+                    }
+                }
                 "error" -> {
                     val code = runCatching { requireElement(payload).jsonObject.string("error") }.getOrNull()
                     fail(if (code == "reply_storage_failed") 500 else 502, code ?: "http_error")
@@ -510,7 +589,7 @@ class ChatClient(
             data.clear()
         }
         while (message == null) {
-            val line = channel.readUTF8Line(256 * 1024) ?: break
+            val line = channel.readUTF8Line(MESSAGE_RESPONSE_BYTES.toInt()) ?: break
             bytes += line.encodeToByteArray().size.toLong() + 1
             if (bytes > 4L * 1024 * 1024) throw ChatException("回复流过大", "response_too_large")
             if (line.isEmpty()) {
@@ -536,9 +615,11 @@ class ChatClient(
     internal suspend fun <T> request(
         token: String, method: HttpMethod, path: String, body: JsonObject? = null,
         query: List<Pair<String, String>> = emptyList(), limit: Long = 64L * 1024,
-        acceptCreated: Boolean = false, parse: (JsonObject) -> T,
+        acceptCreated: Boolean = false, rawBody: ByteArray? = null, parse: (JsonObject) -> T,
     ): T = try {
-        client.prepareRequest(endpoint() + path) {
+        val server = endpoint()
+        val summaryRead = method == HttpMethod.Get && path == "summary"
+        val statement = client.prepareRequest(server + path) {
             this.method = method
             expectSuccess = false
             bearerAuth(token)
@@ -547,8 +628,12 @@ class ChatClient(
             if (body != null) {
                 contentType(ContentType.Application.Json)
                 setBody(body.toString())
+            } else if (rawBody != null) {
+                contentType(ContentType.Application.OctetStream)
+                setBody(rawBody)
             }
-        }.execute { response ->
+        }
+        suspend fun execute() = statement.execute { response ->
             val status = response.status.value
             val success = status == 200 ||
                 (method == HttpMethod.Post && status == 201 && (path == "messages" || acceptCreated))
@@ -559,20 +644,34 @@ class ChatClient(
                 throw cancelled
             } catch (failure: Exception) {
                 // A lost error body must not turn a known rejection (especially 401) into a retry.
-                if (!success && method == HttpMethod.Get && path == "messages") fail(status, "http_error")
+                if (!success && (summaryRead || path.startsWith("documents") || method == HttpMethod.Get && path == "messages")) {
+                    fail(status, errorCode(status, path, null))
+                }
                 throw failure
             }
-            if (packet.size > bound) throw ChatException("聊天响应过大", "response_too_large", status)
+            if (packet.size > bound) {
+                if (!success && path.startsWith("documents")) fail(status, errorCode(status, path, null))
+                throw ChatException("聊天响应过大", "response_too_large", status)
+            }
             val bytes = packet.readByteArray()
             if (!success) {
                 val code = runCatching { Json.parseToJsonElement(bytes.decodeToString()).jsonObject.string("error") }.getOrNull()
-                fail(status, code?.takeIf { it in serverErrors } ?: "http_error")
+                fail(status, errorCode(status, path, code))
             }
             try {
                 parse(parseAppJson(bytes))
             } catch (_: Exception) {
                 throw ChatException("聊天响应不符合协议", "invalid_response", status)
             }
+        }
+        try {
+            execute()
+        } catch (failure: Exception) {
+            if (!summaryRead || !transientHistoryTransport(failure)) throw failure
+            currentCoroutineContext().ensureActive()
+            if (endpoint() != server) throw failure
+            // Reuse the prepared GET so credentials, origin and conversation cannot change.
+            execute()
         }
     } catch (cancelled: CancellationException) {
         throw cancelled
@@ -619,7 +718,15 @@ class ChatClient(
             value["taskDeliveryId"]?.let { validateBotId(value.string("taskDeliveryId")) } ?: "",
             value["runId"]?.let { validateRunId(value.string("runId")) },
             value["lookup"]?.let(::parseLookup).orEmpty(),
-        ).also { m -> require(m.sessionId == (session ?: DEFAULT_SESSION_ID) && (id == null || m.id == id)) }
+            "usesSource" in value && value.booleanFlag("usesSource"),
+            value.messageDocumentId(),
+            value.documentSources(),
+        ).also { m ->
+            require(m.sessionId == (session ?: DEFAULT_SESSION_ID) && (id == null || m.id == id))
+            if (m.isDocumentTurn) require(m.usesSource && m.lookup.isEmpty() && m.materialName.isEmpty() &&
+                m.quoteId.isEmpty() && m.reminderPlanId.isEmpty() &&
+                m.documentSources.all { m.documentId == null || it.documentId == m.documentId })
+        }
 
     private fun JsonObject.booleanFlag(key: String): Boolean =
         getValue(key).jsonPrimitive.let {
@@ -627,12 +734,20 @@ class ChatClient(
             it.boolean
         }
 
-    private fun fail(status: Int, code: String): Nothing = throw ChatException(when (code) {
+    private fun errorCode(status: Int, path: String, code: String?): String = when {
+        code in serverErrors -> checkNotNull(code)
+        path.startsWith("documents") && status in setOf(404, 405, 501) -> "documents_unavailable"
+        path.startsWith("documents") && status == 413 -> "document_limit"
+        else -> "http_error"
+    }
+
+    private fun fail(status: Int, code: String): Nothing = throw ChatException(documentErrorMessage(code) ?: when (code) {
         "stale_lookup_handoff" -> "接管请求已过期、已取消或角色授权已变更，请刷新会话"
         "reply_limit" -> "当前账号正在生成的回复过多，请稍候再试"
         "material_limit" -> "账号的聊天材料已满，请先删除不再需要的材料消息"
         "vision_not_supported" -> "该角色的模型不能读取图片"
         "model_unavailable" -> "角色所选模型已不可用，请重新选择"
+        "session_model_unavailable" -> "对话所选模型已不可用，请更换会话模型并重新预览"
         "material_model_changed" -> "材料的目标模型已改变，请重新预览后发送"
         "source_not_found" -> "来源消息已失效或不属于当前会话"
         "invalid_material" -> "材料超出限制、损坏或类型不支持"
@@ -662,16 +777,18 @@ class ChatClient(
     }, code, status)
 
     private companion object {
+        // A full summary can cite 512 segments, each repeating the escaped file name.
+        const val MESSAGE_RESPONSE_BYTES = 1024L * 1024
         const val MAX_PAGE_LIMIT = 200
         const val MAX_SESSIONS = 50
         const val MAX_TITLE_LENGTH = 60
         val sessionIdPattern = Regex("[A-Za-z0-9_-]{1,128}")
-        val serverErrors = setOf("reply_limit","material_limit","vision_not_supported","model_unavailable","material_model_changed","invalid_material","source_not_found","invalid_plan","unauthorized", "invalid_bot_id", "bot_not_found", "invalid_message",
+        val serverErrors = setOf("reply_limit","material_limit","vision_not_supported","model_unavailable","session_model_unavailable","material_model_changed","invalid_material","source_not_found","invalid_plan","unauthorized", "invalid_bot_id", "bot_not_found", "invalid_message",
             "stale_lookup_handoff", "invalid_reply_request", "message_not_found", "id_conflict", "reply_in_progress", "history_limit",
             "invalid_memory", "invalid_request", "memory_not_found", "memory_limit", "storage_unavailable",
             "revision_conflict", "collaboration_disabled", "no_recipient", "collaboration_busy",
             "collaboration_limit", "run_not_found", "storage_failed", "model_not_configured", "reply_in_progress_or_not_latest", "explicit_retry_required",
             "reply_storage_failed", "model_reply_failed", "not_latest_message", "invalid_session",
-            "invalid_session_id", "session_not_found", "session_limit", "cannot_delete_default_session")
+            "invalid_session_id", "session_not_found", "session_limit", "cannot_delete_default_session") + documentErrors
     }
 }

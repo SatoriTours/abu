@@ -50,16 +50,11 @@ internal fun AbuTextField(
 ) {
     val colors = MaterialTheme.colorScheme
     var focused by remember { mutableStateOf(false) }
-    val shape = RoundedCornerShape(14.dp)
-    val borderColor = when {
-        isError -> colors.error
-        focused -> colors.primary.copy(alpha = 0.85f)
-        else -> colors.outlineVariant.copy(alpha = 0.85f)
-    }
+    val shape = RoundedCornerShape(10.dp)
     val containerColor = when {
         !enabled -> colors.surfaceVariant.copy(alpha = 0.45f)
         focused -> colors.surface
-        else -> colors.surfaceVariant.copy(alpha = 0.72f)
+        else -> colors.surfaceVariant
     }
 
     Column(modifier = modifier, verticalArrangement = Arrangement.spacedBy(5.dp)) {
@@ -107,10 +102,13 @@ internal fun AbuTextField(
                 Box(
                     Modifier
                         .fillMaxWidth()
-                        .heightIn(min = if (singleLine) 42.dp else 84.dp)
+                        .heightIn(min = if (singleLine) 48.dp else 84.dp)
                         .clip(shape)
                         .background(containerColor)
-                        .border(if (focused || isError) 1.dp else 0.75.dp, borderColor, shape)
+                        .then(
+                            if (focused || isError) Modifier.border(1.dp, if (isError) colors.error else colors.primary, shape)
+                            else Modifier,
+                        )
                         .padding(horizontal = 13.dp, vertical = if (singleLine) 10.dp else 11.dp),
                     contentAlignment = if (singleLine) Alignment.CenterStart else Alignment.TopStart,
                 ) {
@@ -118,7 +116,7 @@ internal fun AbuTextField(
                         Text(
                             text = placeholder,
                             style = MaterialTheme.typography.bodyMedium,
-                            color = colors.onSurfaceVariant.copy(alpha = 0.65f),
+                            color = colors.onSurfaceVariant,
                             maxLines = if (singleLine) 1 else 2,
                             overflow = TextOverflow.Ellipsis,
                         )
@@ -131,7 +129,7 @@ internal fun AbuTextField(
             Text(
                 text = supportingText,
                 style = MaterialTheme.typography.labelSmall,
-                color = if (isError) colors.error else colors.onSurfaceVariant.copy(alpha = 0.85f),
+                color = if (isError) colors.error else colors.onSurfaceVariant,
             )
         }
     }
@@ -149,17 +147,13 @@ internal fun AbuSearchPill(
 ) {
     val colors = MaterialTheme.colorScheme
     var focused by remember { mutableStateOf(false) }
-    val shape = RoundedCornerShape(20.dp)
+    val shape = RoundedCornerShape(10.dp)
     Row(
         modifier = modifier
-            .height(40.dp)
+            .heightIn(min = 48.dp)
             .clip(shape)
-            .background(if (focused) colors.surface else colors.surfaceVariant.copy(alpha = 0.78f))
-            .border(
-                width = if (focused) 1.dp else 0.75.dp,
-                color = if (focused) colors.primary.copy(alpha = 0.75f) else colors.outlineVariant.copy(alpha = 0.75f),
-                shape = shape,
-            )
+            .background(if (focused) colors.surface else colors.surfaceVariant)
+            .then(if (focused) Modifier.border(1.dp, colors.primary, shape) else Modifier)
             .padding(horizontal = 12.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -167,8 +161,8 @@ internal fun AbuSearchPill(
         Icon(
             painterResource(R.drawable.ic_search),
             contentDescription = null,
-            modifier = Modifier.size(16.dp),
-            tint = colors.onSurfaceVariant.copy(alpha = 0.72f),
+            modifier = Modifier.size(20.dp),
+            tint = colors.onSurfaceVariant,
         )
         BasicTextField(
             value = value,
@@ -181,12 +175,12 @@ internal fun AbuSearchPill(
                 .onFocusChanged { focused = it.isFocused }
                 .semantics { this.contentDescription = contentDescription },
             decorationBox = { inner ->
-                Box(contentAlignment = Alignment.CenterStart) {
+                Box(Modifier.fillMaxWidth().heightIn(min = 48.dp), contentAlignment = Alignment.CenterStart) {
                     if (value.isEmpty()) {
                         Text(
                             text = placeholder,
                             style = MaterialTheme.typography.bodyMedium,
-                            color = colors.onSurfaceVariant.copy(alpha = 0.65f),
+                            color = colors.onSurfaceVariant,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                         )

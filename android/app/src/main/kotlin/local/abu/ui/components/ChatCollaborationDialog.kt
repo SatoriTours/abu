@@ -169,11 +169,11 @@ internal fun SessionCollaboration(
             title = { Text("选择要交接的本会话消息或材料", fontWeight = FontWeight.SemiBold) },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    if (messages.isEmpty()) {
+                    if (messages.none { !it.isDocumentTurn }) {
                         Text("当前会话还没有消息可交接。", color = colors.onSurfaceVariant)
                     } else {
                         val ordered = remember(messages) {
-                            messages.asReversed().sortedByDescending { it.materialName.isNotEmpty() }
+                            messages.asReversed().filterNot(ChatMessage::isDocumentTurn).sortedByDescending { it.materialName.isNotEmpty() }
                         }
                         ordered.take(25).forEach { msg ->
                             val isSelected = msg.id == state.selectedSourceMessageId

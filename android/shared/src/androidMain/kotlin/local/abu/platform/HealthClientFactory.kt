@@ -3,11 +3,19 @@ package local.abu.platform
 import io.ktor.client.HttpClient
 import io.ktor.client.engine.okhttp.OkHttp
 import io.ktor.client.plugins.HttpTimeout
+import java.util.concurrent.TimeUnit
+import okhttp3.ConnectionPool
 
-fun createHealthHttpClient(): HttpClient = HttpClient(OkHttp) {
+// Retire idle sockets before Abu's 60 s server timeout without touching active streams.
+fun createHealthHttpClient(): HttpClient = createHealthHttpClient(idleSeconds = 45)
+
+internal fun createHealthHttpClient(idleSeconds: Long): HttpClient = HttpClient(OkHttp) {
+    // Share one pool across Ktor's OkHttp timeout variants.
+    val pool = ConnectionPool(5, idleSeconds, TimeUnit.SECONDS)
     followRedirects = false
     engine {
         config {
+            connectionPool(pool)
             retryOnConnectionFailure(false)
             followRedirects(false)
             followSslRedirects(false)

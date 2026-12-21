@@ -1,0 +1,21 @@
+# Binary repackage only. package_arch.sh supplies the checked Linux payload.
+pkgname=abu-desktop
+pkgver=${ABU_PKGVER:?}
+pkgrel=1
+pkgdesc='Abu native GTK desktop client'
+arch=('x86_64')
+url='https://github.com/SatoriTours/abu'
+license=('LicenseRef-Abu')
+depends=('glibc>=2.39' 'gtk4>=4.14' 'openssl>=3' 'ca-certificates' 'dbus')
+optdepends=('noto-fonts-cjk: Chinese glyphs'
+            'libsecret: secret-tool with a Secret Service provider'
+            'poppler: PDF page preview')
+# Never relink or strip the already verified Linux build.
+options=('!strip' '!debug' '!lto')
+
+package() {
+    install -Dm755 "$startdir/abu" "$pkgdir/usr/bin/abu-desktop"
+    install -Dm644 "$startdir/abu-desktop.desktop" "$pkgdir/usr/share/applications/abu-desktop.desktop"
+    install -Dm644 "$startdir/icon.png" "$pkgdir/usr/share/icons/hicolor/72x72/apps/abu-desktop.png"
+    install -Dm644 "$startdir/LICENSES.txt" "$pkgdir/usr/share/licenses/abu-desktop/LICENSES.txt"
+}

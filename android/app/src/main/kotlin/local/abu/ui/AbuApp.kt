@@ -12,6 +12,9 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.*
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.compose.currentStateAsState
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
@@ -342,7 +345,13 @@ internal fun AbuApp(
         }
     }
     LaunchedEffect(generated.route, todo.viewing) {
-        (generated.route as? GeneratedRoute.View)?.let { view -> miniAppUsage.remember(view.appId) }
+        // A generated draft preview is not installed yet. Remembering its app id here
+        // makes the mini-app tab launcher immediately try to reopen it as an installed
+        // app, which sends the generated route back to the center and destroys the
+        // preview WebView. Only persist usage for published/installed views.
+        (generated.route as? GeneratedRoute.View)
+            ?.takeIf { it.previewJob == null }
+            ?.let { view -> miniAppUsage.remember(view.appId) }
         if (todo.viewing) miniAppUsage.remember(TODO_MINIAPP_ID)
     }
     fun accountDrafts(url: String, username: String, mode: AuthMode): DraftStorage =
@@ -691,6 +700,29 @@ internal fun AbuApp(
             bots.refresh()
         }
     }
+    val lifecycle by LocalLifecycleOwner.current.lifecycle.currentStateAsState()
+    val syncBot = if (lifecycle == Lifecycle.State.RESUMED && navState.currentTab == NavTab.CHAT &&
+        navState.sidePage == null && materialPreview == null && !bots.editing && activeToken.isNotBlank()
+    ) bots.bots.firstOrNull { it.id == selectedChat }?.id ?: bots.bots.firstOrNull()?.id else null
+    if (syncBot != null) {
+        val owner = conversations
+        LaunchedEffect(sessionEpoch, owner, chat, syncBot) {
+            owner.watchChat(syncBot, chat) { if (owner === conversations) handleUnauthorized(owner.token) }
+        }
+        // List previews may read the tail, but must never send a read receipt.
+        if (navState.chatScreen == ChatScreen.LIST) {
+            val current = owner.forBot(syncBot)
+            val version = owner.snapshot(syncBot)?.sessions?.get(current.sessionId)?.version
+            LaunchedEffect(owner, current, version) {
+                if (version != null && version != current.renderedVersion) {
+                    current.followVersion(chat, owner.token, version, {
+                        owner === conversations && owner.activeSessionId(syncBot) == current.sessionId &&
+                            owner.snapshot(syncBot)?.sessions?.get(current.sessionId)?.version == version
+                    }) { if (owner === conversations) handleUnauthorized(owner.token) }
+                }
+            }
+        }
+    }
     LaunchedEffect(sessionEpoch, conversations, bots.bots.map { it.id }, navState.currentTab, navState.chatScreen, bots.editing) {
         if (navState.currentTab != NavTab.CHAT || navState.chatScreen != ChatScreen.LIST ||
             conversations.token.isBlank() || bots.editing
@@ -701,7 +733,9 @@ internal fun AbuApp(
                 group.forEach { bot ->
                     launch {
                         val current = session.forBot(bot.id)
-                        if (!current.historyLoaded && !current.busy) {
+                        val followsVersion = bot.id == syncBot &&
+                            session.snapshot(bot.id)?.sessions?.get(current.sessionId) != null
+                        if (!followsVersion && !current.historyLoaded && !current.busy) {
                             current.refreshHistory(
                                 onUnauthorized = { handleUnauthorized(session.token) },
                                 isStillCurrent = {
@@ -1337,6 +1371,7 @@ internal fun AbuApp(
                                     ?: if (activeSessionId == local.abu.data.DEFAULT_SESSION_ID) "默认对话" else "对话"
                                 val chatOwner = conversations
                                 val chatToken = chatOwner.token
+                                val chatOwnerEpoch = sessionEpoch
                                 val activeChatState = conversations.forSession(bot.id, activeSessionId)
                                 fun currentSessionDistillation(): ChatDistillationContext =
                                     extractChatDistillationContext(
@@ -1396,6 +1431,13 @@ internal fun AbuApp(
                                         },
                                         onUnauthorized = { if (conversations === chatOwner) handleUnauthorized(chatToken) },
                                         refreshSignal = chatRefreshTick,
+                                        isDocumentOwnerCurrent = {
+                                            sessionEpoch == chatOwnerEpoch && conversations === chatOwner &&
+                                                activeToken == chatToken && selectedChat == bot.id &&
+                                                navState.currentTab == NavTab.CHAT && navState.chatScreen == ChatScreen.DETAIL &&
+                                                navState.sidePage == null && !bots.editing && materialPreview == null &&
+                                                authorShortcut == null
+                                        },
                                         sessionModelSeed = {
                                             modelChoice(
                                                 savedConnections.activeKey

@@ -37,6 +37,7 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.style.LineBreak
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
@@ -103,7 +104,7 @@ private fun AuthTopBar(theme: ThemePreference) {
             },
             fontSize = 20.sp,
             fontWeight = FontWeight.Bold,
-            letterSpacing = (-0.4).sp,
+            letterSpacing = 0.sp,
             color = colors.onSurface,
         )
         Row(
@@ -114,7 +115,8 @@ private fun AuthTopBar(theme: ThemePreference) {
                 .clickable {
                     theme.choose(if (dark) ThemeMode.LIGHT else ThemeMode.DARK)
                 }
-                .padding(horizontal = 12.dp, vertical = 6.dp),
+                .heightIn(min = 48.dp)
+                .padding(horizontal = 14.dp, vertical = 6.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(5.dp),
         ) {
@@ -226,7 +228,7 @@ private fun AuthEntryScreen(
             shape = RoundedCornerShape(14.dp),
             modifier = Modifier
                 .fillMaxWidth()
-                .height(48.dp),
+                .heightIn(min = 48.dp),
         ) {
             if (auth.busy) {
                 CircularProgressIndicator(
@@ -251,7 +253,9 @@ private fun AuthEntryScreen(
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .background(colors.background),
+            .background(colors.background)
+            .wrapContentWidth()
+            .widthIn(max = 520.dp),
     ) {
         Column(
             modifier = Modifier
@@ -279,9 +283,11 @@ private fun AuthEntryScreen(
                             append("不只是助手，是你的")
                             withStyle(SpanStyle(color = colors.primary)) { append("小搭子") }
                         },
+                        style = LocalTextStyle.current.copy(lineBreak = LineBreak.Heading),
                         fontSize = 22.sp,
+                        lineHeight = 30.sp,
                         fontWeight = FontWeight.Bold,
-                        letterSpacing = (-0.4).sp,
+                        letterSpacing = 0.sp,
                         color = colors.onSurface,
                         textAlign = TextAlign.Center,
                     )
@@ -356,7 +362,7 @@ private fun AuthEntryScreen(
                     Box(
                         Modifier
                             .weight(1f)
-                            .height(38.dp)
+                            .heightIn(min = 48.dp)
                             .clip(RoundedCornerShape(10.dp))
                             .background(if (selected) colors.surface else Color.Transparent)
                             .then(
@@ -442,7 +448,8 @@ private fun AuthEntryScreen(
                         value = auth.usernameInput,
                         onValueChange = auth::updateUsernameInput,
                         label = "账号名",
-                        placeholder = "3–32 位字母、数字、_ 或 -",
+                        placeholder = "输入账号名",
+                        supportingText = "3–32 位，可用 a–z、0–9、_ 和 -",
                         enabled = !auth.busy,
                         keyboardOptions = KeyboardOptions(
                             capitalization = KeyboardCapitalization.None,
@@ -503,7 +510,8 @@ private fun AuthEntryScreen(
                         value = auth.passwordInput,
                         onValueChange = auth::updatePasswordInput,
                         label = "密码",
-                        placeholder = "8–128 字节（不会在本机保存）",
+                        placeholder = "输入密码",
+                        supportingText = "8–128 字节，不在本机保存",
                         enabled = !auth.busy,
                         visualTransformation = PasswordVisualTransformation(),
                         keyboardOptions = KeyboardOptions(
@@ -527,7 +535,8 @@ private fun AuthEntryScreen(
                             value = auth.inviteCodeInput,
                             onValueChange = auth::updateInviteCodeInput,
                             label = "家庭邀请码",
-                            placeholder = "向家庭管理员获取（输入隐藏显示）",
+                            placeholder = "输入邀请码",
+                            supportingText = "向家庭管理员获取，输入时隐藏",
                             enabled = !auth.busy,
                             visualTransformation = PasswordVisualTransformation(),
                             keyboardOptions = KeyboardOptions(
@@ -627,7 +636,7 @@ private fun AuthEntryScreen(
                                 ),
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .height(44.dp),
+                                    .heightIn(min = 48.dp),
                             ) {
                                 Text("应用开发令牌", fontWeight = FontWeight.Medium)
                             }
@@ -769,7 +778,7 @@ private fun OfflineRecoveryScreen(
                     shape = RoundedCornerShape(14.dp),
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(48.dp),
+                        .heightIn(min = 48.dp),
                 ) {
                     Text(if (auth.busy) "正在重试…" else "重试连接", fontWeight = FontWeight.SemiBold)
                 }
@@ -780,7 +789,7 @@ private fun OfflineRecoveryScreen(
                         shape = RoundedCornerShape(14.dp),
                         modifier = Modifier
                             .fillMaxWidth()
-                            .height(46.dp),
+                            .heightIn(min = 48.dp),
                     ) {
                         Text("打开本机小程序", fontWeight = FontWeight.Medium)
                     }
@@ -797,7 +806,7 @@ private fun OfflineRecoveryScreen(
                     border = BorderStroke(0.75.dp, colors.outlineVariant),
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(46.dp),
+                        .heightIn(min = 48.dp),
                 ) {
                     Text("切换账号或修改服务地址", color = colors.onSurface)
                 }

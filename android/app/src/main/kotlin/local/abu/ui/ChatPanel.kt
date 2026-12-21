@@ -4,12 +4,15 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withTimeoutOrNull
+import local.abu.data.ChatSync
 import local.abu.data.ChatClient
 import local.abu.data.ChatHistory
 import local.abu.data.ChatMessage
@@ -44,9 +47,65 @@ internal class ChatSession(
     private val activeSessions = mutableStateMapOf<String, String>()
     private val botSessions = mutableStateMapOf<String, List<ChatSessionInfo>>()
 
+    private val snapshots = mutableStateMapOf<String, ChatSync>()
+    private val directoryGeneration = mutableMapOf<String, Long>()
+    fun snapshot(botId: String) = snapshots[botId]
+    fun hasUnread(botId: String) = snapshot(botId)?.sessions?.values?.any { it.unread } == true
+
+    private fun invalidateDirectory(botId: String) {
+        directoryGeneration[botId] = (directoryGeneration[botId] ?: 0L) + 1
+    }
+
+    suspend fun refreshDirectory(botId: String, client: ChatClient): Boolean {
+        invalidateDirectory(botId)
+        val request = directoryGeneration[botId]
+        val rows = client.listSessions(token, botId)
+        currentCoroutineContext().ensureActive()
+        if (request != directoryGeneration[botId]) return false
+        setSessions(botId, rows)
+        return true
+    }
+
+    // Only the selected role owns a long poll. Re-entering the foreground or
+    // changing identity starts without a cursor, before any versioned history.
+    suspend fun watchChat(botId: String, client: ChatClient, unauthorized: () -> Unit) {
+        var cursor: String? = null
+        var directory: String? = null
+        var backoff = 1_000L
+        while (true) {
+            try {
+                val next = client.syncChat(token, botId, cursor)
+                currentCoroutineContext().ensureActive()
+                snapshots[botId] = next
+                if (directory != next.directory) {
+                    if (!refreshDirectory(botId, client)) {
+                        delay(500)
+                        continue
+                    }
+                    directory = next.directory
+                }
+                cursor = next.cursor
+                backoff = 1_000L
+                delay(250)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                currentCoroutineContext().ensureActive()
+                when ((e as? ChatException)?.statusCode) {
+                    401 -> { unauthorized(); return }
+                    404, 405 -> { snapshots.remove(botId); return }
+                }
+                cursor = null
+                delay(backoff)
+                backoff = (backoff * 2).coerceAtMost(30_000L)
+            }
+        }
+    }
+
     fun activeSessionId(botId: String): String = activeSessions[botId] ?: DEFAULT_SESSION_ID
 
     fun selectSession(botId: String, sessionId: String) {
+        invalidateDirectory(botId)
         activeSessions[botId] = sessionId
     }
 
@@ -59,6 +118,7 @@ internal class ChatSession(
 
     /** Updates exactly one session row (model snapshot) without replacing the directory. */
     fun upsertSession(botId: String, updated: ChatSessionInfo) {
+        invalidateDirectory(botId)
         val current = botSessions[botId] ?: listOf(
             ChatSessionInfo(DEFAULT_SESSION_ID, botId, "默认对话", "", ""),
         )
@@ -75,6 +135,7 @@ internal class ChatSession(
     }
 
     fun setSessions(botId: String, sessions: List<ChatSessionInfo>) {
+        invalidateDirectory(botId)
         botSessions[botId] = sessions
         val current = activeSessionId(botId)
         if (sessions.none { it.id == current }) {
@@ -136,6 +197,7 @@ internal class ChatSession(
     }
 
     fun removeSession(botId: String, sessionId: String) {
+        invalidateDirectory(botId)
         conversations.remove(botId to sessionId)?.retire()
         collabStore?.removeSession(botId, sessionId)
         pendingStore?.removeSession(botId, sessionId)
@@ -152,6 +214,8 @@ internal class ChatSession(
     fun removeBot(botId: String) {
         val keys = conversations.keys.filter { it.first == botId }
         keys.forEach { key -> conversations.remove(key)?.retire() }
+        snapshots.remove(botId)
+        invalidateDirectory(botId)
         activeSessions.remove(botId)
         botSessions.remove(botId)
         collabStore?.removeBot(botId)
@@ -164,6 +228,8 @@ internal class ChatSession(
     fun cancelAll() {
         conversations.values.forEach { it.retire() }
         conversations.clear()
+        snapshots.clear()
+        directoryGeneration.clear()
         activeSessions.clear()
         botSessions.clear()
     }
@@ -208,6 +274,7 @@ internal class ChatState(
 
     fun setQuote(msg: ChatMessage) {
         require(msg.botId == botId && msg.sessionId == sessionId)
+        if (msg.isDocumentTurn) return
         val raw = msg.content.replace(Regex("\\s+"), " ").trim()
         val preview = truncateCodePoints(raw, 80)
         quotedMessage = QuotedSource(msg.id, preview, msg.materialName)
@@ -221,61 +288,6 @@ internal class ChatState(
     fun setReminderMode(explicit: Boolean?) {
         reminderModeOverride = explicit
         if (explicit == true) quotedMessage = null
-    }
-
-    var summaryExpanded by mutableStateOf(false)
-    var summaryText by mutableStateOf<String?>(null)
-        private set
-    var summaryLoaded by mutableStateOf(false)
-        private set
-    var summaryLoading by mutableStateOf(false)
-        private set
-    var summaryError by mutableStateOf<String?>(null)
-        private set
-    private var summaryGeneration = 0L
-
-    fun invalidateSummary() {
-        summaryGeneration++
-        summaryText = null
-        summaryLoaded = false
-        summaryLoading = false
-        summaryError = null
-    }
-
-    suspend fun loadSummary(
-        force: Boolean = false,
-        onUnauthorized: () -> Unit = {},
-        fetch: suspend () -> String,
-    ) {
-        if (summaryLoading) return
-        if (!force && summaryLoaded) return
-        val gen = ++summaryGeneration
-        summaryLoading = true
-        summaryError = null
-        try {
-            val loaded = fetch()
-            currentCoroutineContext().ensureActive()
-            if (gen == summaryGeneration) {
-                summaryText = loaded
-                summaryLoaded = true
-            }
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            currentCoroutineContext().ensureActive()
-            if (gen == summaryGeneration) {
-                val apiError = e as? ChatException
-                val unauthorized = apiError?.statusCode == 401 || apiError?.code == "unauthorized"
-                if (unauthorized) {
-                    summaryError = "登录已失效，请重新登录。"
-                    onUnauthorized()
-                } else {
-                    summaryError = apiError?.message?.takeIf { it.isNotBlank() } ?: "读取会话摘要失败，请稍后重试。"
-                }
-            }
-        } finally {
-            if (gen == summaryGeneration) summaryLoading = false
-        }
     }
 
     var pending by mutableStateOf<PendingSend?>(null)
@@ -312,6 +324,7 @@ internal class ChatState(
     }
 
     private fun acknowledge(rows: List<ChatMessage>, notify: Boolean = true) {
+        if (rows.any { it.id == unconfirmedDocumentTurn && it.isDocumentTurn }) unconfirmedDocumentTurn = null
         val ticket = pending ?: return
         if (rows.any { it.id == ticket.id && it.content == ticket.text && it.botId == botId && it.sessionId == sessionId }) {
             if (draft == ticket.text && draftState.revision == ticket.draftRevision) {
@@ -419,6 +432,76 @@ internal class ChatState(
         }
     }
 
+    // This receipt slot never shares the ordinary composer's pending send or draft lifecycle.
+    var unconfirmedDocumentTurn by mutableStateOf<String?>(null)
+        private set
+
+    val canSendDocumentTurn get() = syncIdle && remoteReply == null && pending == null &&
+        !pendingStorageUnavailable && unconfirmedDocumentTurn == null
+
+    suspend fun submitDocumentTurn(
+        id: String,
+        content: String,
+        post: suspend () -> ChatMessage,
+        startReply: suspend () -> Unit,
+        isStillCurrent: () -> Boolean,
+        canGenerate: () -> Boolean = isStillCurrent,
+    ) {
+        if (!canSendDocumentTurn || !isStillCurrent()) return
+        busy = true
+        error = null
+        unconfirmedDocumentTurn = id
+        try {
+            val receipt = try {
+                post()
+            } catch (e: ChatException) {
+                // An uncertain POST is only checked by ID; never automatically recreate or run it.
+                if (e.statusCode in listOf(400, 401, 403, 404, 409, 413, 415, 422, 429) &&
+                    e.code !in setOf("invalid_response", "response_too_large")) unconfirmedDocumentTurn = null
+                throw e
+            }
+            currentCoroutineContext().ensureActive()
+            if (retired || !isStillCurrent()) return
+            require(receipt.id == id && receipt.content == content && receipt.isDocumentTurn)
+            update(receipt)
+            unconfirmedDocumentTurn = null
+            if (messages.lastOrNull()?.id == id && receipt.replyStatus.isEmpty()) {
+                if (canGenerate()) startReply()
+                else receiptNotice = "文档消息已保存；界面或目标已变化，未启动回复。"
+            }
+        } finally {
+            busy = false
+        }
+    }
+
+    suspend fun reconcileDocumentTurn(
+        load: suspend (String) -> ChatMessage,
+        isStillCurrent: () -> Boolean,
+    ) {
+        val id = unconfirmedDocumentTurn ?: return
+        if (!syncIdle || !isStillCurrent()) return
+        busy = true
+        try {
+            val receipt = load(id)
+            currentCoroutineContext().ensureActive()
+            if (retired || !isStillCurrent() || unconfirmedDocumentTurn != id) return
+            require(receipt.id == id && receipt.isDocumentTurn && receipt.botId == botId && receipt.sessionId == sessionId)
+            // Do not append a by-ID read at the tail of a potentially newer transcript.
+            if (messages.any { it.id == id }) update(receipt)
+            unconfirmedDocumentTurn = null
+        } finally {
+            busy = false
+        }
+    }
+
+    fun noteDocumentStatus(message: String) {
+        receiptNotice = message
+    }
+
+    fun dismissMissingDocumentTurn(id: String) {
+        if (!busy && unconfirmedDocumentTurn == id) unconfirmedDocumentTurn = null
+    }
+
     var messages by mutableStateOf(emptyList<ChatMessage>())
     private var replyModelAvailable by mutableStateOf<Boolean?>(null)
     val modelConfigured get() = replyModelAvailable == true
@@ -434,7 +517,13 @@ internal class ChatState(
     var hasMore by mutableStateOf(false)
     var nextBefore by mutableStateOf<String?>(null)
     var loadingOlder by mutableStateOf(false)
-    var busy by mutableStateOf(false)
+    private var working by mutableStateOf(false)
+    var busy: Boolean
+        get() = working
+        set(value) {
+            if (value) historyGeneration++
+            working = value
+        }
     private var operationError by mutableStateOf<String?>(null)
     var historyError by mutableStateOf<String?>(null)
         private set
@@ -468,12 +557,18 @@ internal class ChatState(
         lookup: Boolean = false,
         resumeLookup: String? = null,
     ) {
+        val turn = messages.firstOrNull { it.id == id }
+        val documentId = turn?.documentId ?: turn?.documentSources?.firstOrNull()?.documentId
+        if (documentId != null && (lookup || resumeLookup != null)) {
+            throw ChatException("文档回复不使用联网或自动查询", "document_source_conflict")
+        }
         val runId = startStreaming(id)
         currentCoroutineContext()[Job]?.let { bindReplyJob(runId, it) }
         try {
             val reply = client.replyStream(
                 token, id, retry, botId, runId, regenerate, sessionId, autoLookup = lookup, resumeLookup = resumeLookup,
                 onLookup = { if (activeReplyRunId == runId) streamingLookup = it },
+                expectedDocumentId = documentId,
             ) { delta -> appendDelta(id, delta, runId) }
             currentCoroutineContext().ensureActive()
             if (activeReplyRunId == runId) acceptReply(reply)
@@ -483,6 +578,7 @@ internal class ChatState(
     }
 
     fun startStreaming(messageId: String, runId: String = java.util.UUID.randomUUID().toString()): String {
+        historyGeneration++
         replyActivity = messageId
         activeReplyRunId = runId
         activeReplyJob = null
@@ -528,7 +624,12 @@ internal class ChatState(
             quotedMessage = null
             receiptNotice = "引用的消息已删除，已自动取消引用。"
         }
-        invalidateSummary()
+    }
+
+    suspend fun clearAfterServerConfirmation(clearOnServer: suspend () -> Unit) {
+        clearOnServer()
+        currentCoroutineContext().ensureActive()
+        clearAll()
     }
 
     // Clears the transcript while keeping the draft the user is still editing.
@@ -539,12 +640,12 @@ internal class ChatState(
         nextBefore = null
         error = null
         quotedMessage = null
-        invalidateSummary()
+        unconfirmedDocumentTurn = null
+        receiptNotice = null
     }
 
     fun acceptReply(message: ChatMessage) {
         update(message)
-        invalidateSummary()
         if (message.replyStatus == "completed") justCompletedReply = java.util.UUID.randomUUID().toString()
     }
 
@@ -556,12 +657,102 @@ internal class ChatState(
         else messages.map { if (it.id == message.id) message else it }
         if (replaced || index < 0) {
             transcriptRevision++
-            invalidateSummary()
+        }
+    }
+
+    var renderedVersion by mutableStateOf<String?>(null)
+        private set
+
+    val syncIdle get() = !retired && !busy && !loadingOlder && !stopping && replyActivity == null
+
+    // Read back the loaded window, not just the newest page: an edit or a
+    // deletion may be below the first page. Never confirm a pending send here.
+    suspend fun syncHistory(
+        version: String?, current: () -> Boolean, load: suspend (String?) -> ChatHistory,
+    ): Boolean {
+        if (!syncIdle || !current()) return false
+        val generation = ++historyGeneration
+        val revision = transcriptRevision
+        val window = maxOf(50, messages.size)
+        val rows = ArrayDeque<ChatMessage>()
+        val ids = mutableSetOf<String>()
+        var before: String? = null
+        var page: ChatHistory
+        do {
+            page = load(before)
+            currentCoroutineContext().ensureActive()
+            if (!syncIdle || generation != historyGeneration || revision != transcriptRevision || !current()) return false
+            require(page.sessionId == sessionId && page.messages.all {
+                it.botId == botId && it.sessionId == sessionId && ids.add(it.id)
+            })
+            rows.addAll(0, page.messages)
+            before = page.nextBefore
+            if (page.hasMore) require(before != null && page.messages.isNotEmpty())
+        } while (page.hasMore && rows.size < window)
+        if (rows.any { it.id == unconfirmedDocumentTurn && it.isDocumentTurn }) unconfirmedDocumentTurn = null
+        val trimmed = rows.size > window
+        while (rows.size > window) rows.removeFirst()
+        if (messages != rows) {
+            messages = rows.toList()
+            transcriptRevision++
+        }
+        replyModelAvailable = page.modelConfigured
+        hasMore = trimmed || page.hasMore
+        nextBefore = if (trimmed) rows.first().id else page.nextBefore
+        historyLoaded = true
+        historyError = null
+        if (version != null) renderedVersion = version
+        return true
+    }
+
+    suspend fun followVersion(
+        client: ChatClient, token: String, version: String,
+        current: () -> Boolean, unauthorized: () -> Unit,
+    ) {
+        var backoff = 1_000L
+        while (!retired && current() && renderedVersion != version) {
+            // Busy can start and finish in one frame, without a new LaunchedEffect.
+            if (!syncIdle) {
+                snapshotFlow { syncIdle || retired || !current() }.first { it }
+                continue
+            }
+            try {
+                if (!historyLoaded && messages.isEmpty()) {
+                    // A known revision owns the first page. Keep normal recovery and
+                    // pending-send reconciliation, but commit only for this revision.
+                    var revoked = false
+                    val loaded = refreshHistory(onUnauthorized = {
+                        revoked = true
+                        unauthorized()
+                    }, isStillCurrent = current) {
+                        client.loadHistory(token, botId, sessionId, limit = 50)
+                    }
+                    if (revoked) return
+                    if (loaded) {
+                        renderedVersion = version
+                        return
+                    }
+                } else if (syncHistory(version, current) { before ->
+                    client.loadHistory(token, botId, sessionId, before, limit = 50)
+                }) return
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                currentCoroutineContext().ensureActive()
+                if (retired || !current()) return
+                if ((e as? ChatException)?.statusCode == 401) {
+                    unauthorized()
+                    return
+                }
+            }
+            if (retired || !current()) return
+            delay(backoff)
+            backoff = (backoff * 2).coerceAtMost(30_000L)
         }
     }
 
     private var refreshing: Job? = null
-    private var retired = false
+    private var retired by mutableStateOf(false)
 
     fun retire() {
         retired = true
@@ -573,16 +764,16 @@ internal class ChatState(
         onUnauthorized: () -> Unit = {},
         isStillCurrent: () -> Boolean = { true },
         load: suspend () -> ChatHistory,
-    ) {
+    ): Boolean {
         // A list prefetch can still be unwinding when the detail effect starts.
         // Wait for that cancelled owner only; never queue behind a live refresh or send.
         refreshing?.takeIf { it.isCancelled }?.join()
         currentCoroutineContext().ensureActive()
-        if (retired || busy || loadingOlder || replyActivity != null || !isStillCurrent()) return
+        if (retired || busy || loadingOlder || replyActivity != null || !isStillCurrent()) return false
         refreshing = currentCoroutineContext()[Job]
         busy = true
         historyError = null
-        try {
+        return try {
             readLatestHistory(load, isStillCurrent, recoverTransport = true)
         } catch (e: CancellationException) {
             throw e
@@ -602,6 +793,7 @@ internal class ChatState(
                         else "读取对话失败，请检查连接后刷新。"
                 }
             }
+            false
         } finally {
             refreshing = null
             busy = false
@@ -615,6 +807,7 @@ internal class ChatState(
         val cursor = nextBefore ?: return 0
         if (retired || !hasMore || loadingOlder || busy || replyActivity != null) return 0
         val revision = transcriptRevision
+        historyGeneration++
         loadingOlder = true
         error = null
         return try {

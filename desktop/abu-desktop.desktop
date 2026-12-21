@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Abu Desktop
+Name[zh_CN]=布灵
+Comment=Chat with your household assistants
+Comment[zh_CN]=与家庭助手对话
+Exec=abu-desktop
+Icon=abu-desktop
+Terminal=false
+Categories=Network;Chat;
+StartupWMClass=abu-desktop

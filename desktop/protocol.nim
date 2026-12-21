@@ -1,0 +1,602 @@
+import std/[json, strutils, sets, unicode, sysrand, uri, base64]
+
+type
+  Operation* = enum
+    noOp, roleRead, roleWrite, roleDelete,
+    memoryList, memoryAdd, memoryEdit, memoryDelete, autoRead, autoSet,
+    teamRead, teamSet, teamStart, teamCancel,
+    taskList, taskRead, taskAdd, taskCancel, planList, planHistory, planRead, planAdd,
+    planPause, planDelete, reminderDraft, todoRead, todoSave,
+    mailStatus, mailStart, mailConfirm, mailCancel, mailInbox, mailRead, mailDisconnect,
+    webStatus, webEnsure, webGrant, webOpen, webClaim, webRelease, webClose, webInput,
+    webScreen, webTasks, webStart, webCancel, webResume
+  Form* = enum overview, roleForm, memoryForm, teamForm, taskForm, planForm, todoForm, confirmForm
+  Desk* = object
+    view*, op*, confirm*: Operation
+    form*, prior*: Form
+    data*, record*, payload*: JsonNode
+    id*, cursor*, text*, title*, target*, source*, face*, model*, prompt*, key*: string
+    kind*, zone*, frequency*, clock*, day*, planId*, messageId*: string
+    identity*, control*, image*, url*, code*, address*, oauth*: string
+    generation*: int
+    failed*, shared*, scoped*: bool
+    taskSession*:string
+  Scope* = object
+    bot*, session*, message*, run*: string
+  Choice* = object
+    id*, label*, modelId*, source*, destination*, face*: string
+    vision*: bool
+  Material* = object
+    name*, mime*, data*, modelId*, destination*: string
+  Draft* = object
+    server*, username*, bot*, session*, text*, quote*: string
+    attachment*: Material
+  Recent* = object
+    bot*, session*, preview*, created*:string
+  SearchRange* = enum thisChat, thisRole, allRoles
+  EscapeAction* = enum ignoreKey, returnPanel, stopGeneration
+  Hit* = object
+    epoch*: uint64
+    bot*, role*, title*: string
+    session*, before*, id*, snippet*: string
+  DocumentArea* = enum temporaryDocs, libraryDocs
+  DocumentOp* = enum noDocumentOp, docList, docRead, docSearch, docLoadFile,
+    docUpload, docCopy, docDelete, docPreview
+  DocumentViewMode* = enum documentList, documentRead, documentQuestion,
+    documentReview, documentWrite
+  DocumentInfo* = object
+    id*, name*, format*, created*: string
+    area*: DocumentArea
+    count*, bytes*: int
+  DocumentPart* = object
+    segment*, page*: int
+    text*: string
+  DocumentSource* = object
+    id*, name*, bot*, session*: string
+    area*: DocumentArea
+    segment*, page*: int
+  DocumentHit* = object
+    source*: DocumentSource
+    excerpt*: string
+  DocumentRequest* = object
+    kind*: DocumentOp
+    area*: DocumentArea
+    id*, name*, key*, raw*, query*, mode*, question*: string
+    offset*, limit*, page*: int
+  DocumentPage* = object
+    info*: DocumentInfo
+    parts*: seq[DocumentPart]
+    next*: int
+  DocumentPreview* = object
+    info*: DocumentInfo
+    parts*: seq[DocumentPart]
+    target*: Choice
+    selection*: string
+  DocumentResult* = object
+    info*: DocumentInfo
+    list*: seq[DocumentInfo]
+    page*: DocumentPage
+    hits*: seq[DocumentHit]
+    more*: bool
+    preview*: DocumentPreview
+    name*, raw*: string
+  Panel* = enum home, servicesPanel, serviceMenu, navigation, historyPanel, management, rename, catalog, search, reading, settings, editForm,
+    attachment, confirmDelete, confirmClear, confirmRemove, confirmRetry, confirmSend, confirmLink, documentsPanel
+  Message* = object
+    id*, content*, reply*, status*, created*, run*, quote*, quoteCreated*, material*, reminder*, documentId*: string
+    documentSources*: seq[DocumentSource]
+  Page* = object
+    rows*: seq[Message]
+    before*: string
+    configured*: bool
+  ChatRevision* = object
+    session*, version*:string
+    unread*:bool
+  ChatSnapshot* = object
+    cursor*, directory*:string
+    sessions*:seq[ChatRevision]
+  Phase* = enum idle, signingIn, loadingRoles, creatingRole, loadingSessions, creating, loadingPage,
+    posting, streaming, stopping, checking, signingOut, loadingModels, renaming, deleting,
+    clearing, removing, changingModel, editing, searching, locating, rendering, restoring, recovering, business, observing, following, documentWork
+  Binding* = object
+    server, username, token:string
+  DocumentGrant* = object
+    epoch*: uint64
+    binding*: Binding
+    bot*, session*: string
+    call*: DocumentRequest
+    preview*: DocumentPreview
+  DocumentDesk* = object
+    owner*: Binding
+    bot*, session*: string
+    area*: DocumentArea
+    view*: DocumentViewMode
+    id*, query*, mode*, question*: string
+    list*: seq[DocumentInfo]
+    page*: DocumentPage
+    hits*: seq[DocumentHit]
+    searched*, more*, refreshDue*, listReady*: bool
+    chooser*: uint64
+    source*: DocumentSource
+    work*, write*: DocumentRequest
+    grant*: DocumentGrant
+  DocumentPost* = object
+    content*, id*: string
+  Alerts* = object
+    enabled*, initialized*, due*, failed*:bool
+    seen*:seq[string]
+    pending*:uint64
+  Model* = object
+    sync*:ChatSnapshot
+    documents*: DocumentDesk
+    documentPost*: DocumentPost
+    syncDisabled*, syncSupported*, documentReceiptHold*:bool
+    alerts*:Alerts
+    binding*:Binding
+    desk*: Desk
+    epoch*, reset*, tail*: uint64
+    server*, username*, password*, token*, draft*, note*: string
+    scope*: Scope
+    roles*, sessions*, catalogItems*: seq[Choice]
+    drafts*: seq[Draft]
+    recents*: seq[Recent]
+    hits*: seq[Hit]
+    panel*: Panel
+    servers*: seq[string]
+    initialBot*, initialSession*: string
+    remember*, storageFailed*, clearFailed*: bool
+    pdfPath*, pageNumber*, editText*: string
+    revision*: uint32
+    query*, filter*, title*, selected*, quote*, editId*, link*, locate*: string
+    material*: Material
+    searchRange*: SearchRange
+    partial*, compact*: bool
+    width*, height*, recoveries*: int
+    page*: Page
+    phase*, checkFrom*: Phase
+    dark*, ready*, older*, editingRole*, asChat*: bool
+    roleName*, instructions*: string
+  Frame* = object
+    kind*: string
+    data*: JsonNode
+  Events* = object
+    pending, kind, payload: string
+
+proc require*(ok: bool) =
+  if not ok: raise newException(ValueError, "invalid Abu response or input")
+
+const idChars = Letters + Digits + {'_', '-'}
+proc validId*(s: string): bool = s.len in 1..128 and s.allCharsInSet(idChars)
+proc newId*(): string =
+  for b in urandom(16): result.add toHex(b, 2)
+
+proc origin*(raw: string, allowLocal = false): string =
+  result = raw
+  if result.endsWith("/"): result.setLen(result.len - 1)
+  let local = allowLocal and result.startsWith("http://")
+  require(local or result.startsWith("https://"))
+  let parts = result[(if local: 7 else: 8)..^1].split(':')
+  require(parts.len in 1..2 and parts[0].len in 1..253)
+  if allowLocal: require(parts[0] == "127.0.0.1")
+  for label in parts[0].split('.'):
+    require(label.len in 1..63 and label.allCharsInSet(Letters + Digits + {'-'}) and
+      label[0] != '-' and label[^1] != '-')
+  if parts.len == 2:
+    require(parts[1].len in 1..5 and parts[1].allCharsInSet(Digits) and
+      parts[1].parseInt in 1..65535)
+
+proc field*(j: JsonNode, key: string, fallback = "", optional = false): string =
+  require(j != nil and j.kind == JObject)
+  if optional and not j.hasKey(key): return fallback
+  let v = j{key}
+  require(v != nil and v.kind == JString)
+  result = v.getStr
+  require('\0' notin result and validateUtf8(result) == -1)
+
+proc flag*(j: JsonNode, key: string): bool =
+  let value = j{key}
+  require(value != nil and value.kind == JBool)
+  value.getBool
+
+proc chatSnapshot*(j:JsonNode, bot:string):ChatSnapshot =
+  result.cursor=j.field("cursor")
+  result.directory=j.field("directory")
+  require(validId(result.cursor) and validId(result.directory))
+  let rows=j{"sessions"}
+  require(rows!=nil and rows.kind==JArray and rows.len in 1..50)
+  var ids:HashSet[string]
+  for row in rows:
+    let id=row.field("sessionId")
+    let version=row.field("version")
+    require(row.field("botId")==bot and validId(id) and validId(version) and not ids.containsOrIncl(id))
+    result.sessions.add ChatRevision(session:id,version:version,unread:row.flag("unread"))
+  require("default" in ids)
+
+proc revision*(snapshot:ChatSnapshot, session:string):ChatRevision =
+  for item in snapshot.sessions:
+    if item.session==session:return item
+
+proc wantsChatReceipt*(m:Model):bool =
+  not m.older and not m.documentReceiptHold and m.panel==home and m.page.rows.len>0 and m.sync.revision(m.scope.session).unread
+
+proc anyUnread*(snapshot:ChatSnapshot):bool =
+  for item in snapshot.sessions:
+    if item.unread:return true
+
+proc identity*(j: JsonNode, expected: string): string =
+  require(j.field("username") == expected)
+  result = j.field("token")
+  require(result.len in 1..1024 and result.allCharsInSet({'!'..'~'}))
+
+proc choice*(j: JsonNode, bot = ""): Choice =
+  result.id = j.field("id")
+  require(validId(result.id))
+  if bot != "": require(j.field("botId") == bot)
+  if bot == "": result.face = j.field("avatar",optional=true)
+  result.modelId = j.field("modelId", optional=true)
+  if result.modelId.len > 0: require(validId(result.modelId))
+  if bot != "":
+    result.source = j.field("modelSource", optional=true)
+    require(result.source in ["","default","selected"] and
+      (result.source == "selected") == (result.modelId != ""))
+  result.label = j.field(if bot == "": "name" else: "title")
+  require(result.label.len in 1..512 and not result.label.isSpace)
+
+proc choices*(j: JsonNode, bot = ""): seq[Choice] =
+  let rows = j{if bot == "": "bots" else: "sessions"}
+  require(rows != nil and rows.kind == JArray and rows.len in 1..(if bot == "": 32 else: 50))
+  var ids: HashSet[string]
+  for row in rows:
+    let item = row.choice(bot)
+    require(not ids.containsOrIncl(item.id))
+    result.add item
+  if bot == "": require(result[0].id == "abu")
+  else: require("default" in ids)
+
+proc models*(j: JsonNode): seq[Choice] =
+  let rows = j{"models"}
+  require(rows != nil and rows.kind == JArray and rows.len <= 17)
+  var ids: HashSet[string]
+  for row in rows:
+    let id = row.field("id")
+    let name = row.field("name")
+    let dest = row.field("destinationId",optional=true)
+    require((id == "" or validId(id)) and not ids.containsOrIncl(id) and
+      name.len in 1..512 and not name.isSpace and dest.len <= 128)
+    result.add Choice(id:id,label:name,destination:dest,vision:row.flag("vision"))
+
+proc effectiveModel*(m:Model): string =
+  for s in m.sessions:
+    if s.id == m.scope.session and s.source != "": return s.modelId
+  for role in m.roles:
+    if role.id == m.scope.bot: return role.modelId
+
+proc activeModel*(m:Model): Choice =
+  let id = m.effectiveModel
+  for option in m.catalogItems:
+    if option.id == id: return option
+
+proc messagePath*(id:string):string =
+  require(id.len in 1..128 and id notin [".",".."] and
+    id.find({'/','\\','\0'..'\x1F','\x7f'}) < 0)
+  "messages/" & encodeUrl(id,usePlus=false)
+
+const maxBytes* = 512*1024
+
+proc word(s:string,n:int):int =
+  require(n >= 0 and n+1 < s.len)
+  ord(s[n])*256 + ord(s[n+1])
+
+proc dimensions*(data:string,mime:string,limit=maxBytes):tuple[w,h:int] =
+  require(data.len in 24..limit)
+  if mime == "image/png":
+    require(data.startsWith("\x89PNG\r\n\x1a\n\0\0\0\rIHDR") and
+      data.word(16) == 0 and data.word(20) == 0 and "IDAT" in data and
+      data.endsWith("IEND\xaeB\x60\x82") and "acTL" notin data)
+    result = (data.word(18),data.word(22))
+  else:
+    require(mime == "image/jpeg" and data.startsWith("\xff\xd8\xff") and data.endsWith("\xff\xd9"))
+    var i = 2
+    while i+4 < data.len:
+      require(data[i] == '\xff')
+      while i < data.high and data[i] == '\xff': inc i
+      let marker = ord(data[i])
+      inc i
+      let size = data.word(i)
+      require(size >= 2 and i+size <= data.len)
+      if marker in [0xc0,0xc1,0xc2]:
+        require(size >= 8)
+        result = (data.word(i+5),data.word(i+3))
+        break
+      require(marker != 0xda)
+      i += size
+  require(result.w in 1..4096 and result.h in 1..4096 and result.w*result.h <= 4_000_000)
+
+proc validText*(data:string):bool =
+  data.len in 1..14400 and data.runeLen <= 3600 and not data.isSpace and
+    '\0' notin data and validateUtf8(data) == -1 and data.find("%PDF-",0,min(data.high,1023)) < 0
+
+proc wire*(a:Material, option:Choice):JsonNode =
+  require(option.label.len > 0 and a.modelId == option.id and a.destination.len in 1..128 and
+    not a.destination.isSpace and a.destination == option.destination and
+    a.name.runeLen in 1..120 and a.name.find({'/','\\',':','\0'..'\x1F'}) < 0)
+  var data = a.data
+  if a.mime == "text/plain":
+    require(validText(data))
+  else:
+    require(option.vision)
+    discard dimensions(data,a.mime)
+    data = base64.encode(data)
+  %*{"name":a.name,"mime":a.mime,"data":data,"modelId":a.modelId,"destinationId":a.destination}
+
+proc matches*(b:Binding,server,user,token:string):bool =
+  token!="" and user!="" and server!="" and b.server==server and b.username==user and b.token==token
+
+proc bound*(m:Model):bool = m.binding.matches(m.server,m.username,m.token)
+
+include document_protocol
+
+proc historyId(j: JsonNode, key: string): string =
+  # Go treats these as opaque 1..128 byte values. Never use a historical
+  # ID as a widget key or path component; before is URL-encoded in transport.
+  result = j{key}.getStr
+  require(result.len in 1..128 and validateUtf8(result) == -1)
+
+proc parseMessage*(j: JsonNode, scope: Scope): Message =
+  require(j.field("botId") == scope.bot and j.field("sessionId", "default", true) == scope.session)
+  result.id = j.historyId("id")
+  if scope.message != "": require(validId(scope.message) and result.id == scope.message)
+  result.run = j.field("runId", optional=true)
+  if result.run != "": require(validId(result.run))
+  if scope.run != "": require(result.run == scope.run)
+  result.reminder = j.field("reminderPlanId",optional=true)
+  if result.reminder != "": require(validId(result.reminder))
+  result.quote = j.field("quoteId",optional=true)
+  result.quoteCreated = j.field("quoteCreated",optional=true)
+  result.material = j.field("materialName",optional=true)
+  require(result.quote.len <= 128 and result.quoteCreated.len <= 96 and
+    result.material.runeLen <= 120)
+  result.content = j.field("content")
+  result.created = j.field("createdAt")
+  result.reply = j.field("reply", optional=true)
+  result.status = j.field("replyStatus", optional=true)
+  require(result.content.runeLen in 1..4000 and result.reply.runeLen <= 16000 and
+    result.created.len in 1..96)
+
+  let selection = j{"document"}
+  if selection != nil:
+    result.documentId = selection.selectionDocumentId()
+    require(j.flag("usesSource") and result.material == "" and result.quote == "" and result.reminder == "")
+  let sources = j{"documentSources"}
+  if sources != nil:
+    require(sources.kind == JArray and sources.len <= maxDocumentParts)
+    var previous = 0
+    for row in sources:
+      let cite = row.documentSource(scope)
+      if result.documentId == "":
+        require(j.flag("usesSource") and result.material == "" and result.quote == "" and result.reminder == "")
+        result.documentId = cite.id
+      require(cite.id == result.documentId and cite.segment > previous)
+      if result.documentSources.len > 0:
+        require(cite.name == result.documentSources[0].name and cite.area == result.documentSources[0].area)
+      result.documentSources.add cite
+      previous = cite.segment
+
+
+const
+  quoteLimit* = 40
+  quoteNotInPage* = "引用的消息不在当前页"
+  quoteUnavailable* = "引用原文不可用"
+
+proc flattenQuote*(value: string): string =
+  ## Single-line quote excerpt: collapse Unicode whitespace runs, trim and cut
+  ## on a rune boundary. Only the user's own content is used.
+  var pending = false
+  for rune in value.runes:
+    if rune.isWhiteSpace:
+      pending = result.len > 0
+    else:
+      if pending: result.add ' '
+      pending = false
+      result.add rune.toUTF8
+  if result.runeLen > quoteLimit:
+    result = result.runeSubStr(0, quoteLimit) & "…"
+
+proc quoteForComposer*(rows: openArray[Message], id: string): string =
+  ## Composer preview for the selected message on the loaded page only.
+  if id == "": return quoteNotInPage
+  for row in rows:
+    if row.id == id:
+      let excerpt = flattenQuote(row.content)
+      if excerpt == "": return quoteUnavailable
+      return "引用：" & excerpt
+  quoteNotInPage
+
+proc quoteForMessage*(rows: openArray[Message], id, created: string): string =
+  ## Timeline excerpt: trust the loaded row only when the server recorded
+  ## quoteCreated matches its createdAt; a missing timestamp cannot prove it.
+  if id == "" or created == "": return quoteUnavailable
+  var seen = false
+  for row in rows:
+    if row.id == id:
+      seen = true
+      if row.created == created:
+        let excerpt = flattenQuote(row.content)
+        if excerpt == "": return quoteUnavailable
+        return "引用：" & excerpt
+  if seen: quoteUnavailable else: quoteNotInPage
+
+const pageSize* = 16
+proc fitPage*(page: var Page) =
+  # Leave room under Leaf's 256 KiB window for a new streaming answer
+  # (16k Unicode scalars) and captions. Never split a turn across pages.
+  var bytes = 0
+  for i in countdown(page.rows.high, 0):
+    bytes += page.rows[i].content.len + page.rows[i].reply.len
+    if bytes > 160*1024 or page.rows.len - i > pageSize:
+      page.rows = page.rows[i+1..^1]
+      page.before = page.rows[0].id
+      break
+
+proc history*(j: JsonNode, scope: Scope): Page =
+  require(j.field("sessionId") == scope.session)
+  result.configured = j.flag("modelConfigured")
+  let rows = j{"messages"}
+  require(rows != nil and rows.kind == JArray and rows.len <= pageSize)
+  var ids: HashSet[string]
+  for row in rows:
+    let msg = row.parseMessage(Scope(bot:scope.bot, session:scope.session))
+    require(not ids.containsOrIncl(msg.id))
+    result.rows.add msg
+  if j.flag("hasMore"):
+    result.before = j.historyId("nextBefore")
+    require(result.rows.len > 0 and result.before == result.rows[0].id)
+  result.fitPage()
+
+proc feed*(s: var Events, chunk: string, frameLimit=512*1024): seq[Frame] =
+  # HTTP chunk boundaries are unrelated to either UTF-8 or SSE lines.
+  s.pending.add chunk
+  var start = 0
+  while true:
+    let stop = s.pending.find('\n', start)
+    if stop < 0: break
+    var line = s.pending[start..<stop]
+    start = stop + 1
+    if line.endsWith("\r"): line.setLen(line.len - 1)
+    if line.len == 0:
+      if s.payload != "":
+        require(s.kind in ["delta","done","error"] and validateUtf8(s.payload) == -1)
+        result.add Frame(kind:s.kind, data:parseJson(s.payload))
+      s.payload = ""
+      s.kind = ""
+    elif line.startsWith("event:"):
+      s.kind = strutils.strip(line[6..^1])
+    elif line.startsWith("data:"):
+      s.payload.add line[5..^1] & "\n"
+    require(s.payload.len <= frameLimit)
+  s.pending = s.pending[start..^1]
+  require(s.pending.len <= frameLimit)
+
+proc accepts*(m: Model, epoch: uint64): bool = m.epoch == epoch
+proc bindVerified*(m:var Model,token:string) =
+  if m.binding.server!=m.server or m.binding.username!=m.username:
+    m.recents.setLen(0)
+  m.binding=Binding(server:m.server,username:m.username,token:token)
+  m.token=token
+
+proc reminderIntent*(m:Model):bool =
+  if m.quote!="" or m.material.name!="" or m.asChat:return false
+  let t=unicode.strip(m.draft)
+  if t.runeLen>4000 or "提醒" notin t or t.startsWith("记住"):return false
+  for word in ["谢谢","感谢","怎么","如何","什么","功能","样式","原理","刚才","之前的","写一条提醒"]:
+    if word in t:return false
+  if not t.endsWith("?") and not t.endsWith("？"):
+    for word in ["创建提醒","新建提醒","设置提醒","设个提醒","定个提醒","设一个提醒"]:
+      if word in t:return true
+  if "提醒我" in t:
+    for word in ["今天","明天","后天","周","星期","早上","下午","晚上","点","分钟","小时",":","："]:
+      if word in t:return true
+    if t.endsWith("?") or t.endsWith("？"):return false
+    for verb in ["去","要","别忘","记得","买","吃","喝","关","交","打","看","带","开会","取","起床","睡觉"]:
+      if ("提醒我" & verb) in t:return true
+
+proc navigationLocked*(m:Model):bool =
+  m.phase in {signingIn,restoring,signingOut,posting,editing,checking,stopping} or
+    (m.phase == documentWork and m.documents.work.kind in {docUpload,docCopy,docDelete}) or
+    m.checkFrom in {posting,editing,streaming}
+
+proc canShortcut*(m:Model):bool =
+  not m.navigationLocked and m.phase==idle and not m.editingRole and
+    m.panel in {home,navigation,management,search} and (m.token=="" or m.bound)
+
+proc escapeAction*(m:Model,writing:bool):EscapeAction =
+  if m.navigationLocked: return ignoreKey
+  if writing and m.panel==home and not m.editingRole and m.bound and not m.older and
+      (m.phase==streaming or (m.phase in {idle,recovering} and m.page.rows.len>0 and
+      m.page.rows[^1].status=="running")): return stopGeneration
+  return returnPanel
+
+proc saveDraft*(m:var Model) =
+  if m.scope.session == "" or not m.bound: return
+  for i in countdown(m.drafts.high,0):
+    let d = m.drafts[i]
+    if (d.server,d.username,d.bot,d.session) == (m.server,m.username,m.scope.bot,m.scope.session):
+      m.drafts.delete(i)
+  if m.draft != "" or m.quote != "" or m.material.name != "":
+    m.drafts.add Draft(server:m.server,username:m.username,bot:m.scope.bot,session:m.scope.session,
+      text:m.draft,quote:m.quote,attachment:m.material)
+
+proc recent*(m:Model,bot:string):Recent =
+  if not m.bound:return
+  for item in m.recents:
+    if item.bot==bot:result=item
+  if bot!=m.scope.bot or not m.ready:return
+  if result.session!=m.scope.session:result=Recent(bot:bot,session:m.scope.session)
+  if m.older:return # An older page is not the latest message.
+  result.preview=""
+  result.created=""
+  if m.page.rows.len>0:
+    let last=m.page.rows[^1]
+    let value=if last.reply!="":last.reply else:last.content
+    result.preview=value.runeSubStr(0,64)
+    result.created=last.created
+
+proc forgetRecent*(m:var Model,bot:string) =
+  for i in countdown(m.recents.high,0):
+    if m.recents[i].bot==bot:m.recents.delete(i)
+
+proc rememberChat*(m:var Model) =
+  if not m.bound or not m.ready or m.scope.session=="":return
+  let item=m.recent(m.scope.bot)
+  m.forgetRecent(item.bot)
+  if m.recents.len>=32:m.recents.delete(0)
+  m.recents.add item
+
+proc selectChat*(m: var Model, bot, session: string) =
+  if m.navigationLocked:return
+  inc m.epoch
+  inc m.reset
+  m.saveDraft()
+  m.rememberChat()
+  inc m.revision
+  m.desk = Desk()
+  m.documents = DocumentDesk()
+  m.documentPost = DocumentPost()
+  m.documentReceiptHold = false
+  m.asChat=false
+  m.pdfPath = ""
+  m.editText = ""
+  if bot != m.scope.bot:
+    m.alerts=Alerts(enabled:m.alerts.enabled)
+    m.sessions = @[]
+    m.filter = ""
+  m.sync = ChatSnapshot()
+  m.scope = Scope(bot:bot, session:session)
+  m.page = Page()
+  m.ready = false
+  m.older = false
+  m.draft = ""
+  m.quote = ""
+  m.material = Material()
+  for d in m.drafts:
+    if (d.server,d.username,d.bot,d.session) == (m.server,m.username,bot,session):
+      m.draft = d.text
+      m.quote = d.quote
+      m.material = d.attachment
+  m.editId = ""
+  m.panel = home
+  m.recoveries = 0
+  m.query = ""
+  m.partial = false
+  m.hits = @[]
+  m.selected = ""
+  m.locate = ""
+  m.editingRole = false
+  m.roleName = ""
+  m.instructions = ""
+  m.note = ""
+  m.phase = idle
+  m.checkFrom = idle
+
+proc clearAccount*(m: var Model) =
+  m = Model(epoch:m.epoch + 1, reset:m.reset + 1, dark:m.dark, revision:m.revision+1, compact:m.compact, server:m.server,servers:m.servers,width:m.width,height:m.height)

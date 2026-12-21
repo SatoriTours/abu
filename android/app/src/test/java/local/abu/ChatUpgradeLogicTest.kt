@@ -8,6 +8,31 @@ import kotlin.test.*
 
 class ChatUpgradeLogicTest {
     @Test
+    fun attachmentNamesAreSearchableEvenAfterAReply() {
+        val file = ChatMessage("doc", "", "", materialName = "野餐清单.pdf")
+        assertEquals("附件 · 野餐清单.pdf", formatPreview(listOf(file)))
+        val answered = file.copy(reply = "收到", replyStatus = "completed")
+        assertEquals("野餐清单.pdf", findMessageSnippet(listOf(answered), "PDF"))
+        assertEquals("收到", formatPreview(listOf(answered)))
+    }
+
+    @Test
+    fun listSnippetsDoNotSliceThroughEmojiOrReturnTheWholeDocument() {
+        val msg = ChatMessage("note", "🌿".repeat(50) + "野餐" + "🌿".repeat(60), "")
+        assertEquals("…" + "🌿".repeat(4) + "野餐" + "🌿".repeat(4) + "…",
+            findMessageSnippet(listOf(msg), "野餐", maxLength = 10))
+        assertTrue(formatPreview(listOf(msg.copy(content = "A".repeat(4000)))).length < 100)
+    }
+
+    @Test
+    fun searchPreviewsKeepTheQueryVisibleEvenWhenItIsMarkdown() {
+        val snippet = "## **PDF** 附件"
+        assertEquals("PDF 附件", searchPreview(snippet, "pdf"))
+        assertEquals(snippet, searchPreview(snippet, "**PDF"))
+        assertEquals(snippet, searchPreview(snippet, "##"))
+    }
+
+    @Test
     fun streamingTextOnlyAcceptsTheActiveMessage() {
         val state = ChatState()
         state.startStreaming("m1")

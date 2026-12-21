@@ -1,0 +1,236 @@
+package local.abu.data
+
+import io.ktor.http.HttpMethod
+import kotlinx.serialization.json.*
+
+const val MAX_DOCUMENT_UPLOAD_BYTES = 4 * 1024 * 1024
+
+sealed interface DocumentScope {
+    data class Temporary(val botId: String, val sessionId: String) : DocumentScope {
+        init {
+            validateBotId(botId)
+            validateBotId(sessionId)
+        }
+    }
+    data object Library : DocumentScope
+}
+
+enum class DocumentArea(internal val wire: String) {
+    Temporary("temporary"), Library("library");
+
+    fun inConversation(botId: String, sessionId: String): DocumentScope =
+        if (this == Library) DocumentScope.Library else DocumentScope.Temporary(botId, sessionId)
+}
+
+enum class DocumentMode(internal val wire: String) { Ask("ask"), Summarize("summarize") }
+
+data class DocumentInfo(
+    val id: String, val name: String, val format: String, val scope: DocumentArea,
+    val createdAt: String, val segmentCount: Int, val textBytes: Int,
+)
+
+data class DocumentSegment(val segment: Int, val page: Int?, val text: String)
+data class DocumentPage(val document: DocumentInfo, val segments: List<DocumentSegment>, val nextOffset: Int?)
+data class DocumentSource(val documentId: String, val name: String, val scope: DocumentArea, val segment: Int, val page: Int?)
+data class DocumentHit(val source: DocumentSource, val excerpt: String)
+data class DocumentSearch(val hits: List<DocumentHit>, val more: Boolean)
+
+/** Opaque server object, bound locally to the request that the user reviewed. Never printed or reconstructed. */
+class DocumentSelection internal constructor(
+    internal val id: String,
+    private val target: DocumentScope.Temporary,
+    private val content: String,
+    private val receipt: JsonObject,
+    private val isOwner: (ChatClient, String) -> Boolean,
+) {
+    internal fun wire(client: ChatClient, token: String, botId: String, sessionId: String, message: String): JsonObject {
+        if (!isOwner(client, token) || target.botId != botId || target.sessionId != sessionId || content != message) {
+            throw ChatException("账号、服务器、问题或目标会话已改变，请重新预览确认", "document_selection_changed")
+        }
+        return receipt
+    }
+}
+
+data class DocumentPreview(val selection: DocumentSelection, val document: DocumentInfo, val segments: List<DocumentSegment>)
+
+private const val MAX_SEGMENTS = 512
+private val documentKey = Regex("[A-Za-z0-9_-]{1,128}")
+private val selectionKey = Regex("[A-Za-z0-9_-]{46,1408}")
+private fun documentId(id: String) = id.also { require(it.length >= 30 && it.startsWith("doc-") && documentKey.matches(it)) }
+private fun uploadKey(id: String) = id.also { require(documentKey.matches(it)) }
+private fun DocumentScope.query(): List<Pair<String, String>> = when (this) {
+    is DocumentScope.Temporary -> listOf("botId" to botId, "sessionId" to sessionId)
+    DocumentScope.Library -> listOf("scope" to "library")
+}
+private val DocumentScope.area: DocumentArea
+    get() = if (this == DocumentScope.Library) DocumentArea.Library else DocumentArea.Temporary
+
+private fun JsonObject.area() = DocumentArea.entries.single { it.wire == string("scope") }
+private fun JsonObject.number(key: String) = getValue(key).jsonPrimitive.let { require(!it.isString); it.int }
+private fun JsonObject.optionalNumber(key: String) = if (key in this) number(key) else null
+private fun JsonObject.flag(key: String) = getValue(key).jsonPrimitive.let { require(!it.isString); it.boolean }
+private fun JsonObject.position() = number("segment").also { require(it in 1..MAX_SEGMENTS) }
+private fun JsonObject.page() = optionalNumber("page")?.also { require(it > 0) }
+private fun String.safeDocumentName() = also {
+    require(it.isNotBlank() && it == it.trim() && botCodePoints(it) in 1..120 &&
+        it.none { c -> c in "/\\:" || c.isISOControl() || c.category == CharCategory.FORMAT })
+}
+private fun JsonObject.document(expected: DocumentArea? = null): DocumentInfo = DocumentInfo(
+    documentId(string("id")), string("name").safeDocumentName(),
+    string("format").also { require(it in setOf("txt", "md", "csv", "docx", "pdf")) },
+    area().also { require(expected == null || it == expected) },
+    string("createdAt").also { require(it.length in 1..64) },
+    number("segmentCount").also { require(it in 1..MAX_SEGMENTS) },
+    number("textBytes").also { require(it in 1..(256 * 1024)) },
+)
+
+private fun JsonObject.segments() = getValue("segments").jsonArray.also { require(it.size <= MAX_SEGMENTS) }.map {
+    val row = it.jsonObject
+    DocumentSegment(row.position(), row.page(), row.string("text").also { text -> require(botCodePoints(text) in 1..1000) })
+}
+
+private fun JsonObject.source() = DocumentSource(
+    documentId(string("documentId")), string("name").safeDocumentName(), area(), position(), page(),
+)
+
+internal fun JsonObject.documentSources(): List<DocumentSource> =
+    this["documentSources"]?.jsonArray.orEmpty().also { require(it.size <= MAX_SEGMENTS) }.map { it.jsonObject.source() }
+        .also { rows ->
+            rows.firstOrNull()?.let { first ->
+                require(rows.all { it.documentId == first.documentId && it.scope == first.scope && it.name == first.name })
+                require(rows.zipWithNext().all { (a, b) -> a.segment < b.segment })
+            }
+        }
+
+internal fun JsonObject.messageDocumentId(): String? = this["document"]?.jsonObject?.string("id")?.let(::documentId)
+
+suspend fun ChatClient.importDocument(
+    token: String, scope: DocumentScope, name: String, uploadId: String, bytes: ByteArray,
+): DocumentInfo {
+    if (bytes.size > MAX_DOCUMENT_UPLOAD_BYTES) throw ChatException("文件超过 4 MiB 上限", "document_limit")
+    if (bytes.isEmpty()) throw ChatException("文件没有可读正文", "empty_document")
+    return request(token, HttpMethod.Post, "documents", query = scope.query() +
+        listOf("name" to name.safeDocumentName(), "uploadId" to uploadKey(uploadId)), acceptCreated = true, rawBody = bytes) {
+        it.document(scope.area).also { doc -> require(doc.name == name) }
+    }
+}
+
+suspend fun ChatClient.listDocuments(token: String, scope: DocumentScope): List<DocumentInfo> =
+    request(token, HttpMethod.Get, "documents", query = scope.query()) {
+        it.getValue("documents").jsonArray.also { rows -> require(rows.size <= if (scope == DocumentScope.Library) 32 else 8) }
+            .map { row -> row.jsonObject.document(scope.area) }
+            .also { rows -> require(rows.distinctBy(DocumentInfo::id).size == rows.size) }
+    }
+
+suspend fun ChatClient.readDocument(
+    token: String, scope: DocumentScope, id: String, offset: Int = 0, limit: Int = 20,
+): DocumentPage {
+    require(offset in 0..MAX_SEGMENTS && limit in 1..50)
+    return request(token, HttpMethod.Get, "documents/${documentId(id)}",
+        query = scope.query() + listOf("offset" to offset.toString(), "limit" to limit.toString()), limit = 384L * 1024) { root ->
+        val doc = root.document(scope.area)
+        val segments = root.segments()
+        val end = minOf(offset + limit, doc.segmentCount)
+        val next = root.optionalNumber("nextOffset")
+        require(doc.id == id && segments.size == end - minOf(offset, doc.segmentCount))
+        require(segments.withIndex().all { (i, segment) -> segment.segment == offset + i + 1 })
+        require(next == end.takeIf { it < doc.segmentCount })
+        DocumentPage(doc, segments, next)
+    }
+}
+
+suspend fun ChatClient.searchDocuments(
+    token: String, scope: DocumentScope, query: String, id: String? = null,
+): DocumentSearch {
+    require(query.isNotBlank() && botCodePoints(query) in 1..120 &&
+        query.none { it.isISOControl() && it !in "\r\n\t" })
+    val filter = id?.let { listOf("documentId" to documentId(it)) }.orEmpty()
+    return request(token, HttpMethod.Get, "documents/search", query = scope.query() + ("q" to query) + filter,
+        limit = 256L * 1024) {
+        val hits = it.getValue("hits").jsonArray.also { rows -> require(rows.size <= 30) }.map { row ->
+            val hit = row.jsonObject
+            val source = hit.source()
+            require(source.scope == scope.area && (id == null || source.documentId == id))
+            DocumentHit(source, hit.string("excerpt").also { s -> require(botCodePoints(s) in 1..1000) })
+        }
+        DocumentSearch(hits, it.flag("more"))
+    }
+}
+
+suspend fun ChatClient.copyDocumentToLibrary(
+    token: String, source: DocumentScope.Temporary, id: String, uploadId: String,
+): DocumentInfo = request(token, HttpMethod.Post, "documents/${documentId(id)}/library",
+    query = source.query() + ("uploadId" to uploadKey(uploadId)), acceptCreated = true) {
+    it.document(DocumentArea.Library).also { doc -> require(doc.id != id) }
+}
+
+suspend fun ChatClient.deleteDocument(token: String, scope: DocumentScope, id: String) {
+    request(token, HttpMethod.Delete, "documents/${documentId(id)}", query = scope.query()) {
+        require(it.string("id") == id && it.flag("deleted"))
+    }
+}
+
+suspend fun ChatClient.previewDocument(
+    token: String, target: DocumentScope.Temporary, id: String, mode: DocumentMode,
+    content: String, modelId: String, destinationId: String,
+): DocumentPreview {
+    require(content.isNotBlank() && botCodePoints(content) in 1..4000)
+    if (modelId.isNotEmpty()) validateBotId(modelId)
+    requirePreviewDestination(destinationId)
+    val body = buildJsonObject {
+        put("botId", target.botId); put("sessionId", target.sessionId)
+        put("mode", mode.wire); put("content", content)
+        put("modelId", modelId); put("destinationId", destinationId)
+    }
+    val previewEndpoint = endpoint()
+    return request(token, HttpMethod.Post, "documents/${documentId(id)}/preview", body, limit = 256L * 1024) { root ->
+        val doc = root.getValue("document").jsonObject.document()
+        val receipt = root.getValue("selection").jsonObject
+        require(receipt.keys == setOf("id", "mode", "modelId", "destinationId", "selectionId"))
+        require(doc.id == id && receipt.string("id") == id && receipt.string("mode") == mode.wire &&
+            receipt.string("modelId") == modelId && receipt.string("destinationId") == destinationId &&
+            selectionKey.matches(receipt.string("selectionId")))
+        val segments = root.segments()
+        require(segments.isNotEmpty() && segments.all { it.segment <= doc.segmentCount } &&
+            segments.zipWithNext().all { (a, b) -> a.segment < b.segment })
+        require(when (mode) {
+            DocumentMode.Ask -> segments.size <= 6
+            DocumentMode.Summarize -> segments.size == doc.segmentCount
+        })
+        val selection = DocumentSelection(id, target, content, receipt) { client, liveToken ->
+            client === this && token == liveToken && client.endpoint() == previewEndpoint
+        }
+        DocumentPreview(selection, doc, segments)
+    }
+}
+
+internal val documentErrors = setOf(
+    "invalid_document", "empty_document", "unsafe_document", "unsupported_document_format", "pdf_extraction_unavailable",
+    "invalid_document_name", "invalid_document_upload_id", "invalid_document_query", "invalid_document_scope",
+    "invalid_document_id", "invalid_document_page", "invalid_document_copy", "invalid_document_search", "invalid_document_preview",
+    "document_limit", "document_quota", "document_busy", "document_no_match", "document_summary_limit",
+    "document_upload_conflict", "document_not_found", "document_scope_changed", "document_selection_changed",
+    "document_in_use", "document_repreview_required", "document_source_conflict", "invalid_document_selection",
+)
+
+internal fun documentErrorMessage(code: String): String? = when (code) {
+    "pdf_extraction_unavailable" -> "服务器暂不支持整本 PDF 导入；可在旧附件入口选择单页发送"
+    "documents_unavailable" -> "当前服务器不支持文档与知识库（请更新服务器）；旧附件功能不受影响"
+    "invalid_document_name" -> "文件名不合法，请重命名后重新选择"
+    "unsupported_document_format" -> "只支持 TXT、Markdown、CSV 和 DOCX"
+    "document_limit" -> "文件或解析正文超过文档上限，未导入；请拆分后再试"
+    "invalid_document" -> "文件损坏、格式不符或不是有效的 UTF-8 文本"
+    "empty_document" -> "文件没有可读正文"
+    "unsafe_document" -> "文档结构不安全或超出解压限制，未导入"
+    "document_quota" -> "已达文档或操作额度；文档额度可通过删除腾出，操作回执额度不会随删除恢复"
+    "document_busy" -> "文档服务繁忙；稍后可重试同一操作"
+    "document_no_match" -> "这篇文档没有实质命中；请换更明确的关键词（未调用模型）"
+    "document_summary_limit" -> "全文超出总结上限，未截断也未调用模型；可改用关键词提问"
+    "document_upload_conflict" -> "原操作与当前内容或范围不一致，也可能已删除；请刷新核对，不会复活原文档"
+    "document_not_found" -> "原文档已删除或在原范围不可用"
+    "document_in_use" -> "该文档正在生成回复；请等待或取消该轮后再删除"
+    "document_scope_changed", "document_selection_changed", "document_repreview_required" -> "文档或预览已失效，请刷新并重新预览确认"
+    "document_source_conflict" -> "文档问答轮次不支持引用或用于定向协作"
+    in documentErrors -> "文档参数无效，请重新选择或预览"
+    else -> null
+}

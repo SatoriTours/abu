@@ -118,6 +118,9 @@ func (h *chatHandler) cancelWorkers() {
 	s := h.store
 	s.mu.Lock()
 	s.closing = true
+	for bot := range s.syncWatches {
+		s.dropWatch(bot)
+	}
 	for _, a := range s.active {
 		a.cancel()
 	}

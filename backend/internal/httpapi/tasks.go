@@ -411,7 +411,17 @@ func (s *TaskAPI) create(w http.ResponseWriter, r *http.Request) {
 func (s *TaskAPI) submit(bot Bot, id, content, sessionID string) (taskResponse, int, string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	row, e := s.get(bot.ID, id)
+	row, e := readOne[storedTask](s, "kind='task' AND bot=? AND session=? AND id=?", bot.ID, sessionID, id)
+	if errors.Is(e, sql.ErrNoRows) {
+		// Older clients address tasks by role and ID. Do not introduce new
+		// ambiguous IDs, but allow an exact retry of an existing duplicate.
+		if _, err := s.get(bot.ID, id); !errors.Is(err, sql.ErrNoRows) {
+			if err == nil || errors.Is(err, errAmbiguousTask) {
+				return taskResponse{}, http.StatusConflict, "id_conflict"
+			}
+			return taskResponse{}, http.StatusServiceUnavailable, "storage_unavailable"
+		}
+	}
 	if e == nil {
 		if row.Content != content || row.SessionID != sessionID {
 			return taskResponse{}, http.StatusConflict, "id_conflict"
@@ -443,8 +453,17 @@ func (s *TaskAPI) submit(bot Bot, id, content, sessionID string) (taskResponse, 
 }
 
 func (s *TaskAPI) record(w http.ResponseWriter, r *http.Request) {
-	botID, _, ok := queryBotID(r, false)
-	if !ok {
+	q, ok := planQuery(r, "botId", "sessionId")
+	sessionID := q.Get("sessionId")
+	if !ok || q.Has("sessionId") && !taskIDPattern.MatchString(sessionID) {
+		apiError(w, 400, "invalid_task")
+		return
+	}
+	botID := q.Get("botId")
+	if !q.Has("botId") {
+		botID = defaultBotID
+	}
+	if !taskIDPattern.MatchString(botID) {
 		apiError(w, 400, "invalid_bot_id")
 		return
 	}
@@ -464,7 +483,7 @@ func (s *TaskAPI) record(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	response, status, code := s.readOrCancel(botID, id, cancel)
+	response, status, code := s.readOrCancel(botID, id, sessionID, cancel)
 	if code != "" {
 		taskError(w, status, code)
 		return
@@ -472,10 +491,19 @@ func (s *TaskAPI) record(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, status, response)
 }
 
-func (s *TaskAPI) readOrCancel(botID, id string, cancel bool) (taskResponse, int, string) {
+func (s *TaskAPI) readOrCancel(botID, id, sessionID string, cancel bool) (taskResponse, int, string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	current, e := s.get(botID, id)
+	var current storedTask
+	var e error
+	if sessionID == "" {
+		current, e = s.get(botID, id)
+	} else {
+		current, e = readOne[storedTask](s, "kind='task' AND bot=? AND session=? AND id=?", botID, sessionID, id)
+	}
+	if errors.Is(e, errAmbiguousTask) {
+		return taskResponse{}, 409, "id_conflict"
+	}
 	if e != nil && !errors.Is(e, sql.ErrNoRows) {
 		return taskResponse{}, 503, "storage_unavailable"
 	}
@@ -484,10 +512,16 @@ func (s *TaskAPI) readOrCancel(botID, id string, cancel bool) (taskResponse, int
 	}
 	wasRunning := current.Status == "running"
 	if cancel && (current.Status == "queued" || current.Status == "running") {
+		var seq int64
+		if wasRunning {
+			if err := s.QueryRow("SELECT seq FROM records WHERE kind='task' AND bot=? AND session=? AND id=?", botID, current.SessionID, id).Scan(&seq); err != nil {
+				return taskResponse{}, 503, "storage_unavailable"
+			}
+		}
 		if s.storageFailed || !s.change(&current, "cancelled", "", "") {
 			return taskResponse{}, http.StatusServiceUnavailable, "storage_unavailable"
 		}
-		if f := s.flight; wasRunning && f != nil && f.bot == botID && f.id == id {
+		if f := s.flight; wasRunning && f != nil && f.seq == seq && f.bot == botID && f.id == id {
 			f.cancelled = true
 			f.cancel()
 		}
@@ -549,8 +583,21 @@ func (s *TaskAPI) PurgeBot(botID string) (func() error, int, string) {
 		return nil
 	}, 0, ""
 }
+var errAmbiguousTask = errors.New("task ID requires a session")
+
 func (s *TaskAPI) get(bot, id string) (storedTask, error) {
-	return readOne[storedTask](s, "kind='task' AND bot=? AND session='' AND id=?", bot, id)
+	rows, err := readRows[storedTask](s, "kind='task' AND bot=? AND id=? LIMIT 2", bot, id)
+	if err != nil {
+		return storedTask{}, err
+	}
+	switch len(rows) {
+	case 0:
+		return storedTask{}, sql.ErrNoRows
+	case 1:
+		return rows[0], nil
+	default:
+		return storedTask{}, errAmbiguousTask
+	}
 }
 func (s *TaskAPI) visible(v storedTask) storedTask {
 	if s.storageFailed && v.Status == "running" {

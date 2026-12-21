@@ -1,0 +1,8 @@
+/build/
+/nimcache/
+/abu
+/abu.exe
+/tests/client_test
+/tests/protocol_test
+/tests/*.exe
+/tests/__pycache__/

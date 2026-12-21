@@ -40,21 +40,23 @@ const (
 )
 
 type Message struct {
-	RunID          string       `json:"runId,omitempty"`
-	Lookup         []lookupStep `json:"lookup,omitempty"`
-	UsesSource     bool         `json:"usesSource,omitempty"`
-	MaterialName   string       `json:"materialName,omitempty"`
-	QuoteID        string       `json:"quoteId,omitempty"`
-	QuoteCreated   string       `json:"quoteCreated,omitempty"`
-	ReminderPlanID string       `json:"reminderPlanId,omitempty"`
-	TaskDeliveryID string       `json:"taskDeliveryId,omitempty"`
-	ID             string       `json:"id"`
-	BotID          string       `json:"botId"`
-	SessionID      string       `json:"sessionId,omitempty"`
-	Content        string       `json:"content"`
-	CreatedAt      string       `json:"createdAt"`
-	Reply          string       `json:"reply,omitempty"`
-	ReplyStatus    string       `json:"replyStatus,omitempty"`
+	Document        *documentSelection `json:"document,omitempty"`
+	DocumentSources []documentCitation `json:"documentSources,omitempty"`
+	RunID           string             `json:"runId,omitempty"`
+	Lookup          []lookupStep       `json:"lookup,omitempty"`
+	UsesSource      bool               `json:"usesSource,omitempty"`
+	MaterialName    string             `json:"materialName,omitempty"`
+	QuoteID         string             `json:"quoteId,omitempty"`
+	QuoteCreated    string             `json:"quoteCreated,omitempty"`
+	ReminderPlanID  string             `json:"reminderPlanId,omitempty"`
+	TaskDeliveryID  string             `json:"taskDeliveryId,omitempty"`
+	ID              string             `json:"id"`
+	BotID           string             `json:"botId"`
+	SessionID       string             `json:"sessionId,omitempty"`
+	Content         string             `json:"content"`
+	CreatedAt       string             `json:"createdAt"`
+	Reply           string             `json:"reply,omitempty"`
+	ReplyStatus     string             `json:"replyStatus,omitempty"`
 }
 
 // Session is one named conversation of one role. A role's default session is implicit until it
@@ -83,7 +85,8 @@ type chatSnapshot struct {
 // activeReply tracks the single in-flight generation of one (role, session) so that a client can
 // cancel it without holding the store lock across the model call.
 type activeReply struct {
-	messageID string
+	documentID string
+	messageID  string
 	// runID is the caller-supplied round identifier. A cancel request that names a different
 	// round must not stop this generation.
 	runID     string
@@ -93,7 +96,10 @@ type activeReply struct {
 }
 
 type chatStore struct {
-	browser *Browser
+	documentKey string
+	syncWatches map[string]*chatWatch
+	syncEpoch   string
+	browser     *Browser
 	*rowStore
 	workers             map[runKey]context.CancelFunc
 	workersDone         sync.WaitGroup
@@ -158,12 +164,27 @@ func NewChatHandlerWithBots(path, token string, provider model.Completer, bots *
 		db.Close()
 		return nil, err
 	}
-	store := &chatStore{rowStore: db, sessions: sessions, provider: provider, bots: bots, workers: map[runKey]context.CancelFunc{}, generating: map[[2]string]bool{}, active: map[[2]string]*activeReply{}}
-	if err = db.recoverRows("message", func(raw []byte) (any, error) {
-		var m Message
-		e := json.Unmarshal(raw, &m)
-		m.ReplyStatus = "interrupted"
-		return m, e
+	var documentKey string
+	if err = db.QueryRow("SELECT identity FROM meta").Scan(&documentKey); err != nil {
+		db.Close()
+		return nil, err
+	}
+	store := &chatStore{documentKey: documentKey, syncWatches: map[string]*chatWatch{}, syncEpoch: newSyncVersion(), rowStore: db, sessions: sessions, provider: provider, bots: bots, workers: map[runKey]context.CancelFunc{}, generating: map[[2]string]bool{}, active: map[[2]string]*activeReply{}}
+	if err = transaction(db.DB, func(tx *sql.Tx) error {
+		rows, e := readRows[Message](tx, "kind='message' AND state='running'")
+		if e != nil {
+			return e
+		}
+		for _, m := range rows {
+			m.ReplyStatus = "interrupted"
+			if e = putRow(tx, "message", m); e != nil {
+				return e
+			}
+			if e = store.bumpTurn(tx, m.BotID, m.SessionID, false); e != nil {
+				return e
+			}
+		}
+		return nil
 	}); err != nil {
 		db.Close()
 		return nil, err
@@ -186,12 +207,16 @@ func NewChatHandlerWithBots(path, token string, provider model.Completer, bots *
 	mux.HandleFunc("POST /api/chat/replies/stream", store.replyStream)
 	mux.HandleFunc("POST /api/chat/replies/cancel", store.cancelReply)
 	mux.HandleFunc("POST /api/chat/replies/handoff", store.lookupHandoff)
+	mux.HandleFunc("GET /api/chat/sync", store.chatSync)
+	mux.HandleFunc("POST /api/chat/read", store.chatRead)
 	mux.HandleFunc("GET /api/chat/sessions", store.listSessions)
 	mux.HandleFunc("POST /api/chat/sessions", store.createSession)
 	mux.HandleFunc("PUT /api/chat/sessions/{id}", store.renameSession)
 	mux.HandleFunc("PUT /api/chat/sessions/{id}/model", store.setSessionModel)
 	mux.HandleFunc("DELETE /api/chat/sessions/{id}", store.deleteSession)
+	mux.HandleFunc("POST /api/chat/search", store.search)
 	mux.HandleFunc("GET /api/chat/messages", store.history)
+	mux.HandleFunc("GET /api/chat/messages/{id}", store.messageByID)
 	mux.HandleFunc("POST /api/chat/messages", store.createMessage)
 	mux.HandleFunc("PUT /api/chat/messages/{id}", store.editMessage)
 	mux.HandleFunc("DELETE /api/chat/messages", store.clearMessages)
@@ -199,6 +224,7 @@ func NewChatHandlerWithBots(path, token string, provider model.Completer, bots *
 	mux.HandleFunc("POST /api/chat/reminder-draft", store.reminderDraft)
 	mux.HandleFunc("GET /api/chat/summary", store.summary)
 	store.registerExtras(mux)
+	store.registerDocuments(mux)
 	return &chatHandler{spaceGuard(token, mux), store}, nil
 }
 
@@ -366,20 +392,30 @@ func loadSessionSnapshot(raw []byte, bots *Bots, extras *chatExtras) ([]Session,
 
 // touch and the associated message mutation commit together.
 func (s *chatStore) writeTurn(bot, session, at string, fn func(*sql.Tx) error) error {
+	return s.changeTurn(bot, session, at, false, fn)
+}
+
+func (s *chatStore) changeTurn(bot, session, at string, deleting bool, fn func(*sql.Tx) error) error {
 	i := s.findSessionLocked(bot, session)
 	err := transaction(s.DB, func(tx *sql.Tx) error {
 		if err := fn(tx); err != nil {
 			return err
 		}
-		if i < 0 {
+		if err := s.bumpTurn(tx, bot, session, deleting); err != nil {
+			return err
+		}
+		if i < 0 || at == "" {
 			return nil
 		}
 		row := s.sessions[i]
 		row.UpdatedAt = at
 		return putRow(tx, "session", row)
 	})
-	if err == nil && i >= 0 {
-		s.sessions[i].UpdatedAt = at
+	if err == nil {
+		if i >= 0 && at != "" {
+			s.sessions[i].UpdatedAt = at
+		}
+		s.wakeChat(bot, at != "")
 	}
 	return err
 }
@@ -580,7 +616,7 @@ func (s *chatStore) createMessage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 768<<10))
-	fields, ok := scopedBody(raw, []string{"id", "content"}, []string{"sessionId", "material", "quoteId", "reminder"})
+	fields, ok := scopedBody(raw, []string{"id", "content"}, []string{"sessionId", "material", "quoteId", "reminder", "document"})
 	var input struct {
 		Message
 		Material *chatMaterial `json:"material"`
@@ -600,6 +636,16 @@ func (s *chatStore) createMessage(w http.ResponseWriter, r *http.Request) {
 		apiError(w, 400, "invalid_material")
 		return
 	}
+	if input.Document != nil {
+		if exactTodoObject(fields["document"], "id", "mode", "modelId", "destinationId", "selectionId") == nil || !input.Document.valid() {
+			apiError(w, 400, "invalid_document_selection")
+			return
+		}
+		if input.Material != nil || input.QuoteID != "" || input.Reminder {
+			apiError(w, 400, "document_source_conflict")
+			return
+		}
+	}
 	if fields["quoteId"] != nil && (len(input.QuoteID) == 0 || len(input.QuoteID) > 128) {
 		apiError(w, 400, "invalid_message")
 		return
@@ -615,7 +661,7 @@ func (s *chatStore) createMessage(w http.ResponseWriter, r *http.Request) {
 		}
 		m, e := readOne[Message](s, "kind='message' AND bot=? AND id=?", bot.ID, input.ID)
 		if e == nil {
-			if m.Content != input.Content || m.SessionID != sessionID || m.QuoteID != input.QuoteID || (m.ReminderPlanID != "") != input.Reminder || (m.MaterialName != "") != (input.Material != nil) {
+			if m.Content != input.Content || m.SessionID != sessionID || m.QuoteID != input.QuoteID || (m.ReminderPlanID != "") != input.Reminder || (m.MaterialName != "") != (input.Material != nil) || !sameDocumentSelection(m.Document, input.Document) {
 				apiError(w, 409, "id_conflict")
 				return
 			}
@@ -641,10 +687,29 @@ func (s *chatStore) createMessage(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		now := nowStamp()
-		message := Message{ID: input.ID, BotID: bot.ID, SessionID: sessionID, Content: input.Content, CreatedAt: now}
+		message := Message{ID: input.ID, BotID: bot.ID, SessionID: sessionID, Content: input.Content, CreatedAt: now, Document: input.Document}
+		if input.Document != nil {
+			p, _, dest, modelCode, modelStatus := s.resolveSessionModelLocked(bot, sessionID)
+			if modelCode != "" {
+				apiError(w, modelStatus, modelCode)
+				return
+			}
+			if model.PreviewID(p, dest) != input.Document.DestinationID {
+				apiError(w, 409, "material_model_changed")
+				return
+			}
+			if _, _, ok := s.resolveDocumentSelection(w, message, s.sessionModelIDLocked(bot, sessionID), dest, false); !ok {
+				return
+			}
+			message.UsesSource = true
+		}
 		if input.QuoteID != "" {
 			src, e := s.source(bot.ID, sessionID, input.QuoteID)
 			if sourceError(w, e) {
+				return
+			}
+			if src.Document != nil {
+				apiError(w, 409, "document_source_conflict")
 				return
 			}
 			message.QuoteID = input.QuoteID
@@ -691,7 +756,7 @@ func (s *chatStore) createMessage(w http.ResponseWriter, r *http.Request) {
 					return e
 				}
 			}
-			if text, ok := rememberCommand(message.Content); ok && input.Material == nil && input.QuoteID == "" && !input.Reminder {
+			if text, ok := rememberCommand(message.Content); ok && input.Document == nil && input.Material == nil && input.QuoteID == "" && !input.Reminder {
 				_, ms, mc := createMemory(tx, bot.ID, commandMemoryID(message.ID), text)
 				if mc != "" {
 					status, code = ms, mc
@@ -706,7 +771,7 @@ func (s *chatStore) createMessage(w http.ResponseWriter, r *http.Request) {
 			apiError(w, status, code)
 			return
 		}
-		if input.Material == nil && input.QuoteID == "" && !input.Reminder {
+		if input.Document == nil && input.Material == nil && input.QuoteID == "" && !input.Reminder {
 			s.armAutoMemoryLocked(message)
 		}
 		writeJSON(w, 201, message)
@@ -745,6 +810,7 @@ func (s *chatStore) PurgeBot(botID string) (func() error, int, string) {
 		}
 	}
 	s.cancelAutoMemoryLocked(botID, "", "", "")
+	s.dropWatch(botID)
 	old := s.sessions
 	s.sessions = slices.DeleteFunc(slices.Clone(old), func(v Session) bool { return v.BotID == botID })
 	return func() error {
@@ -804,6 +870,10 @@ func (s *chatStore) editMessage(w http.ResponseWriter, r *http.Request) {
 			apiError(w, 409, "not_latest_message")
 			return
 		}
+		if m.Document != nil {
+			apiError(w, 409, "document_repreview_required")
+			return
+		}
 		m.Content, m.Reply, m.ReplyStatus = input.Content, "", ""
 		m.RunID, m.Lookup = "", nil
 		if e = s.writeTurn(bot.ID, sessionID, nowStamp(), func(tx *sql.Tx) error { return putRow(tx, "message", m) }); e != nil {
@@ -838,7 +908,7 @@ func (s *chatStore) deleteMessage(w http.ResponseWriter, r *http.Request) {
 		if _, ok := s.message(w, bot.ID, sessionID, id); !ok {
 			return
 		}
-		if e := s.writeTurn(bot.ID, sessionID, nowStamp(), func(tx *sql.Tx) error {
+		if e := s.changeTurn(bot.ID, sessionID, nowStamp(), true, func(tx *sql.Tx) error {
 			_, e := tx.Exec("DELETE FROM records WHERE kind IN ('message','material') AND bot=? AND session=? AND id=?", bot.ID, sessionID, id)
 			return e
 		}); e != nil {
@@ -868,14 +938,14 @@ func (s *chatStore) clearMessages(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		var anyRows bool
-		if e := s.QueryRow("SELECT EXISTS(SELECT 1 FROM records WHERE kind='message' AND bot=? AND session=?)", bot.ID, sessionID).Scan(&anyRows); e != nil {
+		if e := s.QueryRow("SELECT EXISTS(SELECT 1 FROM records WHERE kind IN ('message','document','document_epoch') AND bot=? AND session=?)", bot.ID, sessionID).Scan(&anyRows); e != nil {
 			apiError(w, 500, "storage_failed")
 			return
 		}
 		var count int64
 		if anyRows {
-			if e := s.writeTurn(bot.ID, sessionID, nowStamp(), func(tx *sql.Tx) error {
-				if _, e := tx.Exec("DELETE FROM records WHERE kind='material' AND bot=? AND session=?", bot.ID, sessionID); e != nil {
+			if e := s.changeTurn(bot.ID, sessionID, nowStamp(), true, func(tx *sql.Tx) error {
+				if _, e := tx.Exec("DELETE FROM records WHERE kind IN ('material','document','document_epoch') AND bot=? AND session=?", bot.ID, sessionID); e != nil {
 					return e
 				}
 				r, e := tx.Exec("DELETE FROM records WHERE kind='message' AND bot=? AND session=?", bot.ID, sessionID)

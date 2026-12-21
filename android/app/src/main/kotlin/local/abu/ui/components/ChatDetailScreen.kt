@@ -11,6 +11,11 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.selection.toggleable
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -18,6 +23,7 @@ import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
@@ -31,21 +37,33 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
-import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.text.style.LineBreak
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.currentCoroutineContext
 import androidx.lifecycle.Lifecycle.State
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.compose.currentStateAsState
+import androidx.compose.ui.platform.LocalWindowInfo
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.isActive
@@ -59,12 +77,16 @@ import local.abu.data.ChatMessage
 import local.abu.data.ChatSessionInfo
 import local.abu.data.CollaborationRun
 import local.abu.data.DEFAULT_SESSION_ID
+import local.abu.data.DocumentScope
+import local.abu.data.DocumentSelection
 import local.abu.data.TaskScheduleClient
 import local.abu.data.reminderDraft
-import local.abu.data.summary
 import local.abu.ui.ChatSession
 import local.abu.ui.ChatState
 import local.abu.ui.model.BotsState
+import local.abu.ui.model.FrozenRouteTarget
+import local.abu.ui.model.effectiveSessionModelId
+import local.abu.ui.model.freezeRouteTarget
 import local.abu.ui.model.ChatReminderCoordinator
 import local.abu.ui.model.MemoryCommandKind
 import local.abu.ui.model.classifyMemoryCommand
@@ -113,6 +135,7 @@ internal fun ChatDetailScreen(
     sessionModelSeed: () -> local.abu.ui.model.SessionModelSeed = {
         local.abu.ui.model.SessionModelSeed(null, null)
     },
+    isDocumentOwnerCurrent: () -> Boolean = { true },
     onApps: () -> Unit,
 ) {
     val listState = rememberLazyListState()
@@ -147,6 +170,11 @@ internal fun ChatDetailScreen(
     var handoffSourceMessage by remember { mutableStateOf<ChatMessage?>(null) }
     var collabReminderTarget by remember { mutableStateOf<CollaborationRun?>(null) }
 
+    var showDocuments by remember { mutableStateOf(false) }
+    var documentOrigin by remember { mutableStateOf<DocumentLocation?>(null) }
+    var documentSourcesFor by remember { mutableStateOf<String?>(null) }
+    var missingDocumentTurn by remember { mutableStateOf<String?>(null) }
+
     val materialPicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument(),
     ) { uri ->
@@ -179,6 +207,14 @@ internal fun ChatDetailScreen(
     fun isCurrentConversation() = attached && session.activeSessionId(bot.id) == state.sessionId
 
     val sessions = session.sessionsForBot(bot.id)
+    val revisions = session.snapshot(bot.id)?.sessions
+    val unread = revisions.orEmpty().filterValues { it.unread }.keys
+    val revision = revisions?.get(state.sessionId)
+    val lifecycleOwner = LocalLifecycleOwner.current
+    val lifecycle by lifecycleOwner.lifecycle.currentStateAsState()
+    val foreground = lifecycle == State.RESUMED
+    fun documentOwnerCurrent() = isCurrentConversation() && isDocumentOwnerCurrent()
+    fun documentForeground() = lifecycleOwner.lifecycle.currentState == State.RESUMED
     val activeSessionTitle = sessions.firstOrNull { it.id == state.sessionId }?.title
         ?: if (state.sessionId == DEFAULT_SESSION_ID) "默认对话" else "对话"
     var memoryPage by remember { mutableStateOf<MemoryPage?>(null) }
@@ -237,8 +273,8 @@ internal fun ChatDetailScreen(
             rememberPrompt = null
         }) { memoryPage = null; rememberPrompt = null }
     }
-    val hasSummaryHeader = state.messages.isNotEmpty()
-    val headerOffset = (if (state.hasMore) 1 else 0) + (if (hasSummaryHeader) 1 else 0)
+    fun messageStartIndex() = if (state.hasMore) 1 else 0
+    val headerOffset = messageStartIndex()
 
     val matchingIndices = remember(state.messages, searchQuery, searchOpen) {
         val needle = searchQuery.trim()
@@ -246,7 +282,8 @@ internal fun ChatDetailScreen(
         else state.messages.indices.filter { idx ->
             val msg = state.messages[idx]
             msg.content.contains(needle, ignoreCase = true) ||
-                msg.reply.contains(needle, ignoreCase = true)
+                msg.reply.contains(needle, ignoreCase = true) ||
+                msg.materialName.contains(needle, ignoreCase = true)
         }
     }
     LaunchedEffect(matchingIndices, headerOffset) {
@@ -289,15 +326,17 @@ internal fun ChatDetailScreen(
 
     LaunchedEffect(state, token, refresh, refreshSignal, historyRetry) {
         if (token.isBlank()) return@LaunchedEffect
-        refreshVisibleHistory()
+        val needsHistory = if (state.historyLoaded) refreshSignal != 0 || revisions == null
+            else !foreground || revision == null // Otherwise followVersion owns the first page.
+        if (needsHistory || refresh != 0 || historyRetry != 0) {
+            refreshVisibleHistory()
+        }
     }
 
     LaunchedEffect(session, bot.id, token, refresh) {
         if (token.isBlank()) return@LaunchedEffect
         try {
-            val loaded = client.listSessions(token, bot.id)
-            currentCoroutineContext().ensureActive()
-            session.setSessions(bot.id, loaded)
+            if (refresh != 0 || revisions == null) session.refreshDirectory(bot.id, client)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -305,34 +344,87 @@ internal fun ChatDetailScreen(
         }
     }
 
+    var followTail by remember { mutableStateOf(true) }
+    LaunchedEffect(listState) {
+        snapshotFlow { listState.isScrollInProgress to listState.canScrollForward }.collect { (moving, more) ->
+            if (moving || !more) followTail = !more
+        }
+    }
     val lastMessageId = state.messages.lastOrNull()?.id
     LaunchedEffect(lastMessageId) {
-        if (state.messages.isNotEmpty()) {
+        if (state.messages.isNotEmpty() && followTail && !searchOpen && !listState.isScrollInProgress) {
             listState.scrollToItem(state.messages.lastIndex + headerOffset)
         }
     }
 
-    // Foreground-only reconciliation for late scheduled results. No background service: the loop
-    // runs only while this conversation is visible and paused work resumes on the next tick.
-    val lifecycleOwner = LocalLifecycleOwner.current
+    LaunchedEffect(state, token, foreground, revision?.version) {
+        if (!foreground || revision == null || revision.version == state.renderedVersion) return@LaunchedEffect
+        state.followVersion(client, token, revision.version, {
+            isCurrentConversation() && session.snapshot(bot.id)?.sessions?.get(state.sessionId)?.version == revision.version
+        }, onUnauthorized)
+        if (state.renderedVersion == revision.version && isCurrentConversation()) {
+            state.messages.lastOrNull { it.taskDeliveryId.isNotEmpty() }?.let { delivery ->
+                reminders.reconcileDelivery(token, bot.id, state.sessionId, delivery, scheduleClient)
+            }
+        }
+    }
+
+    val visibleDetail = foreground && LocalWindowInfo.current.isWindowFocused &&
+        !showSessionList && !showActions && !searchOpen && !showCollaboration && collabReminderTarget == null &&
+        memoryPage == null && editingMessage == null && pendingDelete == null && !confirmClear &&
+        !showDocuments && documentSourcesFor == null && missingDocumentTurn == null &&
+        distillConfirmMessageId == null && !menuOpen && !composerMenuOpen && messageMenuId == null && replyMenuId == null
+    val latestVisible by remember(lastMessageId) {
+        derivedStateOf {
+            val layout = listState.layoutInfo
+            val item = layout.visibleItemsInfo.lastOrNull { it.key == lastMessageId }
+            item != null && !listState.isScrollInProgress && item.offset + item.size <= layout.viewportEndOffset
+        }
+    }
+    val seen = revision?.takeIf {
+        visibleDetail && latestVisible && state.syncIdle && it.unread && it.version == state.renderedVersion
+    }
+    val detailIsVisible by rememberUpdatedState(visibleDetail)
+    LaunchedEffect(state, token, seen) {
+        if (seen == null) return@LaunchedEffect
+        // Wait for layout of this version, not the previous bubble with the same key.
+        delay(250)
+        var backoff = 1_000L
+        while (isCurrentConversation() && detailIsVisible && !showDocuments && documentSourcesFor == null &&
+            latestVisible && state.syncIdle &&
+            session.snapshot(bot.id)?.sessions?.get(state.sessionId) == seen) {
+            try {
+                client.readChat(token, bot.id, state.sessionId, seen.version)
+                return@LaunchedEffect
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                currentCoroutineContext().ensureActive()
+                if (reportIfUnauthorized(e) || (e as? ChatException)?.statusCode in listOf(404, 405, 409)) return@LaunchedEffect
+                delay(backoff)
+                backoff = (backoff * 2).coerceAtMost(30_000L)
+            }
+        }
+    }
+
+    // Legacy servers without /sync still need the original foreground recovery loop.
     val remote = state.remoteReply
-    LaunchedEffect(state, token, remote?.id, remote?.runId) {
-        while (true) {
+    LaunchedEffect(state, token, remote?.id, remote?.runId, foreground, revisions == null) {
+        while (foreground && revisions == null) {
             delay(if (remote != null) 1_500L else 15_000L)
-            if (!lifecycleOwner.lifecycle.currentState.isAtLeast(State.RESUMED)) continue
             if (token.isBlank() || state.busy || state.replyActivity != null || state.historyError != null) continue
             refreshVisibleHistory()
         }
     }
 
+    // Follow small deltas only at the tail. Jumping to the item start hides long answers.
     LaunchedEffect(state.streamingText.length) {
-        if (state.streamingText.isNotEmpty() && state.messages.isNotEmpty()) {
-            val lastVisible = listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0
-            val bottomIndex = state.messages.lastIndex + headerOffset
-            if (lastVisible >= bottomIndex - 1) {
-                listState.scrollToItem(bottomIndex)
-            }
-        }
+        if (state.streamingText.isEmpty() || listState.isScrollInProgress || searchOpen) return@LaunchedEffect
+        val layout = listState.layoutInfo
+        val tail = layout.visibleItemsInfo.lastOrNull() ?: return@LaunchedEffect
+        if (tail.index != state.messages.lastIndex + headerOffset) return@LaunchedEffect
+        val overflow = tail.offset + tail.size - layout.viewportEndOffset + layout.afterContentPadding
+        if (overflow in 1..(layout.viewportSize.height / 4)) listState.scrollBy(overflow.toFloat())
     }
 
     suspend fun refreshAfterError() {
@@ -393,7 +485,7 @@ internal fun ChatDetailScreen(
                 )
             }
             if (added > 0) {
-                val nextOffset = (if (state.hasMore) 1 else 0) + (if (state.messages.isNotEmpty()) 1 else 0)
+                val nextOffset = messageStartIndex()
                 listState.scrollToItem((added + nextOffset).coerceAtMost(state.messages.lastIndex + nextOffset))
             }
         }
@@ -443,6 +535,109 @@ internal fun ChatDetailScreen(
             local.abu.ui.model.SessionEnsureResult.NotNeeded -> null
             is local.abu.ui.model.SessionEnsureResult.Blocked -> result.message
             local.abu.ui.model.SessionEnsureResult.ChangedTarget -> "会话已切换，消息未发送。"
+        }
+    }
+
+    fun openDocuments() {
+        if (!documentOwnerCurrent() || token.isBlank()) return
+        keyboard?.hide()
+        composerMenuOpen = false
+        documentOrigin = null
+        showDocuments = true
+    }
+
+    fun documentRoute(): FrozenRouteTarget? {
+        if (!documentOwnerCurrent() || botsState.modelsLoading || botsState.modelsError != null) return null
+        val currentBot = botsState.bots.firstOrNull { it.id == state.botId } ?: return null
+        val info = session.sessionsForBot(state.botId).firstOrNull { it.id == state.sessionId } ?: return null
+        return freezeRouteTarget(state.botId, botsState.bots, botsState.models, effectiveSessionModelId(currentBot, info))
+    }
+
+    suspend fun prepareDocumentRoute(): FrozenRouteTarget {
+        if (!documentOwnerCurrent() || !documentForeground()) throw CancellationException()
+        if (!session.refreshDirectory(state.botId, client)) {
+            throw ChatException("对话目录正在同步，请重新获取预览。", "document_scope_changed")
+        }
+        if (!documentOwnerCurrent() || !documentForeground()) throw CancellationException()
+        ensureSessionModelSnapshot()?.let { throw ChatException(it, "document_scope_changed") }
+        if (!documentOwnerCurrent() || !documentForeground()) throw CancellationException()
+        onRefreshBots()
+        currentCoroutineContext().ensureActive()
+        if (!documentOwnerCurrent() || !documentForeground()) throw CancellationException()
+        return documentRoute() ?: throw ChatException("有效模型或路由不可用，请刷新模型目录后重新预览。", "material_model_changed")
+    }
+
+    suspend fun refreshDocumentHistory() {
+        try {
+            state.syncHistory(null, ::documentOwnerCurrent) { before ->
+                client.loadHistory(token, state.botId, sessionId = state.sessionId, before = before, limit = CHAT_PAGE_LIMIT)
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            if (documentOwnerCurrent()) reportIfUnauthorized(e)
+        }
+    }
+
+    fun submitReviewedDocument(content: String, selection: DocumentSelection, route: FrozenRouteTarget) {
+        if (!showDocuments || !documentOwnerCurrent() || !documentForeground() ||
+            documentRoute() != route || !state.canSendDocumentTurn) return
+        val id = UUID.randomUUID().toString()
+        showDocuments = false
+        documentOrigin = null
+        scope.launch(start = CoroutineStart.UNDISPATCHED) {
+            var replyStarted = false
+            try {
+                state.submitDocumentTurn(
+                    id, content,
+                    post = { client.send(token, id, content, state.botId, state.sessionId, document = selection) },
+                    startReply = {
+                        replyStarted = true
+                        state.requestReply(client, token, id, retry = false)
+                    },
+                    isStillCurrent = ::documentOwnerCurrent,
+                    // The focused dialog consumed the confirmation before handing off. Its normal
+                    // dismissal must not gate the accepted reply on either window's focus.
+                    canGenerate = { documentOwnerCurrent() && documentForeground() && documentRoute() == route },
+                )
+            } catch (e: CancellationException) {
+                if (replyStarted && scope.isActive && documentOwnerCurrent()) scope.launch { refreshDocumentHistory() }
+                throw e
+            } catch (e: Exception) {
+                if (!documentOwnerCurrent() || reportIfUnauthorized(e)) return@launch
+                val api = e as? ChatException
+                state.error = when {
+                    state.unconfirmedDocumentTurn == id -> "文档消息保存未确认。请按原消息核对；不会自动补发或生成回复。"
+                    else -> (api?.message ?: "文档操作未确认，请刷新历史后再操作。") +
+                        if (replyStarted) "（文档消息已保存；不会自动重试回复。）" else ""
+                }
+                if (replyStarted) refreshDocumentHistory()
+            }
+        }
+    }
+
+    fun checkDocumentSend() {
+        val id = state.unconfirmedDocumentTurn ?: return
+        if (!documentOwnerCurrent() || !documentForeground() || !state.syncIdle) return
+        scope.launch {
+            try {
+                state.reconcileDocumentTurn(
+                    load = { client.getMessage(token, it, state.botId, state.sessionId) },
+                    isStillCurrent = ::documentOwnerCurrent,
+                )
+                if (documentOwnerCurrent() && state.unconfirmedDocumentTurn == null) {
+                    state.error = null
+                    state.noteDocumentStatus("已确认文档消息保存；未自动启动回复。")
+                    refreshDocumentHistory()
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                if (!documentOwnerCurrent() || reportIfUnauthorized(e)) return@launch
+                if ((e as? ChatException)?.code == "message_not_found" && state.unconfirmedDocumentTurn == id) {
+                    missingDocumentTurn = id
+                } else state.error = "未能核对文档消息，可稍后重试核对。"
+            }
         }
     }
 
@@ -508,27 +703,6 @@ internal fun ChatDetailScreen(
         }
     }
 
-    fun toggleSummary() {
-        val next = !state.summaryExpanded
-        state.summaryExpanded = next
-        if (next && !state.summaryLoaded && token.isNotBlank()) {
-            scope.launch {
-                state.loadSummary(force = false, onUnauthorized = onUnauthorized) {
-                    client.summary(token, state.botId, state.sessionId)
-                }
-            }
-        }
-    }
-
-    fun refreshSummary() {
-        if (token.isBlank()) return
-        scope.launch {
-            state.loadSummary(force = true, onUnauthorized = onUnauthorized) {
-                client.summary(token, state.botId, state.sessionId)
-            }
-        }
-    }
-
     fun handleLookup(msg: ChatMessage, ticket: local.abu.data.LookupHandoff, cancel: Boolean) {
         if (state.busy || token.isBlank()) return
         state.busy = true
@@ -554,31 +728,46 @@ internal fun ChatDetailScreen(
 
     fun retryReply(msg: ChatMessage, regenerate: Boolean = false, resume: String? = null) {
         if (state.busy || token.isBlank()) return
+        if (msg.isDocumentTurn && (resume != null || !documentOwnerCurrent() || !documentForeground() ||
+                !state.syncIdle || state.remoteReply != null)) return
         state.busy = true
         state.error = null
         scope.launch {
+            var recoverDocument = false
             try {
+                if (msg.isDocumentTurn) {
+                    // Check the stored run first. A lost done frame must not make a stale button charge again.
+                    val latest = client.getMessage(token, msg.id, state.botId, state.sessionId)
+                    currentCoroutineContext().ensureActive()
+                    if (!documentOwnerCurrent() || !documentForeground() || state.messages.lastOrNull() != msg) return@launch
+                    if (latest != msg) {
+                        state.update(latest)
+                        state.noteDocumentStatus("文档回复状态已更新，请核对后再操作。")
+                        return@launch
+                    }
+                }
                 state.requestReply(
                     client, token, msg.id, retry = !regenerate && msg.replyStatus.isNotEmpty(),
                     regenerate = regenerate, lookup = resume != null, resumeLookup = resume,
                 )
             } catch (e: CancellationException) {
                 if (scope.isActive) {
-                    scope.launch { refreshAfterError() }
+                    scope.launch { if (msg.isDocumentTurn) refreshDocumentHistory() else refreshAfterError() }
                 }
                 throw e
             } catch (e: Exception) {
-                if (reportIfUnauthorized(e)) return@launch
+                if ((msg.isDocumentTurn && !documentOwnerCurrent()) || reportIfUnauthorized(e)) return@launch
                 state.error = (e as? ChatException)?.message ?: "回复未确认，请刷新历史后再操作"
-                refreshAfterError()
+                if (msg.isDocumentTurn) recoverDocument = true else refreshAfterError()
             } finally {
                 state.busy = false
             }
+            if (recoverDocument) refreshDocumentHistory()
         }
     }
 
     fun editAndResend(msg: ChatMessage, updatedText: String) {
-        if (state.busy || token.isBlank()) return
+        if (msg.isDocumentTurn || state.busy || token.isBlank()) return
         val content = updatedText.takeIf { chatMessageError(it) == null } ?: return
         if (classifyMemoryCommand(content) == MemoryCommandKind.BARE_REMEMBER_PROMPT) {
             keyboard?.hide()
@@ -637,9 +826,10 @@ internal fun ChatDetailScreen(
         state.error = null
         scope.launch {
             try {
-                client.clearMessages(token, state.botId, sessionId = state.sessionId)
-                currentCoroutineContext().ensureActive()
-                state.clearAll()
+                state.clearAfterServerConfirmation {
+                    client.clearMessages(token, state.botId, sessionId = state.sessionId)
+                }
+                missingDocumentTurn = null
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -648,6 +838,18 @@ internal fun ChatDetailScreen(
             } finally {
                 state.busy = false
             }
+        }
+    }
+
+    suspend fun refreshAfterSessionWrite() {
+        // Keep the committed row on network failure. An older directory request
+        // must never replace a more recent selection or a newer sync result.
+        try {
+            session.refreshDirectory(bot.id, client)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            reportIfUnauthorized(e)
         }
     }
 
@@ -666,12 +868,14 @@ internal fun ChatDetailScreen(
                 val created = client.createSession(
                     token, UUID.randomUUID().toString(), title, bot.id, seed.source, seed.modelId,
                 )
-                val latest = runCatching { client.listSessions(token, bot.id) }.getOrElse { sessions + created }
                 currentCoroutineContext().ensureActive()
-                session.setSessions(bot.id, latest)
-                newSessionTitle = ""
-                showSessionList = false
-                session.selectSession(bot.id, created.id)
+                session.upsertSession(bot.id, created)
+                if (isCurrentConversation()) {
+                    newSessionTitle = ""
+                    showSessionList = false
+                    session.selectSession(bot.id, created.id)
+                }
+                refreshAfterSessionWrite()
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -691,11 +895,10 @@ internal fun ChatDetailScreen(
         scope.launch {
             try {
                 val updated = client.renameSession(token, target.id, title, bot.id)
-                val latest = runCatching { client.listSessions(token, bot.id) }
-                    .getOrElse { sessions.map { if (it.id == updated.id) updated else it } }
                 currentCoroutineContext().ensureActive()
-                session.setSessions(bot.id, latest)
+                session.upsertSession(bot.id, updated)
                 renamingSession = null
+                refreshAfterSessionWrite()
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -861,93 +1064,131 @@ internal fun ChatDetailScreen(
         bot.instructions.trim().lineSequence().firstOrNull()?.takeIf { it.isNotBlank() } ?: "你的日常小搭子"
     }
     val isStreaming = state.replyActivity != null || remote != null
+    val headerSubtitle = when {
+        state.sessionId != DEFAULT_SESSION_ID -> activeSessionTitle
+        activeSessionTitle.isNotBlank() && activeSessionTitle.trim() != "默认对话" -> activeSessionTitle
+        state.stopping -> "正在停止…"
+        isStreaming -> "正在生成回复…"
+        else -> null
+    }
     val canMutateHistory = token.isNotBlank() && !state.busy && !isStreaming
 
-    Column(Modifier.fillMaxSize().background(colors.background).imePadding()) {
-        Row(
+    ChatViewport { availableHeight ->
+        BoxWithConstraints(
             Modifier
                 .fillMaxWidth()
-                .background(colors.surface)
-                .padding(horizontal = 8.dp, vertical = 6.dp),
-            verticalAlignment = Alignment.CenterVertically,
+                .background(colors.background),
         ) {
+            val headerFontScale = LocalDensity.current.fontScale.coerceAtLeast(1f)
+            val compactHeader = maxWidth < 360.dp * headerFontScale
+            val extremeHeader = maxWidth < 220.dp * headerFontScale
+            val headerHorizontalPadding = if (extremeHeader) 8.dp else 12.dp
+            val headerVerticalPadding = if (extremeHeader) 4.dp else 8.dp
+            Row(
+                Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = headerHorizontalPadding, vertical = headerVerticalPadding),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
             IconButton(onClick = { keyboard?.hide(); navState.backToList() }) {
                 Icon(painterResource(R.drawable.ic_arrow_back), "返回对话列表")
             }
-            BotAvatar(
-                size = 40.dp, avatar = bot.avatar, animate = true,
-                working = isStreaming,
-                completed = state.justCompletedReply,
-            )
+            fun openHistory() {
+                keyboard?.hide()
+                sessionError = null
+                showSessionList = true
+            }
             Column(
-                Modifier
-                    .weight(1f)
-                    .padding(start = 8.dp)
-                    .clickable(enabled = token.isNotBlank()) {
-                        sessionError = null
-                        showSessionList = true
-                    },
-                verticalArrangement = Arrangement.spacedBy(1.dp),
+                Modifier.weight(1f)
+                    .clickable(enabled = token.isNotBlank(), onClickLabel = "切换会话", onClick = ::openHistory)
+                    .heightIn(min = 48.dp)
+                    .padding(horizontal = 4.dp),
+                verticalArrangement = Arrangement.Center,
             ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                ) {
+                Text(
+                    bot.name,
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                if (headerSubtitle != null) {
                     Text(
-                        bot.name,
-                        style = MaterialTheme.typography.titleMedium,
-                        fontWeight = FontWeight.SemiBold,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                    Text(
-                        "$activeSessionTitle ▾",
-                        Modifier
-                            .clip(RoundedCornerShape(99.dp))
-                            .background(colors.surfaceVariant.copy(alpha = 0.72f))
-                            .border(0.6.dp, colors.outlineVariant.copy(alpha = 0.7f), RoundedCornerShape(99.dp))
-                            .padding(horizontal = 8.dp, vertical = 2.dp),
-                        style = MaterialTheme.typography.labelSmall,
+                        headerSubtitle,
+                        style = if (extremeHeader) {
+                            MaterialTheme.typography.bodySmall.copy(lineBreak = LineBreak.Heading)
+                        } else {
+                            MaterialTheme.typography.bodySmall
+                        },
                         color = colors.onSurfaceVariant,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(5.dp),
-                ) {
-                    Box(
-                        Modifier
-                            .size(5.dp)
-                            .clip(CircleShape)
-                            .background(colors.primary),
-                    )
-                    Text(
-                        subtitle,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = colors.onSurfaceVariant,
-                        maxLines = 1,
+                        maxLines = if (extremeHeader) 2 else 1,
                         overflow = TextOverflow.Ellipsis,
                     )
                 }
             }
-            IconButton(onClick = { showActions = true }, enabled = token.isNotBlank()) {
+            if (compactHeader) {
+                Row(
+                    Modifier
+                        .heightIn(min = 48.dp)
+                        .widthIn(min = 48.dp)
+                        .clip(RoundedCornerShape(12.dp))
+                        .clickable(
+                            enabled = token.isNotBlank(),
+                            onClickLabel = "切换会话",
+                            role = Role.Button,
+                            onClick = ::openHistory,
+                        )
+                        .semantics(mergeDescendants = true) {
+                            contentDescription = if (unread.isEmpty()) "历史" else "历史 · 未读"
+                        }
+                        .padding(horizontal = if (extremeHeader) 4.dp else 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.Center,
+                ) {
+                    Text(
+                        "历史",
+                        style = MaterialTheme.typography.labelLarge,
+                        color = if (token.isNotBlank()) colors.primary else colors.onSurface.copy(alpha = 0.38f),
+                        maxLines = 1,
+                    )
+                    if (unread.isNotEmpty()) {
+                        Spacer(Modifier.width(if (extremeHeader) 2.dp else 4.dp))
+                        Box(
+                            Modifier
+                                .size(8.dp)
+                                .background(colors.error, CircleShape)
+                                .testTag("historyUnreadDot"),
+                        )
+                    }
+                }
+            } else {
+                TextButton(
+                    onClick = ::openHistory,
+                    enabled = token.isNotBlank(),
+                    modifier = Modifier
+                        .heightIn(min = 48.dp)
+                        .widthIn(min = 48.dp)
+                        .semantics {
+                            contentDescription = if (unread.isEmpty()) "历史" else "历史 · 未读"
+                        },
+                ) {
+                    Text(if (unread.isEmpty()) "历史" else "历史 · 未读")
+                }
+            }
+            IconButton(onClick = { keyboard?.hide(); showActions = true }, enabled = token.isNotBlank()) {
                 Icon(
                     painterResource(R.drawable.ic_more),
                     "会话详情与更多操作",
                     tint = colors.onSurfaceVariant,
                 )
             }
+            }
         }
-        HorizontalDivider(thickness = 0.5.dp, color = colors.outlineVariant.copy(alpha = 0.55f))
+        HorizontalDivider(thickness = 0.5.dp, color = colors.outlineVariant.copy(alpha = 0.65f))
 
         if (searchOpen) {
             Row(
-                Modifier
-                    .fillMaxWidth()
-                    .background(colors.surface)
-                    .padding(horizontal = 14.dp, vertical = 8.dp),
+                Modifier.fillMaxWidth().background(colors.surface).padding(horizontal = 14.dp, vertical = 4.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
             ) {
@@ -965,15 +1206,22 @@ internal fun ChatDetailScreen(
                         )
                     }) else null,
                 )
-                if (matchingIndices.isNotEmpty()) {
-                    TextButton(
-                        onClick = {
-                            val hit = state.messages.getOrNull(matchingIndices[searchCursor]) ?: return@TextButton
-                            state.setQuote(hit)
-                        },
-                        contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp),
-                    ) { Text("引用命中") }
-                }
+                TextButton(
+                    onClick = {
+                        keyboard?.hide()
+                        searchOpen = false
+                        searchQuery = ""
+                    },
+                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp),
+                ) { Text("关闭") }
+            }
+            if (matchingIndices.isNotEmpty()) Row(
+                Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 12.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                TextButton(enabled = matchingIndices.getOrNull(searchCursor)?.let { !state.messages[it].isDocumentTurn } == true, onClick = {
+                    matchingIndices.getOrNull(searchCursor)?.let { state.setQuote(state.messages[it]) }
+                }) { Text("引用命中") }
                 if (matchingIndices.size > 1) {
                     TextButton(
                         onClick = {
@@ -990,21 +1238,14 @@ internal fun ChatDetailScreen(
                         contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp),
                     ) { Text("下一条") }
                 }
-                TextButton(
-                    onClick = {
-                        searchOpen = false
-                        searchQuery = ""
-                    },
-                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp),
-                ) { Text("关闭") }
             }
             HorizontalDivider(thickness = 0.5.dp, color = colors.outlineVariant.copy(alpha = 0.7f))
         }
 
         LazyColumn(
             state = listState, modifier = Modifier.weight(1f).fillMaxWidth(),
-            contentPadding = PaddingValues(horizontal = 18.dp, vertical = 16.dp),
-            verticalArrangement = Arrangement.spacedBy(18.dp),
+            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 18.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp),
         ) {
             if (state.hasMore) {
                 item(key = "__load_older__") {
@@ -1016,20 +1257,6 @@ internal fun ChatDetailScreen(
                             Text(if (state.loadingOlder) "正在加载更早消息…" else "加载更早消息")
                         }
                     }
-                }
-            }
-            if (hasSummaryHeader) {
-                item(key = "__session_summary__") {
-                    SessionSummaryCard(
-                        expanded = state.summaryExpanded,
-                        loading = state.summaryLoading,
-                        loaded = state.summaryLoaded,
-                        summary = state.summaryText,
-                        error = state.summaryError,
-                        enabled = token.isNotBlank(),
-                        onToggle = ::toggleSummary,
-                        onRefresh = ::refreshSummary,
-                    )
                 }
             }
             itemsIndexed(state.messages, key = { _, msg -> msg.id }) { index, msg ->
@@ -1048,17 +1275,17 @@ internal fun ChatDetailScreen(
                 } else {
                     Modifier.fillMaxWidth()
                 }
-                Column(itemModifier, verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Column(itemModifier, verticalArrangement = Arrangement.spacedBy(4.dp)) {
                     if (dayHeader.isNotEmpty()) {
                         Text(
                             dayHeader,
-                            Modifier.align(Alignment.CenterHorizontally).padding(vertical = 2.dp),
+                            Modifier.align(Alignment.CenterHorizontally).padding(bottom = 8.dp),
                             style = MaterialTheme.typography.labelSmall,
-                            color = colors.onSurfaceVariant.copy(alpha = 0.72f),
+                            color = colors.onSurfaceVariant,
                         )
                     }
                     BoxWithConstraints(Modifier.fillMaxWidth(), contentAlignment = Alignment.CenterEnd) {
-                        val bubbleMaxWidth = maxWidth * 0.82f
+                        val bubbleMaxWidth = minOf(maxWidth - 24.dp, maxWidth * 0.90f, 520.dp)
                         Column(
                             Modifier.widthIn(max = bubbleMaxWidth),
                             horizontalAlignment = Alignment.End,
@@ -1084,51 +1311,49 @@ internal fun ChatDetailScreen(
                                         .clip(RoundedCornerShape(10.dp))
                                         .background(colors.surfaceVariant.copy(alpha = 0.72f))
                                         .then(
-                                            if (quotedIdx >= 0) Modifier.clickable {
+                                            if (quotedIdx >= 0) Modifier.clickable(onClickLabel = "定位原消息") {
                                                 scope.launch { listState.scrollToItem(quotedIdx + headerOffset) }
-                                            } else Modifier,
+                                            }.heightIn(min = 48.dp) else Modifier,
                                         )
-                                        .padding(horizontal = 10.dp, vertical = 5.dp),
-                                    style = MaterialTheme.typography.labelSmall,
+                                        .padding(horizontal = 12.dp, vertical = 12.dp),
+                                    style = MaterialTheme.typography.bodySmall,
                                     color = colors.onSurfaceVariant,
                                     maxLines = 2,
                                     overflow = TextOverflow.Ellipsis,
                                 )
                             }
                             if (msg.materialName.isNotEmpty()) {
-                                Row(
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                Surface(
+                                    shape = RoundedCornerShape(14.dp),
+                                    color = colors.secondaryContainer,
                                 ) {
-                                    Text(
-                                        "材料：${msg.materialName}",
-                                        modifier = Modifier
-                                            .clip(RoundedCornerShape(10.dp))
-                                            .background(colors.secondaryContainer)
-                                            .border(0.5.dp, colors.outlineVariant, RoundedCornerShape(10.dp))
-                                            .padding(horizontal = 9.dp, vertical = 4.dp),
-                                        style = MaterialTheme.typography.labelSmall,
-                                        fontWeight = FontWeight.Medium,
-                                        color = colors.onSecondaryContainer,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                    )
-                                    Text(
-                                        "交给其他角色",
-                                        modifier = Modifier
-                                            .clip(RoundedCornerShape(10.dp))
-                                            .background(colors.surface)
-                                            .border(0.6.dp, colors.primary.copy(alpha = 0.45f), RoundedCornerShape(10.dp))
-                                            .clickable(enabled = token.isNotBlank()) {
+                                    Row(
+                                        Modifier.padding(start = 12.dp, end = 4.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    ) {
+                                        Icon(painterResource(R.drawable.ic_attach), "附件", Modifier.size(18.dp), tint = colors.primary)
+                                        Text(
+                                            msg.materialName,
+                                            Modifier.weight(1f),
+                                            style = MaterialTheme.typography.bodySmall,
+                                            maxLines = 2,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                        TextButton(
+                                            enabled = token.isNotBlank(),
+                                            onClick = {
                                                 keyboard?.hide()
                                                 handoffSourceMessage = msg
                                                 showCollaboration = true
-                                            }
-                                            .padding(horizontal = 8.dp, vertical = 4.dp),
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = colors.primary,
-                                    )
+                                            },
+                                        ) { Text("转交角色") }
+                                    }
                                 }
+                            }
+                            if (msg.isDocumentTurn) {
+                                Text("文档问答／总结 · 不随普通对话继续使用", style = MaterialTheme.typography.bodySmall,
+                                    color = colors.onSurfaceVariant)
                             }
                             if (msg.taskDeliveryId.isNotEmpty()) {
                                 Text(
@@ -1143,10 +1368,10 @@ internal fun ChatDetailScreen(
                                 Text(
                                     msg.content,
                                     Modifier
-                                        .background(colors.primaryContainer, RoundedCornerShape(18.dp, 18.dp, 5.dp, 18.dp))
+                                        .background(colors.primaryContainer, RoundedCornerShape(14.dp, 14.dp, 4.dp, 14.dp))
                                         .padding(horizontal = 14.dp, vertical = 10.dp),
                                     color = colors.onPrimaryContainer,
-                                    style = MaterialTheme.typography.bodyLarge,
+                                    style = MaterialTheme.typography.bodyLarge.copy(lineBreak = LineBreak.Paragraph),
                                 )
                             }
                         }
@@ -1156,43 +1381,40 @@ internal fun ChatDetailScreen(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(4.dp),
                     ) {
-                        val meta = if (clock.isNotEmpty()) "$clock · 已发送" else "已发送"
+                        val copied = copiedKey == userCopyKey
                         Text(
-                            meta,
-                            color = colors.onSurfaceVariant.copy(alpha = 0.72f),
+                            when {
+                                copied -> "已复制"
+                                !showDayHeader && clock.isNotEmpty() -> clock
+                                else -> "已发送"
+                            },
+                            color = if (copied) colors.primary else colors.onSurfaceVariant,
                             style = MaterialTheme.typography.labelSmall,
                         )
-                        if (copiedKey == userCopyKey) {
-                            Text(
-                                "· 已复制",
-                                color = colors.primary,
-                                style = MaterialTheme.typography.labelSmall,
-                            )
-                        }
                         Box {
                             IconButton(
                                 onClick = { messageMenuId = msg.id },
-                                modifier = Modifier.size(26.dp),
+                                modifier = Modifier.size(48.dp),
                             ) {
                                 Icon(
                                     painterResource(R.drawable.ic_more),
                                     contentDescription = "消息操作",
-                                    modifier = Modifier.size(14.dp),
-                                    tint = colors.onSurfaceVariant.copy(alpha = 0.62f),
+                                    modifier = Modifier.size(19.dp),
+                                    tint = colors.onSurfaceVariant,
                                 )
                             }
                             DropdownMenu(
                                 expanded = messageMenuId == msg.id,
                                 onDismissRequest = { messageMenuId = null },
                             ) {
-                                DropdownMenuItem(
+                                if (!msg.isDocumentTurn) DropdownMenuItem(
                                     text = { Text("引用此消息") },
                                     onClick = {
                                         messageMenuId = null
                                         state.setQuote(msg)
                                     },
                                 )
-                                DropdownMenuItem(
+                                if (!msg.isDocumentTurn) DropdownMenuItem(
                                     text = { Text("交给其他角色处理") },
                                     enabled = token.isNotBlank(),
                                     onClick = {
@@ -1209,15 +1431,15 @@ internal fun ChatDetailScreen(
                                         copyText(msg.content, userCopyKey)
                                     },
                                 )
-                                DropdownMenuItem(text = { Text("保存消息为长期记忆") }, onClick = {
+                                if (!msg.isDocumentTurn) DropdownMenuItem(text = { Text("保存消息为长期记忆") }, onClick = {
                                     messageMenuId = null
                                     memoryPage = MemoryPage.Compose(RememberCandidate("user:${msg.id}", "来自你的消息", msg.content, false))
                                 })
-                                if (msg.reply.isNotBlank()) DropdownMenuItem(text = { Text("保存回复为长期记忆") }, onClick = {
+                                if (!msg.isDocumentTurn && msg.reply.isNotBlank()) DropdownMenuItem(text = { Text("保存回复为长期记忆") }, onClick = {
                                     messageMenuId = null
                                     memoryPage = MemoryPage.Compose(RememberCandidate("reply:${msg.id}", "来自 ${bot.name} 的回复", msg.reply, true))
                                 })
-                                if (canMutateHistory && index == state.messages.lastIndex) {
+                                if (!msg.isDocumentTurn && canMutateHistory && index == state.messages.lastIndex) {
                                     DropdownMenuItem(
                                         text = { Text("编辑并重发") },
                                         onClick = {
@@ -1255,6 +1477,11 @@ internal fun ChatDetailScreen(
                         )
                     }
 
+                    if (msg.documentSources.isNotEmpty()) {
+                        TextButton(onClick = { keyboard?.hide(); documentSourcesFor = msg.id }) {
+                            Text("回看文档来源（${msg.documentSources.size} 段）")
+                        }
+                    }
                     val steps = if (state.replyActivity == msg.id) state.streamingLookup else msg.lookup
                     if (steps.isNotEmpty()) LookupTrail(steps)
                     val ticket = steps.lastOrNull()?.handoff
@@ -1286,7 +1513,7 @@ internal fun ChatDetailScreen(
                         state.replyActivity == msg.id -> {
                             ReplyHeading(bot, badge = if (state.stopping) "正在停止…" else "生成中…")
                             if (state.streamingText.isNotEmpty()) {
-                                MarkdownContent(
+                                if (msg.isDocumentTurn) Text(state.streamingText) else MarkdownContent(
                                     text = state.streamingText,
                                     onCopyCode = { copyText(it) },
                                     modifier = Modifier.fillMaxWidth(),
@@ -1302,16 +1529,16 @@ internal fun ChatDetailScreen(
 
                         msg.replyStatus == "running" -> {
                             ReplyHeading(bot, badge = if (state.stopping) "正在停止…" else "正在同步…")
-                            Text(
+                            if (msg.isDocumentTurn) Text(msg.reply.ifBlank { "${bot.name}正在生成回复…" }) else MarkdownContent(
                                 msg.reply.ifBlank { "${bot.name}正在生成回复…" },
-                                color = colors.onSurfaceVariant,
-                                style = MaterialTheme.typography.bodyMedium,
+                                onCopyCode = { copyText(it) },
+                                modifier = Modifier.fillMaxWidth(),
                             )
                         }
 
                         msg.replyStatus == "completed" -> {
                             ReplyHeading(bot)
-                            MarkdownContent(
+                            if (msg.isDocumentTurn) Text(msg.reply) else MarkdownContent(
                                 text = msg.reply,
                                 onCopyCode = { copyText(it) },
                                 modifier = Modifier.fillMaxWidth(),
@@ -1333,7 +1560,7 @@ internal fun ChatDetailScreen(
                                 TextButton(
                                     onClick = { expandedReplyId = null },
                                     contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
-                                    modifier = Modifier.height(28.dp),
+                                    modifier = Modifier.heightIn(min = 48.dp),
                                 ) { Text("收起原文", style = MaterialTheme.typography.labelSmall) }
                             }
                             val replyCopyKey = "reply:${msg.id}"
@@ -1343,13 +1570,13 @@ internal fun ChatDetailScreen(
                             ) {
                                 IconButton(
                                     onClick = { copyText(msg.reply, replyCopyKey) },
-                                    modifier = Modifier.size(30.dp),
+                                    modifier = Modifier.size(48.dp),
                                 ) {
                                     Icon(
                                         painterResource(R.drawable.ic_copy),
                                         contentDescription = if (copiedKey == replyCopyKey) "已复制回复" else "复制回复",
-                                        modifier = Modifier.size(15.dp),
-                                        tint = if (copiedKey == replyCopyKey) colors.primary else colors.onSurfaceVariant.copy(alpha = 0.68f),
+                                        modifier = Modifier.size(19.dp),
+                                        tint = if (copiedKey == replyCopyKey) colors.primary else colors.onSurfaceVariant,
                                     )
                                 }
                                 if (copiedKey == replyCopyKey) {
@@ -1363,20 +1590,20 @@ internal fun ChatDetailScreen(
                                     IconButton(
                                         enabled = !state.busy,
                                         onClick = { retryReply(msg, regenerate = true) },
-                                        modifier = Modifier.size(30.dp),
+                                        modifier = Modifier.size(48.dp),
                                     ) {
                                         Icon(
                                             painterResource(R.drawable.ic_refresh),
                                             contentDescription = "重新生成回复",
-                                            modifier = Modifier.size(15.dp),
-                                            tint = colors.onSurfaceVariant.copy(alpha = 0.68f),
+                                            modifier = Modifier.size(19.dp),
+                                            tint = colors.onSurfaceVariant,
                                         )
                                     }
                                 }
-                                TextButton(
+                                if (!msg.isDocumentTurn) TextButton(
                                     onClick = { state.setQuote(msg) },
                                     contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
-                                    modifier = Modifier.height(30.dp),
+                                    modifier = Modifier.heightIn(min = 48.dp),
                                 ) {
                                     Text("引用", style = MaterialTheme.typography.labelSmall)
                                 }
@@ -1384,13 +1611,13 @@ internal fun ChatDetailScreen(
                                     IconButton(
                                         enabled = token.isNotBlank() && !state.busy,
                                         onClick = { replyMenuId = msg.id },
-                                        modifier = Modifier.size(30.dp),
+                                        modifier = Modifier.size(48.dp),
                                     ) {
                                         Icon(
                                             painterResource(R.drawable.ic_more),
                                             "更多回复操作",
-                                            modifier = Modifier.size(15.dp),
-                                            tint = colors.onSurfaceVariant.copy(alpha = 0.68f),
+                                            modifier = Modifier.size(19.dp),
+                                            tint = colors.onSurfaceVariant,
                                         )
                                     }
                                     DropdownMenu(
@@ -1408,7 +1635,7 @@ internal fun ChatDetailScreen(
                                                 expandedReplyId = if (expandedReplyId == msg.id) null else msg.id
                                             },
                                         )
-                                        DropdownMenuItem(
+                                        if (!msg.isDocumentTurn) DropdownMenuItem(
                                             text = { Text("沉淀为小程序") },
                                             onClick = {
                                                 replyMenuId = null
@@ -1423,7 +1650,7 @@ internal fun ChatDetailScreen(
 
                         msg.replyStatus == "interrupted" && msg.reply.isNotBlank() -> {
                             ReplyHeading(bot, badge = "已停止")
-                            MarkdownContent(
+                            if (msg.isDocumentTurn) Text(msg.reply) else MarkdownContent(
                                 text = msg.reply,
                                 onCopyCode = { copyText(it) },
                                 modifier = Modifier.fillMaxWidth(),
@@ -1435,13 +1662,13 @@ internal fun ChatDetailScreen(
                             ) {
                                 IconButton(
                                     onClick = { copyText(msg.reply, replyCopyKey) },
-                                    modifier = Modifier.size(30.dp),
+                                    modifier = Modifier.size(48.dp),
                                 ) {
                                     Icon(
                                         painterResource(R.drawable.ic_copy),
                                         contentDescription = if (copiedKey == replyCopyKey) "已复制回复" else "复制回复",
-                                        modifier = Modifier.size(15.dp),
-                                        tint = if (copiedKey == replyCopyKey) colors.primary else colors.onSurfaceVariant.copy(alpha = 0.68f),
+                                        modifier = Modifier.size(19.dp),
+                                        tint = if (copiedKey == replyCopyKey) colors.primary else colors.onSurfaceVariant,
                                     )
                                 }
                                 if (copiedKey == replyCopyKey) {
@@ -1455,13 +1682,13 @@ internal fun ChatDetailScreen(
                                     IconButton(
                                         enabled = !state.busy,
                                         onClick = { retryReply(msg) },
-                                        modifier = Modifier.size(30.dp),
+                                        modifier = Modifier.size(48.dp),
                                     ) {
                                         Icon(
                                             painterResource(R.drawable.ic_refresh),
                                             contentDescription = "重试回复",
-                                            modifier = Modifier.size(15.dp),
-                                            tint = colors.onSurfaceVariant.copy(alpha = 0.68f),
+                                            modifier = Modifier.size(19.dp),
+                                            tint = colors.onSurfaceVariant,
                                         )
                                     }
                                 }
@@ -1469,7 +1696,7 @@ internal fun ChatDetailScreen(
                             if (state.modelConfigured && index == state.messages.lastIndex) {
                                 Text(
                                     "已停止生成；重试将重新生成并可能再次计费。",
-                                    color = colors.onSurfaceVariant.copy(alpha = 0.78f),
+                                    color = colors.onSurfaceVariant,
                                     style = MaterialTheme.typography.labelSmall,
                                 )
                             }
@@ -1505,208 +1732,219 @@ internal fun ChatDetailScreen(
             }
             if (state.messages.isEmpty()) {
                 item {
-                    Text(
-                        when {
-                            token.isBlank() -> "请先登录家庭账号，再开始对话。"
-                            state.busy -> "正在读取对话…"
-                            state.historyLoaded -> "还没有对话，和${bot.name}说点什么吧。"
-                            else -> "连接后台后才能读取对话。"
-                        },
-                        color = colors.onSurfaceVariant,
-                    )
+                    Column(
+                        Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 32.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        BotAvatar(size = 52.dp, avatar = bot.avatar)
+                        Text(
+                            bot.name,
+                            style = MaterialTheme.typography.titleLarge,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        Text(
+                            when {
+                                token.isBlank() -> "请先登录家庭账号，再开始对话。"
+                                state.busy -> "正在读取对话…"
+                                state.historyError != null -> "暂时读不到对话记录"
+                                state.historyLoaded -> subtitle
+                                else -> "正在连接…"
+                            },
+                            maxLines = 3,
+                            textAlign = TextAlign.Center,
+                            overflow = TextOverflow.Ellipsis,
+                            color = colors.onSurfaceVariant,
+                            style = MaterialTheme.typography.bodyMedium,
+                        )
+                    }
                 }
             }
             if (state.modelKnownUnavailable) {
                 item { Text("后台未配置模型。可以保存文字，暂不生成回复。", color = colors.onSurfaceVariant) }
             }
-            if (state.historyError == null) state.error?.let { message ->
-                item { Text(message, color = colors.error, style = MaterialTheme.typography.bodyMedium) }
-            }
-        }
-        state.historyError?.let { message ->
-            Row(
-                Modifier.fillMaxWidth().padding(horizontal = 16.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Text(message, Modifier.weight(1f), color = colors.error, style = MaterialTheme.typography.bodySmall)
-                TextButton(
-                    onClick = { historyRetry++ },
-                    enabled = !state.busy && !state.loadingOlder && state.replyActivity == null,
-                ) { Text("重试读取") }
-            }
         }
 
-        if (state.pendingStorageUnavailable) {
-            Text("无法读写本机发送记录，已暂停发送。", Modifier.padding(horizontal = 16.dp), color = colors.error)
-            TextButton(onClick = state::restorePending, enabled = !state.busy) { Text("重新读取本机记录") }
-        } else state.pending?.let { pending ->
-            var forgetting by remember(pending.id) { mutableStateOf(false) }
-            Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp)) {
-                Text("待确认消息：${pending.text}", maxLines = 2, overflow = TextOverflow.Ellipsis)
-                Text(
-                    if (state.hasMore) "可加载更早消息核对；重试只保存原消息。"
-                    else "先查历史；重试只保存原消息，不生成回复。",
-                    style = MaterialTheme.typography.bodySmall,
-                )
-                Row {
-                    TextButton(onClick = { refresh++ }, enabled = !state.busy && !state.loadingOlder) { Text("查历史") }
-                    TextButton(onClick = { send(true) }, enabled = !state.busy && !state.loadingOlder) { Text("重试原消息") }
-                    TextButton(onClick = { forgetting = true }, enabled = !state.busy) { Text("放弃记录") }
+        val draftError = remember(state.draft) { newChatTextError(state.draft) }
+        val compact = availableHeight < 520.dp
+        // Keep warnings and options reachable without pushing Send/Stop below the IME.
+        Column(
+            Modifier.fillMaxWidth().heightIn(max = availableHeight * 0.35f)
+                .background(colors.background)
+                .verticalScroll(rememberScrollState()),
+        ) {
+            state.error?.let { message ->
+                Row(
+                    Modifier.fillMaxWidth().background(colors.errorContainer)
+                        .padding(horizontal = 16.dp, vertical = 6.dp)
+                        .semantics { liveRegion = LiveRegionMode.Polite },
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(message, Modifier.weight(1f), color = colors.onErrorContainer, style = MaterialTheme.typography.bodyMedium)
+                    if (state.historyError != null) TextButton(
+                        onClick = { historyRetry++ },
+                        enabled = !state.busy && !state.loadingOlder && state.replyActivity == null,
+                    ) { Text("重试读取") }
                 }
             }
-            if (forgetting) AlertDialog(
-                onDismissRequest = { forgetting = false },
-                title = { Text("放弃本机待确认记录？") },
-                text = { Text("服务器可能已保存此消息。放弃不会删除历史，之后再发送将作为新消息。") },
-                dismissButton = { TextButton(onClick = { forgetting = false }) { Text("保留记录") } },
-                confirmButton = { TextButton(onClick = { forgetting = false; state.forgetPending() }) { Text("确认放弃") } },
-            )
-        }
 
-        state.receiptNotice?.let { Text(it, Modifier.padding(horizontal = 16.dp), style = MaterialTheme.typography.bodySmall) }
-
-        state.quotedMessage?.let { quoted ->
-            Surface(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 14.dp, vertical = 3.dp),
-                shape = RoundedCornerShape(14.dp),
-                color = colors.secondaryContainer.copy(alpha = 0.72f),
-                border = BorderStroke(0.6.dp, colors.outlineVariant),
-            ) {
-                Row(
-                    Modifier.fillMaxWidth().padding(start = 12.dp, end = 4.dp, top = 6.dp, bottom = 6.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    Box(
-                        Modifier
-                            .width(3.dp)
-                            .height(22.dp)
-                            .clip(RoundedCornerShape(2.dp))
-                            .background(colors.primary),
+            if (state.unconfirmedDocumentTurn != null) {
+                Text("请先核对原文档消息。仍可发送普通消息，但旧文档问题可能无法再生成回复；不会自动补发或生成。",
+                    Modifier.padding(horizontal = 16.dp), color = colors.error)
+                TextButton(onClick = ::checkDocumentSend, enabled = state.syncIdle) { Text("核对原文档消息") }
+            }
+            if (state.pendingStorageUnavailable) {
+                Text("无法读写本机发送记录，已暂停发送。", Modifier.padding(horizontal = 16.dp), color = colors.error)
+                TextButton(onClick = state::restorePending, enabled = !state.busy) { Text("重新读取本机记录") }
+            } else state.pending?.let { pending ->
+                var forgetting by remember(pending.id) { mutableStateOf(false) }
+                Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp)) {
+                    Text("待确认消息：${pending.text}", maxLines = 2, overflow = TextOverflow.Ellipsis)
+                    Text(
+                        if (state.hasMore) "可加载更早消息核对；重试只保存原消息。"
+                        else "先查历史；重试只保存原消息，不生成回复。",
+                        style = MaterialTheme.typography.bodySmall,
                     )
-                    Column(Modifier.weight(1f)) {
-                        Text(
-                            if (quoted.materialName.isNotEmpty()) "引用 · 材料：${quoted.materialName}" else "引用前文",
-                            style = MaterialTheme.typography.labelSmall,
-                            fontWeight = FontWeight.SemiBold,
-                            color = colors.primary,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                        Text(
-                            quoted.preview,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = colors.onSecondaryContainer,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
+                    FlowRow {
+                        TextButton(onClick = { refresh++ }, enabled = !state.busy && !state.loadingOlder) { Text("查历史") }
+                        TextButton(onClick = { send(true) }, enabled = !state.busy && !state.loadingOlder) { Text("重试原消息") }
+                        TextButton(onClick = { forgetting = true }, enabled = !state.busy) { Text("放弃记录") }
                     }
-                    IconButton(
-                        onClick = state::clearQuote,
-                        modifier = Modifier.size(32.dp),
+                }
+                if (forgetting) AlertDialog(
+                    onDismissRequest = { forgetting = false },
+                    title = { Text("放弃本机待确认记录？") },
+                    text = { Text("服务器可能已保存此消息。放弃不会删除历史，之后再发送将作为新消息。") },
+                    dismissButton = { TextButton(onClick = { forgetting = false }) { Text("保留记录") } },
+                    confirmButton = { TextButton(onClick = { forgetting = false; state.forgetPending() }) { Text("确认放弃") } },
+                )
+            }
+
+            state.receiptNotice?.let { Text(it, Modifier.padding(horizontal = 16.dp), style = MaterialTheme.typography.bodySmall) }
+
+            state.quotedMessage?.let { quoted ->
+                Surface(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 14.dp, vertical = 3.dp),
+                    shape = RoundedCornerShape(14.dp),
+                    color = colors.secondaryContainer.copy(alpha = 0.72f),
+                    border = BorderStroke(0.6.dp, colors.outlineVariant),
+                ) {
+                    Row(
+                        Modifier.fillMaxWidth().padding(start = 12.dp, end = 4.dp, top = 6.dp, bottom = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Box(
+                            Modifier
+                                .width(3.dp)
+                                .height(22.dp)
+                                .clip(RoundedCornerShape(2.dp))
+                                .background(colors.primary),
+                        )
+                        Column(Modifier.weight(1f)) {
+                            Text(
+                                if (quoted.materialName.isNotEmpty()) "引用 · 材料：${quoted.materialName}" else "引用前文",
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.SemiBold,
+                                color = colors.primary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            Text(
+                                quoted.preview,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = colors.onSecondaryContainer,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        IconButton(
+                            onClick = state::clearQuote,
+                            modifier = Modifier.size(48.dp),
+                        ) {
+                            Icon(
+                                painterResource(R.drawable.ic_close),
+                                contentDescription = "取消引用",
+                                modifier = Modifier.size(16.dp),
+                                tint = colors.onSurfaceVariant,
+                            )
+                        }
+                    }
+                }
+            }
+
+            if (state.isReminderSend) {
+                Surface(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 14.dp, vertical = 3.dp),
+                    shape = RoundedCornerShape(14.dp),
+                    color = colors.secondaryContainer.copy(alpha = 0.78f),
+                    border = BorderStroke(0.6.dp, colors.primary.copy(alpha = 0.35f)),
+                ) {
+                    Row(
+                        Modifier.fillMaxWidth().padding(start = 12.dp, end = 6.dp, top = 4.dp, bottom = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
                         Icon(
-                            painterResource(R.drawable.ic_close),
-                            contentDescription = "取消引用",
+                            painterResource(R.drawable.ic_reminder),
+                            contentDescription = null,
                             modifier = Modifier.size(16.dp),
-                            tint = colors.onSurfaceVariant,
+                            tint = colors.primary,
                         )
+                        Text(
+                            if (familyAccountEnabled) "将按定时提醒发送（不调用模型，发送后先核对再创建）"
+                            else "定时提醒仅支持家庭账号；当前开发令牌模式可改发普通消息",
+                            Modifier.weight(1f),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = colors.onSecondaryContainer,
+                        )
+                        TextButton(
+                            onClick = { state.setReminderMode(false) },
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                        ) { Text("改发普通消息", style = MaterialTheme.typography.labelSmall) }
                     }
                 }
             }
-        }
 
-        if (state.isReminderSend) {
-            Surface(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 14.dp, vertical = 3.dp),
-                shape = RoundedCornerShape(14.dp),
-                color = colors.secondaryContainer.copy(alpha = 0.78f),
-                border = BorderStroke(0.6.dp, colors.primary.copy(alpha = 0.35f)),
-            ) {
-                Row(
-                    Modifier.fillMaxWidth().padding(start = 12.dp, end = 6.dp, top = 4.dp, bottom = 4.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    Icon(
-                        painterResource(R.drawable.ic_reminder),
-                        contentDescription = null,
-                        modifier = Modifier.size(16.dp),
-                        tint = colors.primary,
-                    )
-                    Text(
-                        if (familyAccountEnabled) "将按定时提醒发送（不调用模型，发送后先核对再创建）"
-                        else "定时提醒仅支持家庭账号；当前开发令牌模式可改发普通消息",
-                        Modifier.weight(1f),
-                        style = MaterialTheme.typography.labelSmall,
-                        color = colors.onSecondaryContainer,
-                    )
-                    TextButton(
-                        onClick = { state.setReminderMode(false) },
-                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
-                    ) { Text("改发普通消息", style = MaterialTheme.typography.labelSmall) }
-                }
+            // Documents, task monitoring and automatic lookup stay available from the
+            // composer menu so the reading surface remains calm by default.
+            val draftCodePoints = state.draft.codePointCount(0, state.draft.length)
+            if ((draftError != null && state.draft.isNotEmpty()) || draftCodePoints > 3600) {
+                Text(
+                    draftError ?: "$draftCodePoints / 4000",
+                    Modifier.padding(horizontal = 20.dp, vertical = 2.dp),
+                    color = if (draftError != null) colors.error else colors.onSurfaceVariant,
+                    style = MaterialTheme.typography.labelMedium,
+                )
             }
-        }
-
-        val allowLookup = !state.isReminderSend && state.quotedMessage == null &&
-            classifyMemoryCommand(state.draft) == MemoryCommandKind.NONE
-        Row(
-            Modifier.fillMaxWidth().padding(horizontal = 14.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(10.dp),
-        ) {
-            FilterChip(
-                selected = state.autoLookup && allowLookup,
-                onClick = { state.autoLookup = !state.autoLookup },
-                enabled = allowLookup && !isStreaming && !state.busy,
-                label = { Text("自动查询 · " + if (state.autoLookup && allowLookup) "开" else "关") },
-            )
-            if (familyAccountEnabled) {
-                TextButton(onClick = { keyboard?.hide(); onOpenTasksForBot(bot.id) }) { Text("计划与网页监控") }
-            }
-        }
-        if (state.autoLookup && allowLookup) {
-            Text(
-                "普通消息可查本角色历史，或搜索并匿名读网页、浏览支持的列表和详情。可能多次调用模型，不自动交易。",
-                Modifier.padding(horizontal = 18.dp), style = MaterialTheme.typography.labelSmall, color = colors.onSurfaceVariant,
-            )
-        }
-
-        val draftCodePoints = state.draft.codePointCount(0, state.draft.length)
-        val draftError = remember(state.draft) { newChatTextError(state.draft) }
-        if ((draftError != null && state.draft.isNotEmpty()) || draftCodePoints > 3600) {
-            Text(
-                draftError ?: "$draftCodePoints / 4000",
-                Modifier.padding(horizontal = 20.dp, vertical = 2.dp),
-                color = if (draftError != null) colors.error else colors.onSurfaceVariant,
-                style = MaterialTheme.typography.labelMedium,
-            )
         }
 
         val canSend = token.isNotBlank() && state.pending == null && !state.pendingStorageUnavailable &&
             !state.loadingOlder && !state.busy && !isStreaming && draftError == null
-        val composerShape = RoundedCornerShape(26.dp)
+        var focused by remember { mutableStateOf(false) }
+        val composerShape = RoundedCornerShape(12.dp)
         Row(
             Modifier
-                .padding(horizontal = 14.dp, vertical = 8.dp)
+                .padding(horizontal = 12.dp)
+                .padding(top = 2.dp, bottom = if (compact) 6.dp else 12.dp)
                 .fillMaxWidth()
-                .heightIn(min = 48.dp)
+                .heightIn(min = 52.dp)
                 .clip(composerShape)
                 .background(colors.surface)
-                .border(0.75.dp, colors.outlineVariant.copy(alpha = 0.9f), composerShape)
-                .padding(start = 4.dp, end = 4.dp, top = 2.dp, bottom = 2.dp),
+                .then(if (focused) Modifier.border(1.dp, colors.primary, composerShape) else Modifier.border(0.7.dp, colors.outlineVariant, composerShape))
+                .padding(start = 2.dp, end = 2.dp, top = 2.dp, bottom = 2.dp),
             verticalAlignment = Alignment.Bottom,
         ) {
             Box {
                 IconButton(
                     onClick = { keyboard?.hide(); composerMenuOpen = true },
                     enabled = token.isNotBlank() && !state.busy,
-                    modifier = Modifier.size(44.dp),
+                    modifier = Modifier.size(48.dp),
                 ) {
                     Icon(
                         painterResource(R.drawable.ic_add_bot),
@@ -1719,6 +1957,28 @@ internal fun ChatDetailScreen(
                     expanded = composerMenuOpen,
                     onDismissRequest = { composerMenuOpen = false },
                 ) {
+                    DropdownMenuItem(
+                        text = { Text("文档与知识库") },
+                        enabled = token.isNotBlank(),
+                        onClick = ::openDocuments,
+                    )
+                    DropdownMenuItem(
+                        text = { Text(if (state.autoLookup) "关闭自动查询" else "开启自动查询") },
+                        enabled = !isStreaming && !state.busy && !state.isReminderSend && state.quotedMessage == null &&
+                            classifyMemoryCommand(state.draft) == MemoryCommandKind.NONE,
+                        onClick = {
+                            composerMenuOpen = false
+                            state.autoLookup = !state.autoLookup
+                        },
+                    )
+                    if (familyAccountEnabled) DropdownMenuItem(
+                        text = { Text("任务与网页监控") },
+                        onClick = {
+                            composerMenuOpen = false
+                            keyboard?.hide()
+                            onOpenTasksForBot(bot.id)
+                        },
+                    )
                     DropdownMenuItem(
                         text = { Text("发送图片 / 截图") },
                         onClick = {
@@ -1774,13 +2034,18 @@ internal fun ChatDetailScreen(
                 },
                 modifier = Modifier
                     .weight(1f)
-                    .padding(vertical = 11.dp, horizontal = 2.dp)
+                    .onFocusChanged { focused = it.isFocused }
+                    .padding(vertical = 12.dp, horizontal = 2.dp)
                     .semantics { contentDescription = "消息正文" },
                 textStyle = MaterialTheme.typography.bodyLarge.copy(color = colors.onSurface),
                 cursorBrush = SolidColor(colors.primary),
                 singleLine = false,
                 minLines = 1,
-                maxLines = 5,
+                maxLines = when {
+                    availableHeight < 320.dp -> 1
+                    compact -> 2
+                    else -> 5
+                },
                 enabled = !state.busy && token.isNotBlank(),
                 keyboardOptions = KeyboardOptions(imeAction = ImeAction.Default),
                 decorationBox = { field ->
@@ -1788,7 +2053,7 @@ internal fun ChatDetailScreen(
                         if (state.draft.isEmpty()) {
                             Text(
                                 "和${bot.name}说点什么…",
-                                color = colors.onSurfaceVariant.copy(alpha = 0.78f),
+                                color = colors.onSurfaceVariant,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
                             )
@@ -1801,7 +2066,7 @@ internal fun ChatDetailScreen(
                 IconButton(
                     onClick = ::stopReply,
                     enabled = !state.stopping,
-                    modifier = Modifier.size(44.dp),
+                    modifier = Modifier.size(48.dp),
                 ) {
                     Box(
                         Modifier
@@ -1814,19 +2079,26 @@ internal fun ChatDetailScreen(
                     ) {
                         Icon(
                             painterResource(R.drawable.ic_stop),
-                            contentDescription = "停止生成",
+                            contentDescription = if (state.stopping) "正在停止" else "停止生成",
                             modifier = Modifier.size(16.dp),
                             tint = if (state.stopping) colors.onSurfaceVariant else colors.onErrorContainer,
                         )
                     }
                 }
+            } else if (state.busy) {
+                Box(Modifier.size(48.dp), contentAlignment = Alignment.Center) {
+                    CircularProgressIndicator(
+                        Modifier.size(22.dp).semantics { contentDescription = "正在处理" },
+                        strokeWidth = 2.dp,
+                    )
+                }
             } else {
-                IconButton(onClick = { send() }, enabled = canSend, modifier = Modifier.size(44.dp)) {
+                IconButton(onClick = { send() }, enabled = canSend, modifier = Modifier.size(48.dp)) {
                     Box(
                         Modifier
                             .size(34.dp)
                             .background(
-                                if (canSend) colors.primary else colors.outlineVariant.copy(alpha = 0.75f),
+                                if (canSend) colors.primary else colors.outlineVariant,
                                 CircleShape,
                             ),
                         contentAlignment = Alignment.Center,
@@ -1842,6 +2114,53 @@ internal fun ChatDetailScreen(
             }
         }
     }
+    val sourceTurn = documentSourcesFor?.let { id -> state.messages.firstOrNull { it.id == id } }
+    if (documentSourcesFor != null) {
+        AlertDialog(
+            onDismissRequest = { documentSourcesFor = null },
+            title = { Text("回看文档来源") },
+            text = {
+                val sources = sourceTurn?.documentSources.orEmpty()
+                if (sources.isEmpty()) Text("该条消息的来源已不可用。")
+                else LazyColumn(Modifier.heightIn(max = 360.dp)) {
+                    item { Text(sources.first().name) }
+                    items(sources, key = { it.segment }) { source ->
+                        TextButton(onClick = {
+                            if (documentOwnerCurrent() && sourceTurn != null) {
+                                documentOrigin = DocumentLocation(source, sourceTurn.botId, sourceTurn.sessionId)
+                                documentSourcesFor = null
+                                showDocuments = true
+                            }
+                        }) { Text(position(source.segment, source.page)) }
+                    }
+                }
+            },
+            confirmButton = { TextButton(onClick = { documentSourcesFor = null }) { Text("关闭") } },
+        )
+    }
+    if (showDocuments && token.isNotBlank()) {
+        ChatDocumentsDialog(
+            client, token, DocumentScope.Temporary(state.botId, state.sessionId), bot.name, activeSessionTitle,
+            origin = documentOrigin, isCurrent = ::documentOwnerCurrent, canSend = { state.canSendDocumentTurn },
+            currentRoute = ::documentRoute, prepareRoute = ::prepareDocumentRoute,
+            onUnauthorized = { if (documentOwnerCurrent()) onUnauthorized() },
+            onClose = { showDocuments = false; documentOrigin = null },
+            onConfirm = ::submitReviewedDocument,
+        )
+    }
+    missingDocumentTurn?.let { id ->
+        AlertDialog(
+            onDismissRequest = { missingDocumentTurn = null },
+            title = { Text("服务器暂未找到原文档消息") },
+            text = { Text("原请求仍可能稍后落盘。可保留记录稍后核对；放弃记录不是重发，也不会删除消息。") },
+            dismissButton = { TextButton(onClick = { missingDocumentTurn = null }) { Text("保留核对") } },
+            confirmButton = { TextButton(onClick = {
+                state.dismissMissingDocumentTurn(id)
+                missingDocumentTurn = null
+                if (state.unconfirmedDocumentTurn == null) state.error = null
+            }) { Text("放弃核对") } },
+        )
+    }
     BackHandler(enabled = showSessionList || showActions) {
         if (showSessionList) showSessionList = false else showActions = false
     }
@@ -1855,6 +2174,7 @@ internal fun ChatDetailScreen(
                 botName = bot.name,
                 sessions = sessions,
                 currentId = state.sessionId,
+                unread = unread,
                 models = botsState.models,
                 busy = sessionBusy,
                 error = sessionError,
@@ -1882,7 +2202,7 @@ internal fun ChatDetailScreen(
                 botName = bot.name,
                 sessionTitle = activeSessionTitle,
                 onBack = { showActions = false },
-                actions = listOf(
+                actions = listOfNotNull(
                     ChatDetailAction(
                         label = "切换 / 管理会话",
                         secondary = "查看本角色的所有会话，新建、改名或删除",
@@ -1893,6 +2213,15 @@ internal fun ChatDetailScreen(
                             showSessionList = true
                         },
                     ),
+                    if (familyAccountEnabled) ChatDetailAction(
+                        label = "任务与网页监控",
+                        secondary = "本会话的任务、提醒与每日计划",
+                        enabled = token.isNotBlank(),
+                        onClick = {
+                            showActions = false
+                            onOpenTasksForBot(bot.id)
+                        },
+                    ) else null,
                     ChatDetailAction(
                         label = "角色长期记忆",
                         secondary = "查看与管理这个角色跨会话的记忆",
@@ -1909,18 +2238,6 @@ internal fun ChatDetailScreen(
                             showActions = false
                             keyboard?.hide()
                             showCollaboration = true
-                        },
-                    ),
-                    ChatDetailAction(
-                        label = if (state.summaryExpanded) "收起会话摘要" else "查看会话摘要",
-                        enabled = token.isNotBlank() && state.messages.isNotEmpty(),
-                        onClick = {
-                            showActions = false
-                            keyboard?.hide()
-                            toggleSummary()
-                            if (state.summaryExpanded) {
-                                scope.launch { listState.scrollToItem(if (state.hasMore) 1 else 0) }
-                            }
                         },
                     ),
                     ChatDetailAction(
@@ -2015,114 +2332,31 @@ internal fun ChatDetailScreen(
 }
 
 @Composable
-private fun SessionSummaryCard(
-    expanded: Boolean,
-    loading: Boolean,
-    loaded: Boolean,
-    summary: String?,
-    error: String?,
-    enabled: Boolean,
-    onToggle: () -> Unit,
-    onRefresh: () -> Unit,
-) {
-    val colors = MaterialTheme.colorScheme
-    Surface(
-        modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(14.dp),
-        color = colors.surface,
-        border = BorderStroke(0.6.dp, colors.outlineVariant),
+private fun ChatViewport(content: @Composable ColumnScope.(Dp) -> Unit) {
+    BoxWithConstraints(
+        Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background).imePadding(),
+        contentAlignment = Alignment.TopCenter,
     ) {
-        Column(
-            Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp),
-            verticalArrangement = Arrangement.spacedBy(6.dp),
+        val height = maxHeight
+        Surface(
+            Modifier.widthIn(max = 760.dp).fillMaxSize(),
+            color = MaterialTheme.colorScheme.background,
         ) {
-            Row(
-                Modifier
-                    .fillMaxWidth()
-                    .clickable(enabled = enabled, onClick = onToggle),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween,
-            ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                ) {
-                    Text(
-                        "会话摘要",
-                        style = MaterialTheme.typography.labelLarge,
-                        fontWeight = FontWeight.SemiBold,
-                        color = colors.onSurface,
-                    )
-                    Text(
-                        "仅本会话 · 非长期记忆",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = colors.onSurfaceVariant,
-                    )
-                }
-                Text(
-                    if (expanded) "收起 ▴" else "展开 ▾",
-                    style = MaterialTheme.typography.labelMedium,
-                    color = colors.primary,
-                )
-            }
-            if (expanded) {
-                HorizontalDivider(thickness = 0.5.dp, color = colors.outlineVariant)
-                when {
-                    loading -> Text("正在读取本会话摘要…", style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
-                    error != null -> {
-                        Text(error, style = MaterialTheme.typography.bodySmall, color = colors.error)
-                        TextButton(
-                            onClick = onRefresh,
-                            enabled = enabled,
-                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
-                        ) { Text("重试") }
-                    }
-                    loaded && summary.isNullOrBlank() -> Text(
-                        "当前会话内容较少，暂未生成摘要。",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = colors.onSurfaceVariant,
-                    )
-                    !summary.isNullOrBlank() -> {
-                        SelectionContainer {
-                            Text(
-                                summary,
-                                style = MaterialTheme.typography.bodySmall,
-                                color = colors.onSurface,
-                            )
-                        }
-                        Row(
-                            Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Text(
-                                "删除或修改消息后会刷新，不保留旧内容。",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = colors.onSurfaceVariant,
-                                modifier = Modifier.weight(1f),
-                            )
-                            TextButton(
-                                onClick = onRefresh,
-                                enabled = enabled && !loading,
-                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
-                            ) { Text("刷新") }
-                        }
-                    }
-                }
-            }
+            Column { content(height) }
         }
     }
-
-
 }
 
 @Composable
 private fun ReplyHeading(bot: Bot, badge: String? = null) {
     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-        BotAvatar(size = 26.dp, avatar = bot.avatar)
         Text(
             bot.name,
-            style = MaterialTheme.typography.labelMedium,
+            Modifier.weight(1f, fill = false),
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            style = MaterialTheme.typography.labelLarge,
+            fontWeight = FontWeight.SemiBold,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
         if (!badge.isNullOrBlank()) {

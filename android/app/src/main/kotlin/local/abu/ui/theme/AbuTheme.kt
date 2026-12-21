@@ -2,10 +2,12 @@ package local.abu.ui.theme
 
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Typography
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.*
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.unit.sp
 
 internal enum class ThemeMode(val label: String) {
     SYSTEM("跟随系统"), LIGHT("浅色"), DARK("深色");
@@ -30,56 +32,65 @@ internal class ThemePreference(load: () -> String?, private val save: (String) -
 }
 
 private val Light = lightColorScheme(
-    primary = Color(0xFF745EE0),
-    onPrimary = Color(0xFFFFFFFF),
-    primaryContainer = Color(0xFFE6DFFB),
-    onPrimaryContainer = Color(0xFF241F35),
-    secondary = Color(0xFF745EE0),
-    onSecondary = Color(0xFFFFFFFF),
-    secondaryContainer = Color(0xFFF3F0FD),
-    onSecondaryContainer = Color(0xFF1E1C28),
-    background = Color(0xFFFBFBFD),
-    onBackground = Color(0xFF1D1B26),
-    surface = Color(0xFFFFFFFF),
-    onSurface = Color(0xFF1D1B26),
-    surfaceVariant = Color(0xFFF3F3F8),
-    onSurfaceVariant = Color(0xFF7B788A),
-    outline = Color(0xFFCBC7D8),
-    outlineVariant = Color(0xFFEAE8F1),
-    error = Color(0xFFD9435F),
-    onError = Color(0xFFFFFFFF),
+    primary = Color(0xFF6750A4),
+    onPrimary = Color(0xFFFFFEFC),
+    primaryContainer = Color(0xFFECE7F5),
+    onPrimaryContainer = Color(0xFF29252F),
+    secondary = Color(0xFF6750A4),
+    onSecondary = Color(0xFFFFFEFC),
+    secondaryContainer = Color(0xFFF3EEF8),
+    onSecondaryContainer = Color(0xFF29252F),
+    background = Color(0xFFF8F6F2),
+    onBackground = Color(0xFF26242A),
+    surface = Color(0xFFFFFEFC),
+    onSurface = Color(0xFF26242A),
+    surfaceVariant = Color(0xFFF0ECE7),
+    onSurfaceVariant = Color(0xFF6C6670),
+    outline = Color(0xFFD0C9C1),
+    outlineVariant = Color(0xFFE5DFD8),
+    error = Color(0xFFBB304F),
+    onError = Color(0xFFFFFEFC),
     errorContainer = Color(0xFFFDE8EC),
     onErrorContainer = Color(0xFF7A1C30),
 )
 
 private val Dark = darkColorScheme(
-    primary = Color(0xFFA798F7),
-    onPrimary = Color(0xFF1A1629),
-    primaryContainer = Color(0xFFB3A2F3),
-    onPrimaryContainer = Color(0xFF1C182B),
-    secondary = Color(0xFFA798F7),
-    onSecondary = Color(0xFF1A1629),
-    secondaryContainer = Color(0xFF22202B),
-    onSecondaryContainer = Color(0xFFF1EFF8),
-    background = Color(0xFF121216),
-    onBackground = Color(0xFFF2F1F7),
-    surface = Color(0xFF19191F),
-    onSurface = Color(0xFFF2F1F7),
-    surfaceVariant = Color(0xFF22222A),
-    onSurfaceVariant = Color(0xFF9894A8),
-    outline = Color(0xFF434052),
-    outlineVariant = Color(0xFF2A2934),
-    error = Color(0xFFF8859A),
-    onError = Color(0xFF470D19),
-    errorContainer = Color(0xFF4B1E28),
-    onErrorContainer = Color(0xFFFFD8DF),
+    primary = Color(0xFFB69FE0),
+    onPrimary = Color(0xFF241F2B),
+    primaryContainer = Color(0xFF3A3150),
+    onPrimaryContainer = Color(0xFFF5F0FF),
+    secondary = Color(0xFFB69FE0),
+    onSecondary = Color(0xFF241F2B),
+    secondaryContainer = Color(0xFF312A38),
+    onSecondaryContainer = Color(0xFFF0EAF7),
+    background = Color(0xFF191817),
+    onBackground = Color(0xFFF3F0EC),
+    surface = Color(0xFF211F1D),
+    onSurface = Color(0xFFF3F0EC),
+    surfaceVariant = Color(0xFF2D2A28),
+    onSurfaceVariant = Color(0xFFC1B9C8),
+    outline = Color(0xFF4A4545),
+    outlineVariant = Color(0xFF3D3937),
+    error = Color(0xFFF29AAB),
+    onError = Color(0xFF49131E),
+    errorContainer = Color(0xFF512A32),
+    onErrorContainer = Color(0xFFFFDDE4),
 )
+
+private val AbuTypography = Typography().run {
+    copy(
+        bodyLarge = bodyLarge.copy(lineHeight = 25.sp, letterSpacing = 0.1.sp),
+        bodyMedium = bodyMedium.copy(lineHeight = 21.sp, letterSpacing = 0.1.sp),
+        labelMedium = labelMedium.copy(letterSpacing = 0.1.sp),
+        labelSmall = labelSmall.copy(letterSpacing = 0.1.sp),
+    )
+}
 
 internal val LocalAbuDark = staticCompositionLocalOf { false }
 
 @Composable
 internal fun AbuTheme(dark: Boolean = isSystemInDarkTheme(), content: @Composable () -> Unit) {
     CompositionLocalProvider(LocalAbuDark provides dark) {
-        MaterialTheme(colorScheme = if (dark) Dark else Light, content = content)
+        MaterialTheme(colorScheme = if (dark) Dark else Light, typography = AbuTypography, content = content)
     }
 }

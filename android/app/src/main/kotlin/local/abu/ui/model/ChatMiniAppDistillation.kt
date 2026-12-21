@@ -121,7 +121,7 @@ internal fun extractChatDistillationContext(
     }
     val identity = todoIdentity(token)
     val turns = messages.mapNotNull { msg ->
-        if (msg.botId != botId || msg.sessionId != sessionId) return@mapNotNull null
+        if (msg.botId != botId || msg.sessionId != sessionId || msg.isDocumentTurn) return@mapNotNull null
         if (msg.id == activeStreamingMessageId || msg.replyStatus == "running") return@mapNotNull null
         val question = msg.content.trim()
         if (question.isEmpty()) return@mapNotNull null

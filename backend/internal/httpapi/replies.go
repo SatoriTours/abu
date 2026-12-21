@@ -116,6 +116,10 @@ func (s *chatStore) planReply(w http.ResponseWriter, r *http.Request) (*replyPla
 		if !ok {
 			return
 		}
+		if message.Document != nil && (input.AutoLookup || fields["resumeLookup"] != nil) {
+			apiError(w, 400, "document_source_conflict")
+			return
+		}
 		if input.AutoLookup && !message.lookupTextAllowed() {
 			apiError(w, 400, "lookup_requires_plain_text")
 			return
@@ -152,7 +156,7 @@ func (s *chatStore) planReply(w http.ResponseWriter, r *http.Request) (*replyPla
 				return
 			}
 		}
-		history, e := scopedPage[Message](s.rowStore, "message", bot.ID, sessionID, "", 20)
+		history, e := scopedPage[Message](s.rowStore, "message", bot.ID, sessionID, "", chatRecentTurnLimit)
 		if e != nil || len(history) == 0 {
 			apiError(w, 500, "storage_failed")
 			return
@@ -171,17 +175,52 @@ func (s *chatStore) planReply(w http.ResponseWriter, r *http.Request) (*replyPla
 			apiError(w, 409, "explicit_retry_required")
 			return
 		}
-		memory, e := s.memoryContext(bot.ID)
-		if e != nil {
-			apiError(w, 500, "storage_failed")
-			return
-		}
-		sources, sensitive, ok := s.replySources(w, bot, history, sessionModelID, dest, vision)
-		if !ok {
-			return
-		}
+		var contextMessages []model.Message
 		p.autoLookup = input.AutoLookup
-		message.UsesSource = sensitive || p.autoLookup
+		if message.Document != nil {
+			doc, parts, ok := s.resolveDocumentSelection(w, message, sessionModelID, dest, true)
+			if !ok {
+				return
+			}
+			contextMessages, ok = documentPrompt(doc, parts, message.Document.Mode, message.Content)
+			if !ok {
+				apiError(w, 422, "document_summary_limit")
+				return
+			}
+			message.UsesSource = true
+			message.DocumentSources = make([]documentCitation, 0, len(parts))
+			for _, part := range parts {
+				message.DocumentSources = append(message.DocumentSources, doc.cite(part))
+			}
+		} else {
+			memory, e := s.memoryContext(bot.ID)
+			if e != nil {
+				apiError(w, 500, "storage_failed")
+				return
+			}
+			chatPlan, e := s.chatContextPlan(bot.ID, sessionID, history)
+			if e != nil {
+				apiError(w, 503, "storage_unavailable")
+				return
+			}
+			sources, sensitive, ok := s.replySources(w, bot, history, chatPlan.summary, sessionModelID, dest, vision)
+			if !ok {
+				return
+			}
+			message.UsesSource = sensitive || p.autoLookup
+			contextMessages = append(rolePrompt(bot.Instructions), memory...)
+			contextMessages = append(contextMessages, sources...)
+			for _, m := range chatPlan.previous {
+				if m.Document != nil {
+					continue
+				}
+				contextMessages = append(contextMessages, model.Message{Role: "user", Content: m.Content})
+				if m.ReplyStatus == "completed" && !m.UsesSource {
+					contextMessages = append(contextMessages, model.Message{Role: "assistant", Content: m.Reply})
+				}
+			}
+			contextMessages = append(contextMessages, model.Message{Role: "user", Content: message.Content})
+		}
 		next := message
 		next.ReplyStatus = "running"
 		next.Reply, next.RunID, next.Lookup = "", input.RunID, nil
@@ -207,14 +246,6 @@ func (s *chatStore) planReply(w http.ResponseWriter, r *http.Request) (*replyPla
 			s.cancelAutoMemoryLocked(bot.ID, sessionID, message.ID, "")
 		}
 		s.generating[p.key] = true
-		contextMessages := append(rolePrompt(bot.Instructions), memory...)
-		contextMessages = append(contextMessages, sources...)
-		for _, m := range history {
-			contextMessages = append(contextMessages, model.Message{Role: "user", Content: m.Content})
-			if m.ReplyStatus == "completed" && !m.UsesSource {
-				contextMessages = append(contextMessages, model.Message{Role: "assistant", Content: m.Reply})
-			}
-		}
 		parent := r.Context()
 		timeout := model.DefaultCompletionTimeout
 		if r.URL.Path == "/api/chat/replies/stream" {
@@ -229,6 +260,10 @@ func (s *chatStore) planReply(w http.ResponseWriter, r *http.Request) (*replyPla
 		}
 		ctx, cancel := context.WithTimeout(parent, timeout)
 		active := &activeReply{messageID: input.MessageID, runID: input.RunID, cancel: cancel}
+		if next.Document != nil {
+			active.documentID = next.Document.ID
+			p.autoRevision = 0
+		}
 		s.workersDone.Add(1)
 		s.active[p.key] = active
 		p.message, p.context = next, contextMessages
@@ -282,7 +317,7 @@ func (s *chatStore) settleReply(plan *replyPlan, result, partial string, callErr
 		next.ReplyStatus = "failed"
 		outcome = "failed"
 	}
-	if err := putRow(s, "message", next); err != nil {
+	if err := s.saveReply(next); err != nil {
 		m := plan.message
 		m.ReplyStatus = "interrupted"
 		return m, "storage_failed"
@@ -370,7 +405,7 @@ func (s *chatStore) replyStream(w http.ResponseWriter, r *http.Request) {
 			if last.IsZero() || time.Since(last) >= 400*time.Millisecond {
 				plan.message.Reply = plan.active.partial
 				last = time.Now()
-				return putRow(s, "message", plan.message)
+				return s.saveReply(plan.message)
 			}
 			return nil
 		}
@@ -421,7 +456,7 @@ func (s *chatStore) checkpoint(plan *replyPlan) error {
 	if plan.ctx.Err() != nil || s.active[plan.key] != plan.active {
 		return context.Canceled
 	}
-	return putRow(s, "message", plan.message)
+	return s.saveReply(plan.message)
 }
 
 func writeReplyResult(w http.ResponseWriter, message Message, outcome string) {

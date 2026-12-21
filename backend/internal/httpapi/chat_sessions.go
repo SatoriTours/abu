@@ -176,6 +176,7 @@ func (s *chatStore) createSession(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		s.sessions = sessions
+		s.wakeChat(bot.ID, true)
 		writeJSON(w, 201, session)
 	}); code != "" {
 		apiError(w, status, code)
@@ -231,6 +232,7 @@ func (s *chatStore) renameSession(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		s.sessions = sessions
+		s.wakeChat(bot.ID, true)
 		writeJSON(w, 200, session)
 	}); code != "" {
 		apiError(w, status, code)
@@ -280,7 +282,7 @@ func (s *chatStore) deleteSession(w http.ResponseWriter, r *http.Request) {
 			if e != nil {
 				return e
 			}
-			for _, kind := range []string{"run", "grant", "material", "reply_receipt"} {
+			for _, kind := range []string{"run", "grant", "material", "reply_receipt", "chat_sync", "document", "document_epoch"} {
 				if _, e = tx.Exec(deleteSessionChildrenSQL, kind, bot.ID, id); e != nil {
 					return e
 				}
@@ -292,6 +294,7 @@ func (s *chatStore) deleteSession(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		s.sessions = sessions
+		s.wakeChat(bot.ID, true)
 		s.invalidateAutoMemoryLocked(bot.ID, id, "")
 		writeJSON(w, 200, map[string]any{
 			"deleted": true, "id": id, "botId": bot.ID, "deletedMessages": removed,

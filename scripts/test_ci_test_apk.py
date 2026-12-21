@@ -623,6 +623,18 @@ class TestApkChannelTest(unittest.TestCase):
             self.assertEqual(0o755, members[0].mode)
             self.assertEqual(0o644, members[1].mode)
 
+    def test_older_run_or_attempt_cannot_roll_back_same_commit(self):
+        first = self.run_publish(build=502, attempt=2)
+        self.assertEqual(0, first.returncode, first.stderr)
+        original = self.read_state("release.json")
+        assets = self.read_state("assets.json")
+        for build, attempt in ((501, 9), (502, 1)):
+            with self.subTest(build=build, attempt=attempt):
+                result = self.run_publish(build=build, attempt=attempt)
+                self.assertEqual(0, result.returncode, result.stderr)
+                self.assertEqual(original, self.read_state("release.json"))
+                self.assertEqual(assets, self.read_state("assets.json"))
+
     def test_retry_same_build_does_not_duplicate_assets(self):
         first = self.run_publish()
         self.assertEqual(0, first.returncode, first.stderr)

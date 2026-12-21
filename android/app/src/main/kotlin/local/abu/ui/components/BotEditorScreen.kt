@@ -58,7 +58,7 @@ internal fun BotEditorScreen(
         )
     }
 
-    Column(Modifier.fillMaxSize().background(colors.background).imePadding()) {
+    Column(Modifier.fillMaxSize().background(colors.background).imePadding().wrapContentWidth().widthIn(max = 680.dp)) {
         Row(
             Modifier
                 .fillMaxWidth()
@@ -153,7 +153,7 @@ internal fun BotEditorScreen(
                                     .clickable(enabled = !locked) { state.editFields(fields.copy(avatar = avatar)) },
                             ) {
                                 Row(
-                                    Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                                    Modifier.heightIn(min = 48.dp).padding(horizontal = 12.dp, vertical = 8.dp),
                                     verticalAlignment = Alignment.CenterVertically,
                                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                                 ) {

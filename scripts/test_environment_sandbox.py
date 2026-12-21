@@ -2,7 +2,7 @@
 
 CI 里没有 GH_TOKEN；本机可能已登录 gh，从而掩盖没被模拟的调用（本次失败就是这样漏掉的）。
 本用例在子进程里用空 HOME、清掉令牌变量、PATH 最前面放一个只会失败并写标记的假 gh，
-再跑发布脚本、合成流水线与工作流静态契约三个模块：任何测试真的调用 gh，假 gh 会写标记并失败。
+再跑发布脚本、离线组装、合成流水线与工作流静态契约：任何测试真的调用 gh，假 gh 会写标记并失败。
 """
 
 import os
@@ -13,7 +13,7 @@ import tempfile
 import unittest
 
 SCRIPTS = Path(__file__).resolve().parent
-MODULES = ["test_ci_release", "test_ci_test_apk", "test_release_pipeline", "test_workflows"]
+MODULES = ["test_ci_release", "test_ci_test_apk", "test_ci_artifacts", "test_release_pipeline", "test_workflows"]
 TOKEN_VARIABLES = ("GH_TOKEN", "GITHUB_TOKEN", "GH_CONFIG_DIR", "GITHUB_ENTERPRISE_TOKEN", "GH_HOST")
 FAKE_GH = """#!/bin/sh
 echo "FAKE_GH_CALLED $*" >> "$ABU_GH_MARKER"
