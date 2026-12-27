@@ -74,15 +74,14 @@ ABU_DATA_DIR=/path/to/data ./abu-linux-amd64 -listen 127.0.0.1:8080
   只是对应功能不可用。构建产物本身不含数据或私有配置。
 - 构建通过不等于已部署、已安装或已验收；部署与生产配置不在本文范围。
 
-## 从构建对应的测试预发行下载
+## 从 test 预发行下载
 
-main push 的 Android、Go 与桌面构建通过后，CI 把 Linux x86_64 服务端归档、Android Debug APK 和 Windows x64 桌面 ZIP 一起发布为 `test-b<构建号>-r<尝试次数>` 预发行。三件文件来自同一 CI run。Tag 指向本次源码提交，完整 SHA、Actions run 与变更摘要见发行说明。
+[测试预发行](https://github.com/SatoriTours/abu/releases/tag/test) 的说明顶部提供当前 Linux x86_64 服务端归档、Android Debug APK 和 Windows x64 桌面 ZIP。三件文件来自同一 CI run，说明列出完整提交 SHA 和变更摘要。
 
-服务端文件为 `Abu-Server-Linux-x86_64-Test-b<构建号>-r<尝试次数>.tar.gz`。归档内含 `abu-linux-amd64` 与 `SHA256SUMS`，使用固定元数据保留执行位。各构建的预发行独立保留。原有 `android-test` 可用于历史下载。
+服务端文件为 `Abu-Server-Linux-x86_64-Test-b<构建号>-r<尝试次数>.tar.gz`。归档内含 `abu-linux-amd64` 与 `SHA256SUMS`，使用固定元数据保留执行位。使用 CLI 时，按说明替换下面的示例文件名。
 
 ```sh
-# 用目标构建的 Tag 替换示例。
-gh release download test-b19-r1 --repo SatoriTours/abu --pattern "Abu-Server-Linux-x86_64-Test-*.tar.gz"
+gh release download test --repo SatoriTours/abu --pattern 'Abu-Server-Linux-x86_64-Test-b42-r1.tar.gz'
 tar -xzf Abu-Server-Linux-x86_64-Test-*.tar.gz
 sha256sum -c SHA256SUMS
 chmod +x abu-linux-amd64

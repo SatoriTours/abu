@@ -473,11 +473,17 @@ def draft_assets(repository, release_id, state):
 
 def write_release(repository, release_id, state, draft):
     route = f"repos/{repository}/releases"
+    active = state["active"]
+    active_sha = active["sha"] if active else None
+    if release_id is not None and test_ref(repository) != active_sha:
+        raise ValueError("test Tag 与待写入的发行记录不一致")
+    target_sha = active_sha or state["pending"]["sha"]
+    # GitHub may detach a draft when an edit omits the tag name.
     args = ["-f", "body=" + notes_with_state(repository, state),
-            "-F", f"draft={str(draft).lower()}", "-f", "make_latest=false"]
+            "-f", f"tag_name={TEST_TAG}", "-f", f"target_commitish={target_sha}",
+            "-F", f"draft={str(draft).lower()}", "-F", "prerelease=true", "-f", "make_latest=false"]
     if release_id is None:
-        args += ["-f", f"tag_name={TEST_TAG}", "-f", f"name={TEST_TITLE}",
-                 "-f", "target_commitish=" + state["pending"]["sha"], "-F", "prerelease=true"]
+        args += ["-f", f"name={TEST_TITLE}"]
         return json.loads(ci_release.run("gh", "api", "-X", "POST", route, *args))
     return json.loads(ci_release.run("gh", "api", "-X", "PATCH", f"{route}/{release_id}", *args))
 

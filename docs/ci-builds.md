@@ -45,10 +45,11 @@ sudo pacman -U ./*.pkg.tar.zst
 - [.github/workflows/ci.yml](../.github/workflows/ci.yml) 并行调用 [checks.yml](../.github/workflows/checks.yml)（Go、Android 两个独立 job）和 [desktop.yml](../.github/workflows/desktop.yml)（Linux / Windows 原生矩阵，不互相取消）。Linux 的通用包先上传，再用 `makepkg` 组装 Arch 包；后一步出错不丢失通用包。
 - 桌面 Linux 任务在原有离线 `test` 之后追加真实 Go 家庭服务联测：传入 `--backend "$GITHUB_WORKSPACE/backend"`，在临时模块里只读引用 checkout 的后端，依次运行 `features_test`、`chat_sync_test` 双登录同步与 Xvfb 实窗 `gtk_chat_sync`。账号、模型和存储均为临时合成，仅回环访问。Go 依赖由 `backend/go.mod`/`go.sum` 锁定；只有该 Linux 任务先执行一次 `GOWORK=off go mod download`（并校验 `go.mod`/`go.sum` 未被改写），联测过程本身固定离线且只用模块缓存。Windows 任务不传 `--backend`，默认 `release.py test` 仍是不依赖后端的离线测试。
 - Go 按 `backend/go.mod` 安装。桌面共用 Nim 2.2.6，固定官方发布资产的 SHA-256 后解压。Leaf 只读 `desktop/LEAF_COMMIT` 的单行完整 SHA；检出后比对 HEAD，`desktop/release.py` 再校验源码与许可证摘要。Linux 使用 GTK 与 Xvfb，Windows 使用原生 MinGW-w64 和 windres。两端均执行 `build`、`test`、`pack` 及安装器 `check`，不以交叉语法检查代替。
-- 构建任务只读，不继承签名秘密。每次 main push 的 Android、Go 与桌面构建都通过后，CI 为本次构建尝试发布独立测试预发行，例如 `test-b19-r1`，从仓库的 Releases 页面下载。Tag 指向本次完整提交 SHA，预发行不占用 latest。后续 push 不会跳过更早的成功构建，历史预发行与原有 `android-test` 继续保留。
-- 在预发行的 **Assets** 直接下载 Windows x64 内层 ZIP、Android Debug APK 和 Linux x86_64 服务端归档。Windows ZIP 保留 Actions 内层文件的原始名称和字节，安装前用 PowerShell 的 `Get-FileHash -Algorithm SHA256` 核对说明里的完整摘要。Linux 桌面和 Omarchy / Arch 通过 Actions 下载。
-- 投递按同一 run 的确切工件名下载。部分重跑复用未重跑任务的工件，重跑任务重新上传同名 Actions 工件，投递使用该 run 的最新同名工件。`rN` 是投递所在的尝试次数。三件文件均校验通过才公开草稿。已公开的包和 Tag 不会被覆盖。
-- 提交签名版仍由 `ABU_COMMIT_CHANNEL_ENABLED=true` 单独启用，正式标签仍走 [android-release.yml](../.github/workflows/android-release.yml)。
+- 构建任务只读。main push 的 Android、Go 和桌面构建都通过，且提交仍是 main HEAD 时，CI 更新唯一的 [`test` 预发行](https://github.com/SatoriTours/abu/releases/tag/test)。轻量 Tag 指向本次提交，只允许快进。预发行不占 latest，说明记录当前构建号、完整 SHA 和相对上次的变更。
+- 从发行说明顶部下载当前构建的 Windows x64 内层 ZIP、Android Debug APK 和 Linux x86_64 服务端归档。Windows ZIP 保留 Actions 内层文件的原始字节，发行文件名附构建号和尝试次数。安装前可用 PowerShell 的 `Get-FileHash -Algorithm SHA256` 核对说明里的完整摘要。Linux 桌面和 Omarchy / Arch 继续通过 Actions 下载。
+- 发布任务串行执行，从同一 run 按确切工件名下载。部分重跑复用未重跑任务的工件。更新会短暂隐藏同一个 Release。在草稿中核实三件新包、快进 Tag 并按记录清理旧包，确认 Tag、说明和三件包一致后才重新公开。
+- main 在 Tag 切换前前进时，任务撤销本次已登记的包并恢复上一版。Tag 已快进后的发布失败会核对草稿并再试一次，仍无法完成时保留草稿供下次接续。
+- 普通 CI 执行 Debug 构建、单测、Lint 和打包清单检查。正式签名构建由 [android-release.yml](../.github/workflows/android-release.yml) 在用户推送 `vX.Y.Z` Tag 时触发。
 - 修改 CI 后从仓库根目录运行 `python3 -m unittest discover -s scripts -p 'test_*.py'`。只读构建流程本身不能替代仓库对工作流改动、分支写入和签名密钥的权限保护。
 
 ## 从已经核实的 Linux 包重建 Arch 包

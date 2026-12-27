@@ -77,14 +77,12 @@ compile SDK 37、target SDK 36、min SDK 26。
 cd android
 export JAVA_HOME=/usr/lib/jvm/java-21-openjdk
 export ANDROID_HOME="$HOME/Android/Sdk"
-./gradlew --no-daemon :shared:testDebugUnitTest :app:testDebugUnitTest :app:assembleDebug :app:assembleRelease :app:lintDebug
+./gradlew --no-daemon :shared:testDebugUnitTest :app:testDebugUnitTest :app:assembleDebug :app:lintDebug :app:processReleaseManifestForPackage
 python3 app/src/test/verify-ui-mode.py
 ```
 
-APK：`app/build/outputs/apk/debug/app-debug.apk`（测试包，包名 `local.abu.debug`）；
-未注入签名材料时的正式包为 `app/build/outputs/apk/release/app-release-unsigned.apk`；
-注入签名材料后为已签名的 `app/build/outputs/apk/release/app-release.apk`。
-版本号、签名与发布规则见下文“版本、签名与发布”。
+测试 APK 在 `app/build/outputs/apk/debug/app-debug.apk`，包名为 `local.abu.debug`。
+`processReleaseManifestForPackage` 生成清单供校验。正式签名 APK 由版本 Tag 发布流程生成。
 Lint 仍有仓库既有警告（依赖、target SDK、图标、备份规则等），第三方 lifecycle Lint 检查因 API 不兼容而跳过。
 
 ## 版本、签名与发布
@@ -96,12 +94,10 @@ Lint 仍有仓库既有警告（依赖、target SDK、图标、备份规则等�
 - 小程序资源、WebView 白名单、分享 Intent、通知和 WorkManager 都不依赖固定 applicationId；Manifest 的 authority 与 taskAffinity 跟随 `${applicationId}`。`python3 app/src/test/verify-ui-mode.py` 会核对 Debug/Release 打包清单的包名与 Activity 约定。
 
 ### 版本号规则
-- 两条渠道共用一个只增序列，由 `scripts/ci_release.py` 从 main first-parent 提交序号推导：
-  `versionCode = 序号 × 2`（测试版 `commit`），同一提交的正式版再加 1（`序号 × 2 + 1`）。
-  因此「同提交的正式版」高于「同提交的测试版」，且下一提交的测试版高于上一提交的正式版，不会出现降级。
-- `versionName`：正式版就是 `android/app/build.gradle.kts` 里的 `MAJOR.MINOR.PATCH`（必须与 Tag 完全一致）；
-  测试版由脚本生成为 `X.Y.Z-commit.<versionCode>`。本地开发不传属性时仍是 `versionCode = 1` /
-  `versionName = "0.1.0-dev"`，但 `-dev` 不会被当成发布基线。
+- 正式版的 `versionCode` 由 `scripts/ci_release.py` 按 main 的 first-parent 提交序号分配，公式为
+  `序号 × 2 + 1`。保留的 `commit` 更新协议使用 `序号 × 2`，当前 CI 不生成该渠道的包。
+- 正式版的 `versionName` 取自 `android/app/build.gradle.kts`，须与 `vX.Y.Z` Tag 匹配。
+  本地开发默认是 `versionCode = 1` 和 `versionName = "0.1.0-dev"`。
 - 发布 Tag 必须严格为 `vMAJOR.MINOR.PATCH`，指向 main 历史中的提交，且与本仓库 versionName 完全一致。
 - 正式版基线只读元数据，并用同一个 Release 的资产元数据对账：除 `update.json` 外，该发行还必须有且只有一个 APK 资产，
   名字等于 `apkName`、`size` 与 `sha256` 与 `update.json` 一致（用 GitHub 资产的 `digest` 字段，不下载历史 APK）；
@@ -110,49 +106,16 @@ Lint 仍有仓库既有警告（依赖、target SDK、图标、备份规则等�
 - 版本号只在构建时注入（`-PabuVersionCode` / `-PabuVersionName` / `-PabuVersionChannel`），不写回 git。
 
 ### 每次推送的只读构建与 main 投递渠道
-每次分支 push（该次推送的头提交）或手动运行 [CI](../.github/workflows/ci.yml) 都执行只读构建。
-Android 与后端使用 [checks.yml](../.github/workflows/checks.yml)，桌面端并行构建。各平台下载包名称、校验和及安装说明见[每次推送的构建包](../docs/ci-builds.md)。
-原有内部 Artifact `abu-debug-apk` 和 `abu-backend-linux-amd64` 同时保留，供联合渠道复用。
-只有 main push 且 Android、Go 与桌面构建都通过后才会投递独立测试预发行。签名渠道还须显式开启，手动运行只上传 Actions 工件。
 
-1. `test-and-package`（调用只读 `checks.yml`）：后端 build/vet/race、`python3 -m unittest discover -s scripts`（发布脚本 + 工作流静态契约 +
-   合成 GitHub 链路）、安卓单测、Debug/Release 构建、Lint、`python3 app/src/test/verify-ui-mode.py`（含更新安装契约）；
-   通过后上传 `abu-debug-apk`，解压即得到可安装的 `app-debug.apk`（`local.abu.debug`，名称“Abu 测试版”）。
-2. `commit-build`（仅 main push 且 `ABU_COMMIT_CHANNEL_ENABLED=true`）：分配测试版 versionCode/versionName，用**同一固定正式证书**签名构建，
-   校验包名/版本/非 debuggable/安装权限/单签名证书后产出 `dist/`（APK + `update.json`）。
-3. `publish-commit-build`（签名渠道开启且签名构建通过）：把资产发到固定 Tag `commit-build` 的预发行，
-   只升不降（候选 versionCode 低于已有最高成对版本就整次跳过），并 `--latest=false`。
-   每版资产不可变：先传 `Abu-commit-<code>.apk`，再传 `update-<code>.json`，都不用 `--clobber`；
-   任一上传中断时上一对资产仍然完整可用，下一次运行核对同名资产内容一致后继续收尾（不覆盖已被引用的文件），
-   发布成功后只保留当前与上一版这一对资产（只动本应用命名的文件）。正式版仍用固定的 `update.json`。
-   Tag 发布复用本流程时 ref 是 Tag，这两个 job 不会执行。
+每次分支 push 或手动运行 [CI](../.github/workflows/ci.yml) 都执行普通检查。Android 执行单测、Debug 构建、Lint，
+并检查 Debug 与 Release 的打包清单。Android 和 Go 复用 [checks.yml](../.github/workflows/checks.yml)，桌面端并行构建。
 
-4. `publish-test-apk`：从同一 CI run 下载已检验的 Windows x64 桌面包、`abu-debug-apk` 和
-   `abu-backend-linux-amd64`。每次构建尝试使用独立的 `test-b<构建号>-r<尝试次数>` Tag，例如 `test-b19-r1`。
-   该 Tag 精确指向本次提交，预发行不占 latest。从 Releases 页面选择目标构建，或用
-   `gh release download test-b19-r1 --repo SatoriTours/abu` 下载示例构建对应的三件资产。
-
-   - `Abu-Desktop-v<版本>-Windows-x64-<短 SHA>.zip` 是原始内层 ZIP。投递核对随 Actions 工件生成的
-     `.sha256`，发行说明记录完整摘要。
-   - `Abu-Android-Test-b<构建号>-r<尝试次数>.apk` 是 Debug 签名的测试包（`local.abu.debug`）。
-   - `Abu-Server-Linux-x86_64-Test-b<构建号>-r<尝试次数>.tar.gz` 包含 `abu-linux-amd64` 与
-     `SHA256SUMS`。运行前先用 `sha256sum -c SHA256SUMS` 核对，见[后端构建包](../docs/backend-build.md)。
-
-   发行草稿通过三件资产的名称、上传状态、大小及 GitHub SHA-256 校验后才公开。相同 Tag 再次投递时，
-   仅接续身份与内容一致的草稿，或核对已经公开的同一构建。冲突时任务明确失败。部分重跑可复用同一 run 内
-   未重跑任务的工件，新的尝试使用新的 Tag。后续 push 不影响较早构建的独立发布。旧 `android-test` 及其资产继续保留。
-
-   说明中的变更摘要与此前构建号及尝试次数最接近的已公开测试版比较。没有更早的独立预发行时，可用旧
-   `android-test` 说明中的提交作为基线。比较查询失败时说明保留完整比较链接。
-
-测试预发行中的 Android APK 使用 Debug 签名，只供下载和安装。`commit-build` 使用正式包名和证书，作为应用内更新的签名测试渠道。
-正式发行由 `vX.Y.Z` Tag 触发。
-
-**当前状态与上线闸门**：设置页的“应用更新”入口还没有接线，所以签名测试渠道默认**关闭**——只有仓库变量
-`ABU_COMMIT_CHANNEL_ENABLED` 设为 `true`（且是普通 main push）时，`commit-build` /
-`publish-commit-build` 才会签名并发布 `commit-build` 预发行；未配置该变量时普通 CI 照常跑全量检查，
-并照常上传独立的 `abu-debug-apk`（`local.abu.debug`，不参与更新渠道）。本次提交不设置该变量、不改远端，
-批准上线后再由有权限的人启用。正式版本仍只由 `vX.Y.Z` Tag 触发，行为不变。
+main push 的构建通过且该提交仍是 main HEAD 时，`publish-test-apk` 从同一 run 复用三个工件，更新固定的
+[`test` 预发行](https://github.com/SatoriTours/abu/releases/tag/test)。下载说明顶部的 Windows x64 ZIP、Android Debug APK
+或 Linux x86_64 服务端归档。Windows 的 SHA-256、构建尝试、完整 SHA 和对比摘要都在发行说明里。
+更新期间同一个 Release 会短暂转为草稿。三件包、Tag 和说明核验一致，且已清理归属明确的旧包后，才重新开放下载。
+main 在 Tag 切换前前进时会撤销本次包并恢复上一版。手动运行只上传 Actions 工件。
+各平台工件名称与校验步骤见[构建下载说明](../docs/ci-builds.md)。
 
 ### 正式发布流程（由有权限的人操作）
 1. 在 main 上把 `versionName` 改成正式版本 `MAJOR.MINOR.PATCH`（不要再手改 `versionCode`），提交推送并等 CI 通过。
@@ -166,7 +129,7 @@ Android 与后端使用 [checks.yml](../.github/workflows/checks.yml)，桌面�
    - `publish`：用 `gh release create --verify-tag` 只认已存在的 Tag（不自动创建、不移动正式 Tag），
      先建 draft Release，再上传 APK 与 `update.json`，最后才 `--draft=false` 并决定是否 `--latest`；
      已有同名发行时：内容完全相同视为已发布（幂等重跑不写入），内容不同直接失败，绝不覆盖。
-4. 两条渠道共用 `.github/actions/build-signed-apk`，签名、校验与 `update.json` 只有一份实现。
+4. `.github/actions/build-signed-apk` 集中执行正式签名、校验和 `update.json` 生成。
 
 ### 发布期间的一致性边界
 - 流程在签名前、发布前各核一次同一提交 SHA，并给 `gh release create` 加 `--verify-tag`，只发布已存在的 Tag。
@@ -175,10 +138,10 @@ Android 与后端使用 [checks.yml](../.github/workflows/checks.yml)，桌面�
 - `concurrency` 只串行化本工作流的发布 job，不阻止其他人移动或删除 Tag。
 
 ### 签名材料与续用风险
-- 仓库 Actions secrets：`ABU_RELEASE_KEYSTORE_BASE64`（PKCS12 密钥库 base64）与 `ABU_RELEASE_KEYSTORE_PASSWORD`（store 与 key 同口令，别名固定 `abu-release`），只有发布 job 读取；普通 CI 不映射。
+- 仓库 Actions secrets：`ABU_RELEASE_KEYSTORE_BASE64`（PKCS12 密钥库 base64）与 `ABU_RELEASE_KEYSTORE_PASSWORD`（store 与 key 同口令，别名固定 `abu-release`），由正式签名构建 job 读取。
 - 仓库 Actions variable：`ABU_RELEASE_CERT_SHA256`，为正式证书的公开 SHA-256 指纹（小写、无冒号）。证书变化必须同步更新，否则发布直接失败。
 - 密钥只在 runner 临时目录落盘（`umask 077`），签名后立即删除；不进仓库、不进缓存、不打印内容。
-- 未注入这两个环境变量时（本地构建、普通 CI）只产出未签名包，不会用 Debug 证书兜底。
+- 本地手动构建 Release 时，只有显式注入正式签名材料才会生成已签名 APK。
 - 密钥库与口令必须离线备份。丢失后无法签发可覆盖升级的 APK：只能换新证书，用户须卸载重装并丢本地数据，同时要更新 `ABU_RELEASE_CERT_SHA256` 与本文档。
 - 同一证书指纹是可升级的前提。仓库里只允许这一条应用内更新链路，不要添加第二个更新器、老密钥副本或额外签名通道；两条渠道必须使用同一证书。轮换证书属于破坏性变更：先在 Release 说明中提示卸载重装，再改 secrets/variable 与 `local/abu/update/UpdateProtocol.kt` 里的固定指纹（`scripts/test_ci_release.py` 会核对两处一致）。
 
@@ -206,9 +169,8 @@ python3 ../scripts/ci_release.py verify-apk \
 
 ### 渠道
 - `stable`：GitHub `SatoriTours/abu` 的最新正式发行（`releases/latest`，draft 与预发行都不算）。
-- `commit`：固定 Tag `commit-build` 的滚动预发行（每次 main push 替换；只保留当前与上一版的成对资产）。
-- 首发中断会留下草稿：GitHub 的“按 Tag 查发行”只返回已发布发行，草稿只能从发行列表（含草稿）里找；
-  草稿还没有 Tag 时发布端只更新草稿的 `target_commitish`，已发布后才移动滚动 Tag。客户端只认已发布发行，草稿期间显示“还没有可用版本”。
+- `commit`：客户端仍支持固定 Tag `commit-build` 的签名更新协议。当前 CI 已停止生成该渠道新版本。
+  `test` 发行里的 Android APK 为 Debug 签名，供测试者手动安装。
 - 渠道与自动检查开关持久化在 `app_updates` SharedPreferences；切换渠道立即生效，并作废在途检查/下载结果。
 
 ### 协议（update.json，schema = 1）

@@ -96,7 +96,10 @@ if route.endswith("/git/refs/tags/test") and method == "PATCH":
 if "/releases/tags/" in route:
     if os.getenv("GH_PUBLIC_TAG_NOT_FOUND"):
         fail()
-    release = releases.get(route.rsplit("/", 1)[1])
+    tag = route.rsplit("/", 1)[1]
+    release = releases.get(tag)
+    if release and release["tag_name"] != tag:
+        fail()
     if release and release["draft"] and release.get("published_at") and os.getenv("GH_DRAFT_PUBLICLY_VISIBLE"):
         output(dict(release, draft=False))
     if not release or release["draft"]:
@@ -173,6 +176,16 @@ if "/releases/" in route and method == "PATCH":
     publish = fields["draft"] is False
     marker = fields["body"].rsplit("\n", 1)[-1]
     planned = json.loads(marker.removeprefix("<!-- abu-ci-test-v1 ")[:-4])
+    # GitHub can detach a draft from its tag when PATCH omits tag_name.
+    if not publish and "tag_name" not in fields:
+        release.update(fields, tag_name="untagged-8d31ddf053c3d7a4f0cb")
+        save()
+        output(release)
+    assert fields["tag_name"] == "test" and fields["prerelease"] is True and fields["make_latest"] == "false"
+    if "test" in refs:
+        assert fields.pop("target_commitish") == refs["test"]["sha"]
+    else:
+        assert fields["target_commitish"] == planned["pending"]["sha"]
     if publish:
         assert release["draft"] and fields["make_latest"] == "false"
         active = planned["active"]
@@ -456,6 +469,38 @@ class TestReleaseTest(unittest.TestCase):
         result = self.publish(**NEXT_BUILD)
         self.assertEqual(OTHER_SHA, self.release_state(result["releases"][TAG])["active"]["sha"])
         self.assertEqual(["PATCH"], [call[2] for call in self.mutations()[before:]])
+
+    def test_rebound_b20_draft_can_reopen_then_advance_the_same_release(self):
+        b20 = {"build": 20, "attempt": 1, "run_id": 52119981922}
+        self.assert_refused("HTTP 500: release switch failed", **b20, GH_PUBLISH_FAIL="1")
+        checkpoint = self.state()
+        draft = checkpoint["releases"][TAG]
+        release_id = str(draft["id"])
+        journal = self.release_state(draft)
+        self.assertTrue(draft["draft"])
+        self.assertEqual(TAG, draft["tag_name"])
+        self.assertEqual(20, journal["active"]["build"])
+        self.assertIsNone(journal["pending"])
+        self.assertEqual(3, len(checkpoint["assets"][release_id]))
+
+        before = len(self.mutations())
+        reopened = self.publish(**b20)
+        self.assertFalse(reopened["releases"][TAG]["draft"])
+        self.assertEqual(checkpoint["assets"], reopened["assets"])
+        self.assertEqual(checkpoint["refs"], reopened["refs"])
+        self.assertEqual(["PATCH"], [call[2] for call in self.mutations()[before:]])
+
+        self.prepare_next()
+        updated = self.publish(**dict(NEXT_BUILD, build=21))
+        release = updated["releases"][TAG]
+        self.assertEqual(draft["id"], release["id"])
+        self.assertEqual(TAG, release["tag_name"])
+        self.assertTrue(release["prerelease"])
+        self.assertEqual("false", release["make_latest"])
+        self.assertEqual(MAIN_SHA, release["target_commitish"])  # GitHub may retain the original value.
+        self.assertEqual(OTHER_SHA, updated["refs"][TAG]["sha"])
+        self.assertEqual(OTHER_SHA, self.release_state(release)["active"]["sha"])
+        self.assertEqual(3, len(updated["assets"][release_id]))
 
     def test_single_publish_500_after_tag_move_retries_once_and_opens_same_release(self):
         first = self.publish()
