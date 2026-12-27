@@ -112,6 +112,19 @@ internal class GeneratedRetryGate {
     fun lock() { page = null }
 }
 
+internal fun describeRepairReason(reason: DraftRepairReason): String = when (reason) {
+    DraftRepairReason.MALFORMED_JSON -> "返回内容无法解析为完整的 JSON 对象。"
+    DraftRepairReason.WRONG_FIELDS -> "结果应只包含 index.html、app.css 和 app.js 三份资源。"
+    DraftRepairReason.RESOURCE_TYPES -> "三份资源都需要使用 JSON 字符串。"
+    DraftRepairReason.RESOURCE_CONTENT -> "HTML 需要有正文，资源必须是合法 UTF-8 且每份不超过 64 KiB。"
+    DraftRepairReason.ASSET_REFERENCES -> "页面需要各引用一次同包 CSS 和普通 JS。"
+    DraftRepairReason.SAVE_BUTTON -> "页面缺少唯一的原生保存按钮标记。"
+    DraftRepairReason.SCRIPT -> "脚本缺少初始化、渲染或生成保存数据的实现。"
+    DraftRepairReason.SIZE_LIMIT, DraftRepairReason.TRUNCATED, DraftRepairReason.INCOMPLETE ->
+        "返回超限或生成未完整结束。可以保留最必要的交互后重新生成。"
+    DraftRepairReason.INVALID_OUTPUT, DraftRepairReason.INVALID_RESPONSE -> "本次生成未返回可用的三份资源。"
+}
+
 internal fun generatedError(error: Exception) = when ((error as? GeneratedAppsException)?.code) {
     "unauthorized", "invalid_app_token" -> "登录已失效或应用会话未获授权，请重新登录或刷新。"
     "revision_conflict", "mutation_conflict", "version_conflict", "publication_conflict" ->
@@ -124,6 +137,12 @@ internal fun generatedError(error: Exception) = when ((error as? GeneratedAppsEx
     "generated_job_limit", "generated_app_limit", "version_limit", "generated_storage_limit" ->
         "已达到生成任务、应用、版本或存储上限。"
     "approval_not_current", "proposal_scope_mismatch" -> "确认已过期或建议不属于当前应用，请重新核对。"
+    "draft_not_repairable" -> "此草稿当前没有可用的修复原因，可以手动编辑原需求。"
+    "repair_unavailable" -> "当前服务版本不支持专用修复，可以手动编辑原需求。"
+    "repair_review_changed" -> "修复信息已变化，请重新查看原因再确认。"
+    "repair_receipt_unavailable" -> "本机修复回执不可读写，请重新打开原草稿核对。"
+    "repair_unconfirmed" -> "修复提交尚未确认。请在原草稿手动重试，仍会使用同一任务编号。"
+    "id_conflict" -> "该编号已用于其他任务，请刷新原任务核对。"
     "generated_not_found" -> "后台找不到这个应用或任务，请刷新。"
     else -> "暂时无法连接或读取，此操作未确认。"
 }

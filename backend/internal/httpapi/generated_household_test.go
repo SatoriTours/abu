@@ -143,6 +143,24 @@ func TestHouseholdGeneratedAppsStayInsideMember(t *testing.T) {
 	apiRequest(t, env, "GET", "/api/generated-apps/gen-other/data", aliceToken, "", 403)
 	apiRequest(t, env, "GET", dataPath, aliceToken+"x", "", 401)
 
+	apiRequest(t, env, "POST", "/api/app-drafts", alice,
+		`{"id":"failed","botId":"abu","appId":"gen-reader","name":"Reading","request":"Return an invalid fixture","baseVersion":1}`, 201)
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		body := apiRequest(t, env, "GET", "/api/app-drafts/failed", alice, "", 200)
+		if strings.Contains(body, `"error":"invalid_generated_output"`) {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("expected a failed Alice draft: %s", body)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	apiRequest(t, env, "GET", "/api/app-drafts/failed/repair", bob, "", 404)
+	apiRequest(t, env, "POST", "/api/app-drafts/failed/repair", bob, `{"id":"repair"}`, 404)
+	apiRequest(t, env, "GET", "/api/app-drafts/repair", alice, "", 404)
+	apiRequest(t, env, "GET", "/api/app-drafts/repair", bob, "", 404)
+
 	// The stored snapshots prove where every record went.
 	for _, member := range []struct{ name, own, other string }{
 		{"alice", `"owner":"alice"`, `"owner":"bob"`},

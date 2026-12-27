@@ -1,8 +1,8 @@
 # 聊天文档与个人知识库
 
-文档接口使用既有账号登录和 `/api/chat/` 路由。导入、清单、阅读、检索、加入个人库、删除和使用预览均**不调用模型**。只有用户确认了某一份文档、问题/总结指令、入选原文和目标模型，且客户端携带预览回执创建并生成该轮时，服务端才将入选原文发送给该模型。
+文档接口使用既有账号登录和 `/api/chat/` 路由。导入、清单、阅读、检索、加入个人库、删除和使用预览均**不调用模型**。只有用户确认了文档清单、问题/总结/比较指令、入选原文和目标模型，且客户端携带预览回执创建并生成该轮时，服务端才将入选原文发送给该模型。
 
-本版支持 TXT、Markdown（`.md`/`.markdown`）、CSV、DOCX。整本文字版 PDF 返回 `501 pdf_extraction_unavailable`；服务端保留独立的逐页提取接口，尚无 PDF 引擎，不做 OCR。已有原生附件窗口、PDF 本地预览与“选择单页图像发送”的 API 不变，不替换为整本 PDF 上传。
+支持 TXT、Markdown（`.md`/`.markdown`）、CSV、DOCX 和整本文字 PDF。PDF 逐页提取，阅读、检索和回答的来源均可定位到原始页码。已有原生附件窗口、PDF 本地预览与“选择单页图像发送”仍使用原有附件协议。
 
 ## 范围与生命周期
 
@@ -20,11 +20,12 @@
 | --- | --- |
 | `POST /documents` | 查询：`name`、`uploadId`、范围。请求体为原文件字节（`application/octet-stream`），不是 JSON、base64 或 multipart。201 元数据；同请求重试 200。 |
 | `GET /documents` | 查询：范围。200 `{"documents":[元数据...]}`，按最新写入倒序。 |
-| `GET /documents/{id}` | 查询：范围，`offset`（从 0，缺省 0）、`limit`（1–50，缺省 20）。200 元数据加 `segments:[{segment,page?,text}]` 和可选 `nextOffset`。段号从 1，可用 `offset=segment-1&limit=1` 定位；将来提取 PDF 才会有页码。 |
+| `GET /documents/{id}` | 查询：范围，`offset`（从 0，缺省 0）、`limit`（1–50，缺省 20）。200 元数据加 `segments:[{segment,page?,text}]` 和可选 `nextOffset`。段号从 1，可用 `offset=segment-1&limit=1` 定位；PDF 页码从 1 起。 |
 | `GET /documents/search` | 查询：范围、`q`（1–120 码点）、可选 `documentId`。200 `{"hits":[{documentId,name,scope,segment,page?,excerpt}], "more":false}`。大小写不敏感的字面关键词，按文档新旧及段号，最多 30 个命中；`more:true` 时缩小查询或指定文档。返回原文片段，不解释为问答命中；相邻段不作跨段短语查询。 |
 | `POST /documents/{id}/library` | **临时**范围、查询 `uploadId`、空请求体。201 新个人文档元数据、同请求重试 200。 |
 | `DELETE /documents/{id}` | 查询：范围。200 `{"id":"…","deleted":true}`；重复删除/不可见返回 404，不应按失败恢复 UI 中已删除条目。 |
 | `POST /documents/{id}/preview` | 不带查询参数。JSON：`{botId?,sessionId?,mode,content,modelId,destinationId}`，目标范围总是**当前会话**，允许选同账号的个人文档或这个会话的临时文档。200 `{selection,document,segments}`。 |
+| `POST /documents/preview` | 不带查询参数。JSON `{botId?,sessionId?,documentIds,mode,content,modelId,destinationId}`。目标范围为当前会话。200 `{selection,documents:[{document,segments}]}`。 |
 
 元数据为 `{id,name,format,scope,createdAt,segmentCount,textBytes}`。ID 由服务端分配，不当文件路径使用；展示名不得含路径分隔符、控制字符等。端上为每一次独立导入/复制生成新 `uploadId`（例如 UUID，只允许 1–128 个 ASCII 字母、数字、下划线或连字符），网络重试按原参数重发；更改文件或范围应换键。内容、范围或操作不一致、或首次写入的文档已删除，返回 `409 document_upload_conflict`，不会重新创建。回执账户内跨会话持久化，只存操作键和文档 ID。
 
@@ -72,11 +73,33 @@ Content-Type: application/json
 
 `POST /api/chat/replies` 同样支持。SSE 的 `done` 帧、普通回复、聊天历史和消息详情可见 `documentSources:[{documentId,name,scope,segment,page?}]` 与 `usesSource:true`。这些是服务器**实际入选**的来源，不代表模型中每一句均有依据；不要用模型自行生成的引用替代它们。临时来源回看用该消息的 role/session；个人来源用 `scope=library`。选中文档的轮次不支持就地编辑（`409 document_repreview_required`）：编辑需新预览与新消息。普通后续消息不自动携带文档，不把该轮问题/回复送进隐式聊天上下文、历史召回、自动记忆、协作或联网工具。此轮只发送确认的文档段落和当前问题，不叠加历史普通附件、历史或记忆。原有单附件对话的行为不变。
 
+### 多文档预览与回复
+
+多文档请求按客户端选择顺序携带 1–4 个唯一 `documentIds`。可以同时选择当前会话的临时文档和同账号个人库。模式为 `ask`、`summarize` 或 `compare`，比较至少需要 2 份。旧的单文档路径继续接受 `ask` 和 `summarize`。
+
+```json
+{
+  "botId": "abu",
+  "sessionId": "work",
+  "documentIds": ["doc-first", "doc-second"],
+  "mode": "compare",
+  "content": "比较两份报告中的种植建议",
+  "modelId": "",
+  "destinationId": "当前目标回执"
+}
+```
+
+响应 `documents` 按输入顺序返回每份 `document` 元数据以及全部入选的 `segments:[{segment,page?,text}]`。确认界面需展示**每份来源**的文件名、原文、段号、PDF 页码及本轮的模式和目标模型。确认后把完整的 `selection:{documentIds,mode,modelId,destinationId,selectionId}` 原样作为 `POST /api/chat/messages` 的 `document`。随后按上述回复和 `runId` 协议操作。更改文档、顺序、问题、会话、模式或模型时应重新预览和确认。按 `documentId` 对扁平的 `documentSources` 分组，可区分同名文档。
+
+回执冻结文档顺序、每份入选段、问题、会话和模型目的地。所有源在创建消息和开始生成时重新校验。生成过程中任何入选文档都受删除保护。删除其中一份后，已有回复仍可读取，新的重试或重新生成会因来源不可用而失败。
+
 ## 边界与反馈
 
 - 上传文件 ≤4 MiB、解析文本 ≤256 KiB、最多 512 可定位段、每段 ≤1000 码点。TXT/Markdown 是 UTF-8 原样文本阅读，规范换行并按空行分段；不渲染 HTML/执行脚本。CSV 解析引号与多行字段，按输入记录保留文本，不计算公式。DOCX 读主正文（包括表格段落），不执行内容、不加载外链、宏、嵌入件、页眉页脚或图像文字。DOCX 最多 256 ZIP 项、声明并实际读取的解压数据至多 8 MiB。文件过大、损坏、非 UTF-8 或无可读正文不会作为成功导入。
 - 每账号最多 32 份活文档（个人和临时合计）、每个会话最多 8 份临时文档、最多 4096 个成功导入/复制操作的持久回执（删正文不回收回执，达到上限拒绝新写入，避免旧重试复活；成功重试仍可用）。过载 `429 document_busy` 时允许用同一操作键稍后重试；配额 `409 document_quota`，活文档额度可通过显式删除腾出。
-- `ask` 在指定文档全范围做词法检索，优先较强词项/中文相邻字命中，最多选 6 段；不是向量检索，语义近义或跨段短语可能未命中。无实质命中返回 `422 document_no_match`，没有调用模型。提示用户换清楚的关键词，不能显示“已查到”。
-- `summarize` 须由用户明确选用；全部解析段原顺序打包，含来源标签的材料上限 16000 码点，每条材料消息至多 3800 码点；另有短系统指令和原问题，仍在现有适配器每用户消息 4000 码点和 200 条限制内。超出就返回 `422 document_summary_limit`，不取开头冒充全文，也不作未授权的多轮汇总。
-- 文件错误：`400 invalid_document_name`，`413 document_limit`，`415 unsupported_document_format`，`422 invalid_document / empty_document / unsafe_document`，`501 pdf_extraction_unavailable`。控制面：未登录 `401`；超域/不存在 `404 document_not_found` 或会话不存在；`409 document_scope_changed`、`document_selection_changed` 或 `material_model_changed` 时刷新并重新确认，不自动用别的模型。已建轮次仍可按既有协议重试，前提是文档和会话存续、冻结校验与底层模型目的地不变；OpenAI 适配器重启后未提交的预览回执需刷新。
+- `ask` 在每份指定文档全范围做词法检索，优先较强词项/中文相邻字命中，每份最多选 6 段。语义近义或跨段短语可能未命中。任一份无实质命中返回 `422 document_no_match`，不会调用模型。
+- `summarize` 和 `compare` 按文档、段落顺序打包全部解析段。含来源标签的材料总上限为 524288 码点，最多 198 条材料消息，每条至多 3800 码点，外加系统指令和原问题。超过任一上限返回 `422 document_summary_limit`。一次已确认的生成只发起一次模型请求，模型上下文不足时按生成失败处理。
+- PDF 最多 512 页。逐页提取在无宿主目录挂载的独立 WebAssembly 实例中进行，每次最多 64 MiB 线性内存，全服务最多 2 次并行 PDF 提取（线性内存合计上限 128 MiB），每次至多 10 秒。独立页树校验还会核对实际页数，防止 PDF 页数声明错误导致丢页。取消、超时和失败都会释放实例与名额。过载返回 `429 document_busy`，可用原上传键重试。
+- PDF 加密（含空用户密码）返回 `422 pdf_encrypted`，任一页无可提取文字（含扫描或空白页）返回 `422 pdf_no_text`，解析失败、页树页数不一致或交叉引用损坏返回 `422 invalid_document`，超时返回 `422 pdf_extraction_timeout`。拒绝时整份文档不入库，无 OCR 或跳页结果。
+- 其他文件错误包括 `400 invalid_document_name`、`413 document_limit`、`415 unsupported_document_format` 和 `422 invalid_document / empty_document / unsafe_document`。控制面：未登录 `401`；超域/不存在 `404 document_not_found` 或会话不存在；`409 document_scope_changed`、`document_selection_changed` 或 `material_model_changed` 时刷新并重新确认，不自动用别的模型。目标模型或底层目的地改变时返回 `material_model_changed`，回执、问题或来源冻结校验失效时返回 `document_selection_changed`。已建轮次仍可按既有协议重试，前提是文档和会话存续、冻结校验与底层模型目的地不变；OpenAI 适配器重启后未提交的预览回执需刷新。
 - `document` 与普通 `material`、消息引用、提醒以及回复的自动查询/恢复查询互斥。文档源消息也不能作为引用或定向协作的来源。模型输出即使含工具样式的 JSON 也只作为普通回答，不执行。文件名、正文、搜索请求和预览属于私有数据，不转交日志、埋点或外部浏览/小程序页面。

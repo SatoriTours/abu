@@ -144,10 +144,31 @@ class Api(BaseHTTPRequestHandler):
             else:
                 target.update(title=data["title"])
             return self.reply(target)
+        if path == "/api/chat/search":
+            assert self.command == "POST" and not route.query and "query" in data
+            candidates = [row for (owner, role, session), page in pages.items()
+                          if owner == user and role == bot and ("sessionId" not in data or session == sid)
+                          for row in reversed(page)]
+            matches = [dict(messageId=r["id"], sessionId=r["sessionId"], createdAt=r["createdAt"],
+                            match="content", excerpt=r["content"][:120])
+                       for r in candidates if data["query"].casefold() in r["content"].casefold()
+                       and not r.get("materialName")]
+            start = int(data.get("cursor", "0"))
+            end = start + int(data["limit"])
+            body = dict(hits=matches[start:end], hasMore=end < len(matches))
+            if end < len(matches):
+                body["nextCursor"] = str(end)
+            if "sessionId" in data:
+                body["sessionId"] = sid
+            return self.reply(body)
         rows = pages.setdefault((user, bot, sid), [])
         if path.startswith("/api/chat/messages/"):
             mid = path.split("/")[-1]
-            old = next(i for i in rows if i["id"] == mid)
+            old = next((i for i in rows if i["id"] == mid), None)
+            if old is None:
+                return self.reply(dict(error="message_not_found"),404)
+            if self.command == "GET":
+                return self.reply(old)
             if self.command == "DELETE":
                 rows.remove(old)
                 return self.reply(dict(deleted=True,id=mid,botId=bot,sessionId=sid))

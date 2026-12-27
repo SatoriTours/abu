@@ -41,7 +41,14 @@ func main() {
 	gmailFile := flag.String("gmail-config", "", "owner-private Gmail OAuth configuration JSON")
 	modelEnv := flag.String("model-env", "", "private model configuration file")
 	listen := flag.String("listen", "", "listen address, e.g. 127.0.0.1:8080 (default: ABU_LISTEN_ADDR or 127.0.0.1:8080)")
+	pdfLicenses := flag.Bool("pdf-licenses", false, "print embedded PDF extraction dependency notices and exit")
 	flag.Parse()
+	if *pdfLicenses {
+		if err := printPDFLicenses(os.Stdout); err != nil {
+			log.Fatal(err)
+		}
+		return
+	}
 	// Refuse an unusable address before any store is opened, so a typo cannot look like a
 	// running service on a different interface.
 	addr, err := listenAddress(*listen)

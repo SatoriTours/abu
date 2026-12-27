@@ -118,6 +118,8 @@ import local.abu.ui.navigation.ChatScreen
 import local.abu.ui.navigation.NavTab
 import local.abu.ui.navigation.SidePage
 import local.abu.ui.theme.ThemePreference
+import local.abu.update.AbuUpdater
+import local.abu.update.UpdatePhase
 import java.util.UUID
 
 @Composable
@@ -146,6 +148,34 @@ internal fun AbuApp(
     val scope = rememberCoroutineScope()
     val http = remember { createHealthHttpClient() }
     val context = LocalContext.current.applicationContext
+
+    val updater = remember(context, scope) { AbuUpdater.create(context, scope) }
+    val updateState by updater.state.collectAsState()
+    val lifecycle by LocalLifecycleOwner.current.lifecycle.currentStateAsState()
+    val updateRelease = (updateState.phase as? UpdatePhase.Available)?.release
+    var updatePageOpen by remember { mutableStateOf(false) }
+    var announcedUpdate by remember { mutableStateOf<Pair<String, Long>?>(null) }
+    var showUpdateNotice by remember { mutableStateOf(false) }
+    LaunchedEffect(lifecycle) {
+        if (!updateState.supported) return@LaunchedEffect
+        if (lifecycle == Lifecycle.State.RESUMED) {
+            updater.refreshInstalled()
+            updater.onAppForeground()
+        } else updater.onAppBackground()
+    }
+    LaunchedEffect(updateRelease, lifecycle) {
+        if (lifecycle == Lifecycle.State.RESUMED && updateRelease != null) {
+            val key = updateRelease.channel.key to updateRelease.versionCode
+            if (announcedUpdate != key) {
+                announcedUpdate = key
+                showUpdateNotice = !updatePageOpen
+            }
+        }
+        if (showUpdateNotice) {
+            kotlinx.coroutines.delay(8_000)
+            showUpdateNotice = false
+        }
+    }
 
     var activeServerUrl by remember { mutableStateOf(connection.serverUrl) }
     var activeToken by remember { mutableStateOf(connection.token) }
@@ -178,6 +208,7 @@ internal fun AbuApp(
                 client.create(token, id, text, botId, sessionId)
             },
             onUnauthorized = handleUnauthorized,
+            findTask = client::detail,
         )
     }
     val browserClient = remember(http) { BrowserClient(http, baseUrl) }
@@ -258,7 +289,10 @@ internal fun AbuApp(
     }
     DisposableEffect(todo) { onDispose { todo.close() } }
 
-    val generatedClient = remember(http) { GeneratedAppsClient(http, baseUrl) }
+    val generatedClient = remember(http, activeServerUrl) {
+        val server = activeServerUrl
+        GeneratedAppsClient(http) { server }
+    }
     val generatedRoot = remember(context, activeServerUrl) {
         serverScopedCacheDir(context.noBackupFilesDir, "generated-miniapps", activeServerUrl)
     }
@@ -272,12 +306,15 @@ internal fun AbuApp(
             root = generatedRoot,
             offlineEntries = offlineEntries,
             onUnauthorized = handleUnauthorized,
+            repairStore = PendingSendStore(context.noBackupFilesDir.resolve("generated-repair-pending"),
+                activeServerUrl, if (connection.authMode == AuthMode.ACCOUNT) connection.username else "", activeToken),
         )
     }
     DisposableEffect(generated) { onDispose { generated.retire() } }
 
     var authorShortcut by remember(sessionEpoch) { mutableStateOf<Bot?>(null) }
     var chatDistillation by remember(sessionEpoch) { mutableStateOf<ChatDistillationContext?>(null) }
+    var focusedHistory by remember(sessionEpoch) { mutableStateOf<local.abu.data.ChatMessage?>(null) }
     var todoDirectory by remember(sessionEpoch) { mutableStateOf(false) }
     val activeAccountKey = savedConnections.activeKey ?: accountKeyOf(activeServerUrl, connection.username, connection.authMode)
     val miniAppUsage = remember(sessionEpoch, activeAccountKey, miniappUsageStorage) {
@@ -494,7 +531,9 @@ internal fun AbuApp(
         activeServerUrl = nextUrl
         activeToken = nextToken
         bots.resetSession(nextToken)
-        tasks.resetSession(nextToken)
+        val taskUsername = if (connection.authMode == AuthMode.ACCOUNT) connection.username else ""
+        tasks.resetSession(nextToken, PendingSendStore(context.noBackupFilesDir.resolve("task-pending"),
+            nextUrl, taskUsername, nextToken))
         schedules.resetSession()
         gmail.resetSession()
         todo.setToken(nextToken)
@@ -543,7 +582,9 @@ internal fun AbuApp(
                     activeServerUrl = auth.serverUrl
                     activeToken = auth.token
                     bots.setToken(auth.token)
-                    tasks.setToken(auth.token)
+                    val taskUsername = if (auth.authMode == AuthMode.ACCOUNT) auth.username else ""
+                    tasks.resetSession(auth.token, PendingSendStore(context.noBackupFilesDir.resolve("task-pending"),
+                        auth.serverUrl, taskUsername, auth.token))
                     todo.setToken(auth.token)
                 }
             }
@@ -609,6 +650,14 @@ internal fun AbuApp(
         }
     }
 
+    if (updatePageOpen && updateState.supported) {
+        BackHandler { updatePageOpen = false }
+        Surface(Modifier.fillMaxSize().safeDrawingPadding()) {
+            AppUpdatesPage(updater, updateState) { updatePageOpen = false }
+        }
+        return
+    }
+
     if (auth.phase != SessionPhase.AUTHENTICATED) {
         val recoveryInventory = remember(context, recoveryScope, recoveryMiniAppsOpen) {
             inspectOfflineRecoveryMiniApps(context.noBackupFilesDir, recoveryScope)
@@ -626,6 +675,16 @@ internal fun AbuApp(
                     )
                 } else {
                     Column(Modifier.fillMaxSize()) {
+                        if (showUpdateNotice && updateRelease != null) {
+                            AppUpdateNotice(updateRelease.versionName, onDismiss = { showUpdateNotice = false }) {
+                                showUpdateNotice = false
+                                updatePageOpen = true
+                            }
+                        } else if (updateState.supported) {
+                            TextButton(onClick = { updatePageOpen = true }, modifier = Modifier.align(Alignment.End)) {
+                                Text("应用更新")
+                            }
+                        }
                         SavedConnectionWarning(savedConnections)
                         if (incomingShare != null) {
                             Surface(
@@ -700,7 +759,6 @@ internal fun AbuApp(
             bots.refresh()
         }
     }
-    val lifecycle by LocalLifecycleOwner.current.lifecycle.currentStateAsState()
     val syncBot = if (lifecycle == Lifecycle.State.RESUMED && navState.currentTab == NavTab.CHAT &&
         navState.sidePage == null && materialPreview == null && !bots.editing && activeToken.isNotBlank()
     ) bots.bots.firstOrNull { it.id == selectedChat }?.id ?: bots.bots.firstOrNull()?.id else null
@@ -1163,6 +1221,12 @@ internal fun AbuApp(
                 )
             }
         } else Column(Modifier.fillMaxSize().safeDrawingPadding()) {
+            if (showUpdateNotice && updateRelease != null) {
+                AppUpdateNotice(updateRelease.versionName, onDismiss = { showUpdateNotice = false }) {
+                    showUpdateNotice = false
+                    updatePageOpen = true
+                }
+            }
             SavedConnectionWarning(savedConnections)
             if (navState.currentTab == NavTab.MINIAPPS && navState.sidePage == null && authorShortcut == null) {
                 Box(Modifier.fillMaxWidth().padding(end = 8.dp), contentAlignment = Alignment.CenterEnd) {
@@ -1438,6 +1502,18 @@ internal fun AbuApp(
                                                 navState.sidePage == null && !bots.editing && materialPreview == null &&
                                                 authorShortcut == null
                                         },
+                                        onLocateHistory = { message ->
+                                            if (conversations === chatOwner && sessionEpoch == chatOwnerEpoch &&
+                                                activeToken == chatToken && bots.bots.any { it.id == message.botId }
+                                            ) {
+                                                focusedHistory = message
+                                                conversations.selectSession(message.botId, message.sessionId)
+                                                selectedChat = message.botId
+                                                navState.openChatDetail()
+                                            }
+                                        },
+                                        focusedHistory = focusedHistory,
+                                        onCloseFocusedHistory = { focusedHistory = null },
                                         sessionModelSeed = {
                                             modelChoice(
                                                 savedConnections.activeKey
@@ -1480,6 +1556,7 @@ internal fun AbuApp(
                             gmail = gmail,
                             connections = savedConnections.connections,
                             activeConnectionKey = savedConnections.activeKey,
+                            onOpenUpdates = if (updateState.supported) ({ updatePageOpen = true }) else null,
                             onOpenConnections = { navState.openSidePage(SidePage.CONNECTIONS) },
                             onCheckHealth = { scope.launch { auth.checkServerHealth(auth.serverUrl) } },
                             onLogout = { scope.launch { auth.logout() } },
@@ -1574,6 +1651,7 @@ private fun TasksSidePage(
         },
         onLoadOlder = { sessionScope.launch { tasks.loadOlder() } },
         onSubmit = { botId -> sessionScope.launch { tasks.submit(botId) } },
+        onVerifyPending = { sessionScope.launch { tasks.verifyPending() } },
         onRerun = { id -> sessionScope.launch { tasks.rerun(id) } },
         onCancel = { id -> sessionScope.launch { tasks.cancel(id) } },
         onSubmitPlan = { onCreated ->

@@ -42,6 +42,9 @@ func TestGeneratedDraftStreamsOneBoundedRequest(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	compactRepair := draftOutput(t,
+		`<link rel='stylesheet' href='./app.css'><button type='button' id='abu-save'>Save</button><script src='./app.js'></script>`,
+		"", genPageMarkV2+"\nfunction init(){} function render(state){} function buildDocument(state){return false;}")
 	var mu sync.Mutex
 	seen := map[string]int{}
 	record := func(kind string) {
@@ -52,8 +55,10 @@ func TestGeneratedDraftStreamsOneBoundedRequest(t *testing.T) {
 	var nonStreamAccept atomic.Value
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var body struct {
-			Messages []model.Message `json:"messages"`
-			Stream   bool            `json:"stream"`
+			Messages            []model.Message `json:"messages"`
+			Stream              bool            `json:"stream"`
+			MaxTokens           json.RawMessage `json:"max_tokens"`
+			MaxCompletionTokens json.RawMessage `json:"max_completion_tokens"`
 		}
 		if json.NewDecoder(r.Body).Decode(&body) != nil || len(body.Messages) == 0 {
 			w.WriteHeader(http.StatusBadRequest)
@@ -73,7 +78,23 @@ func TestGeneratedDraftStreamsOneBoundedRequest(t *testing.T) {
 			return
 		}
 		w.Header().Set("Content-Type", "text/event-stream")
+		if body.MaxTokens != nil || body.MaxCompletionTokens != nil {
+			t.Error("draft request changed the provider token budget")
+		}
 		switch {
+		case strings.Contains(body.Messages[0].Content, "explicitly requested repair"):
+			record("explicit-repair")
+			for _, want := range []string{"about 4,000 characters total", "Regenerate a shorter full bundle from the start",
+				"preserving every required action and the save lifecycle", "Do not continue a partial reply or return a patch"} {
+				if !strings.Contains(body.Messages[0].Content, want) {
+					t.Errorf("truncated-output repair prompt lost %q", want)
+				}
+			}
+			if !strings.Contains(last, "lengththenstop draft") || strings.Contains(promptText(body.Messages), code) {
+				t.Error("repair did not use the original request alone as the user request")
+			}
+			draftSSE(t, w, compactRepair, "stop")
+			_, _ = fmt.Fprint(w, "data: [DONE]\n\n")
 		case strings.Contains(last, "cut"):
 			record("cut")
 			_, _ = fmt.Fprintf(w, "data: {\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}\n")
@@ -165,6 +186,19 @@ func TestGeneratedDraftStreamsOneBoundedRequest(t *testing.T) {
 	generatedCall(t, g, "GET", "/api/app-drafts/lengththenstop/assets/index.html", testToken, "", 404)
 	generatedCall(t, g, "POST", "/api/app-drafts/lengththenstop/publish", testToken,
 		`{"hash":"`+strings.Repeat("a", 64)+`","expectedVersion":0,"expectedRevision":0}`, 409)
+	mu.Lock()
+	repairCalls := seen["explicit-repair"]
+	mu.Unlock()
+	if repairCalls != 0 {
+		t.Fatal("truncated draft scheduled a repair without a request")
+	}
+	const repairPath = "/api/app-drafts/lengththenstop/repair"
+	const repairBody = `{"id":"compact"}`
+	generatedCall(t, g, "POST", repairPath, testToken, repairBody, 201)
+	generatedCall(t, g, "POST", repairPath, testToken, repairBody, 200)
+	if j := waitGeneratedTerminal(t, g, "compact"); j.Status != "ready" || j.Manifest == nil {
+		t.Fatalf("compact repair: %+v", j)
+	}
 
 	// Text that only closes the JSON after the terminal frame must never become a draft.
 	create("afterstop", "gen-afterstop", "afterstop draft")
@@ -219,7 +253,7 @@ func TestGeneratedDraftStreamsOneBoundedRequest(t *testing.T) {
 	}
 	mu.Unlock()
 	want := map[string]int{"streamed": 1, "cut": 1, "oversize": 1, "cancel": 1, "proposal-non-stream": 1,
-		"lengththenstop": 1, "afterstop": 1}
+		"lengththenstop": 1, "explicit-repair": 1, "afterstop": 1}
 	for kind, n := range want {
 		if got[kind] != n {
 			t.Fatalf("request kind %q: %d requests, want %d (all %v)", kind, got[kind], n, got)

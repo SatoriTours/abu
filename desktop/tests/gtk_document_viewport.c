@@ -58,7 +58,15 @@ static void markers(FILE *out, GtkWidget *widget, GtkWidget *root, char **needle
 
 static void walk(FILE *out, GtkWidget *widget, GtkWidget *root, char **needles) {
     if (!gtk_widget_get_mapped(widget)) return;
-    if (GTK_IS_TEXT_VIEW(widget)) markers(out,widget,root,needles,viewport(widget,root));
+    if (GTK_IS_TEXT_VIEW(widget)) {
+        markers(out,widget,root,needles,viewport(widget,root));
+        if (gtk_text_view_get_editable(GTK_TEXT_VIEW(widget))) {
+            GtkBorder border;
+            gtk_style_context_get_border(gtk_widget_get_style_context(widget),&border);
+            fprintf(out,"editor\t%d\t%d\t%d\t%d\t%d\n",gtk_widget_has_focus(widget),
+                    border.top,border.right,border.bottom,border.left);
+        }
+    }
     if (GTK_IS_BUTTON(widget) || GTK_IS_ENTRY(widget) || GTK_IS_LABEL(widget) || GTK_IS_TEXT_VIEW(widget) ||
         GTK_IS_SCROLLED_WINDOW(widget) || GTK_IS_SCROLLBAR(widget)) {
         graphene_rect_t b;

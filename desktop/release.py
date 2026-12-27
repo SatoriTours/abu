@@ -61,7 +61,7 @@ def verify_leaf():
         if not path.is_dir():
             tree.update(path.relative_to(leaf).as_posix().encode() + b"\0")
             tree.update(hashlib.sha256(path.read_bytes()).digest())
-    if tree.hexdigest() != "811ccbc3908af6f1806f19a8c8ce7ababfb717a227f14a4b9d11f96a8624358f":
+    if tree.hexdigest() != "4ac96afcc5e39ce955155ca474aa01cf328cf8d43335d3c2938498be01156f7e":
         raise SystemExit("Leaf src/LICENSE mismatch; use an unmodified archive of " + leaf_commit)
     print("Leaf", leaf_commit, tree.hexdigest(), flush=True)
 
@@ -133,7 +133,7 @@ def build():
         print("release", digest(binary.read_bytes()))
 
 
-def sync_integration(gui):
+def sync_integration(gui, probe):
     """Linux only: real Go household on loopback with Nim dual login and a GTK window.
 
     The backend module is referenced read-only from a temporary module; every
@@ -145,9 +145,10 @@ def sync_integration(gui):
             raise SystemExit("backend tree incomplete: missing " + relative)
     offline = dict(os.environ, CGO_ENABLED="0", GOPROXY="off", GOSUMDB="off",
                    GOTOOLCHAIN="local", GOFLAGS="", GOWORK="off")
-    child = dict(os.environ, GSK_RENDERER="cairo", GTK_A11Y="none")
+    child = dict(os.environ, GSK_RENDERER="cairo", GTK_A11Y="none", ABU_GTK_PROBE=str(probe))
     with tempfile.TemporaryDirectory(prefix="abu-household-") as temporary:
         work = Path(temporary)
+        child["ABU_TEST_RECEIPTS"] = str(work / "receipts")
         module = work / "module"
         module.mkdir()
         mod = (backend / "go.mod").read_text(encoding="utf-8")
@@ -167,10 +168,13 @@ def sync_integration(gui):
         outputs = work / "bin"
         features = nim(outputs, "features", "tests/features_test.nim", "-d:abuLoopback")
         sync = nim(outputs, "sync", "tests/chat_sync_test.nim", "-d:abuLoopback")
+        docs = nim(outputs, "documents-wire", "tests/documents_go_test.nim", "-d:abuLoopback")
         print("household features", flush=True)
         subprocess.run([server, str(features)], cwd=src, env=child, timeout=75, check=True)
         print("household chat_sync", flush=True)
         subprocess.run([server, str(sync)], cwd=src, env=child, timeout=45, check=True)
+        print("household document wire", flush=True)
+        subprocess.run([server, str(docs)], cwd=src, env=child, timeout=75, check=True)
         print("household gtk_chat_sync", flush=True)
         subprocess.run([server, "xvfb-run", "-a", sys.executable, "-B",
                         "tests/gtk_chat_sync.py", str(gui)],
@@ -178,7 +182,7 @@ def sync_integration(gui):
 
 
 def test():
-    for name in ["layout","protocol","local","reading","services","system","client","daily","search","documents","integrations"]:
+    for name in ["layout","protocol","local","reading","services","system","client","daily","search","chat_workflow","documents","document_limits","integrations"]:
         if win and name=="integrations":
             continue  # The isolated JPEG fixture uses the Linux GdkPixbuf ABI.
         binary=nim(local,name,"tests/"+name+"_test.nim","-d:abuLoopback")
@@ -187,8 +191,12 @@ def test():
         if name=="client":
             fixture("fixture")
             fixture("tls_fixture")
+        elif name=="chat_workflow":
+            fixture("chat_workflow_fixture")
         elif name=="documents":
             fixture("documents_fixture")
+        elif name=="document_limits":
+            fixture("document_limits_fixture")
         elif name=="search":
             fixture("fixture","--global")
         elif name=="daily":
@@ -211,12 +219,14 @@ def test():
             "-lshell32","-lcomctl32","-lgdiplus","-lgdi32","-lole32","-limm32","-o",regression)
         run(regression,timeout=15)
     else:
-        env=dict(os.environ,GSK_RENDERER="cairo",GTK_A11Y="none")
-        for case in ["gtk_regression","gtk_security","gtk_documents"]:
-            run("xvfb-run","-a",sys.executable,"-B","tests/"+case+".py",gui,env=env,timeout=55)
         gtk=run("pkg-config","--cflags","--libs","gtk4",capture_output=True,text=True).stdout.split()
-        run("gcc","-shared","-fPIC","tests/gtk_document_viewport.c",*gtk,"-o",local/"doc-viewport.so")
-        run("xvfb-run","-a",sys.executable,"-B","tests/gtk_document_layout.py",gui,local/"doc-viewport.so","1120",env=env,timeout=55)
+        probe=local/"doc-viewport.so"
+        run("gcc","-shared","-fPIC","tests/gtk_document_viewport.c",*gtk,"-o",probe)
+        env=dict(os.environ,GSK_RENDERER="cairo",GTK_A11Y="none",ABU_GTK_PROBE=str(probe))
+        for case in ["gtk_regression","gtk_security","gtk_documents","gtk_workspace"]:
+            run("xvfb-run","-a",sys.executable,"-B","tests/"+case+".py",gui,env=env,timeout=55)
+        run("xvfb-run","-a",sys.executable,"-B","tests/gtk_document_layout.py",gui,probe,"1120",env=env,timeout=55)
+        run("xvfb-run","-a",sys.executable,"-B","tests/gtk_rows.py",gui,probe,env=env,timeout=65)
         run("gcc","tests/gtk_tooltip_ref.c",*gtk,"-o",local/"tooltip-ref")
         run("xvfb-run","-a",sys.executable,"-B","tests/gtk_tooltip.py",gui,local/"tooltip-ref",env=env,timeout=70)
         run("gcc","tests/gtk_drag.c",*gtk,"-o",local/"drag")
@@ -226,7 +236,7 @@ def test():
         run("dbus-run-session","--","xvfb-run","-a",sys.executable,"-B","tests/gtk_system.py",
             gui,local/"bus",env=env,timeout=65)
         if args.backend:
-            sync_integration(gui)
+            sync_integration(gui,probe)
 
 
 def verify_binary(raw, main):

@@ -45,9 +45,22 @@ data class ChatMessage(
     val usesSource: Boolean = false,
     val documentId: String? = null,
     val documentSources: List<DocumentSource> = emptyList(),
+    val documentIds: List<String> = emptyList(),
 ) {
-    val isDocumentTurn get() = documentId != null || documentSources.isNotEmpty()
+    val selectedDocumentIds get() = documentIds.ifEmpty { listOfNotNull(documentId) }
+    val isDocumentTurn get() = documentId != null || documentIds.isNotEmpty() || documentSources.isNotEmpty()
 }
+
+data class ChatSearchFilter(
+    val query: String, val botId: String, val sessionId: String? = null,
+    val from: String? = null, val to: String? = null, val limit: Int = 20,
+)
+
+data class ChatSearchHit(
+    val messageId: String, val sessionId: String, val createdAt: String, val match: String, val excerpt: String,
+)
+
+data class ChatSearchPage(val hits: List<ChatSearchHit>, val nextCursor: String?)
 
 data class ChatRevision(val version: String, val unread: Boolean)
 data class ChatSync(val cursor: String, val directory: String, val sessions: Map<String, ChatRevision>)
@@ -55,6 +68,7 @@ data class ChatSync(val cursor: String, val directory: String, val sessions: Map
 data class ChatHistory(
     val messages: List<ChatMessage>, val modelConfigured: Boolean,
     val sessionId: String = DEFAULT_SESSION_ID, val hasMore: Boolean = false, val nextBefore: String? = null,
+    val supportsPaging: Boolean = true,
 )
 
 /** One named conversation of one role, as reported by the server. */
@@ -111,21 +125,76 @@ class ChatClient(
                 val wired = if ("sessionId" in root) validateSessionId(root.string("sessionId")) else DEFAULT_SESSION_ID
                 // A page that belongs to another conversation must never be shown as this one.
                 require(wired == sessionScope)
-                val hasMore = if ("hasMore" in root) root.booleanFlag("hasMore") else false
+                val supportsPaging = "hasMore" in root
+                val hasMore = supportsPaging && root.booleanFlag("hasMore")
                 val nextBefore = if ("nextBefore" in root) root.string("nextBefore").ifEmpty { null } else null
-                if (hasMore) require(nextBefore != null)
-                ChatHistory(rows.map { parse(it.jsonObject, scope, sessionScope) }, configured.boolean, wired, hasMore, nextBefore)
+                if (pageLimit != limit) {
+                    require(rows.size <= checkNotNull(pageLimit))
+                    if (hasMore) require(nextBefore == rows.first().jsonObject.string("id") && nextBefore != before)
+                } else if (hasMore) require(nextBefore != null)
+                ChatHistory(rows.map { parse(it.jsonObject, scope, sessionScope) }, configured.boolean, wired, hasMore, nextBefore, supportsPaging)
             }
         }
-        return try {
-            load(limit)
-        } catch (e: ChatException) {
-            // Several long source lists can exceed the history byte budget. Keep the same
-            // cursor and let the server page the records; never truncate a parsed response.
-            if (e.code != "response_too_large" || e.statusCode != 200 || limit == null || limit <= 8) throw e
-            load(8)
+        var pageLimit = limit
+        while (true) {
+            try {
+                val page = load(pageLimit)
+                if (pageLimit != limit && !page.supportsPaging) {
+                    throw ChatException("服务未提供历史分页信息，无法确认记录范围", "history_paging_unavailable")
+                }
+                return page
+            } catch (e: ChatException) {
+                // Keep the legacy request intact until its response exceeds the byte budget.
+                if (e.code != "response_too_large" || e.statusCode != 200 || pageLimit == 1) throw e
+                pageLimit = if (pageLimit == null || pageLimit > 8) 8 else 1
+            }
         }
     }
+
+    suspend fun searchHistory(token: String, filter: ChatSearchFilter, cursor: String? = null): ChatSearchPage {
+        if (filter.query.isBlank() || titleLength(filter.query) !in 1..120 || filter.query.any { it.isISOControl() }) {
+            throw ChatException("请输入 1 至 120 个字符的搜索词", "invalid_search")
+        }
+        validateBotId(filter.botId)
+        filter.sessionId?.let(::validateSessionId)
+        require(filter.limit in 1..50)
+        val previous = cursor?.let(::searchCursor)
+        val payload = buildJsonObject {
+            put("query", filter.query)
+            put("botId", filter.botId)
+            filter.sessionId?.let { put("sessionId", it) }
+            filter.from?.let { put("from", it) }
+            filter.to?.let { put("to", it) }
+            put("limit", filter.limit)
+            cursor?.let { put("cursor", it) }
+        }
+        return request(token, HttpMethod.Post, "search", payload) { root ->
+            val responseSession = if ("sessionId" in root) validateSessionId(root.string("sessionId")) else null
+            require(responseSession == filter.sessionId)
+            val hits = root.getValue("hits").jsonArray.also { require(it.size <= filter.limit) }.map { row ->
+                val hit = row.jsonObject
+                ChatSearchHit(
+                    validateMessageId(hit.string("messageId")),
+                    validateSessionId(hit.string("sessionId")),
+                    hit.string("createdAt").also { require(it.length in 1..48) },
+                    hit.string("match").also { require(it == "content" || it == "reply") },
+                    hit.string("excerpt").also { require(titleLength(it) in 1..120) },
+                ).also { require(responseSession == null || it.sessionId == responseSession) }
+            }
+            require(hits.distinctBy { it.sessionId to it.messageId }.size == hits.size)
+            val next = if ("nextCursor" in root) root.string("nextCursor") else null
+            require(root.booleanFlag("hasMore") == (next != null))
+            if (next != null) {
+                val sequence = searchCursor(next)
+                require(hits.isNotEmpty() && (previous == null || sequence < previous))
+            }
+            ChatSearchPage(hits, next)
+        }
+    }
+
+    private fun searchCursor(cursor: String): Long =
+        cursor.toLongOrNull()?.takeIf { it > 0 && it.toString() == cursor }
+            ?: throw ChatException("搜索分页已失效，请重新搜索", "invalid_cursor")
 
     private fun syncKey(key: String) = key.also {
         require(it.length in 1..128 && it.all { c -> c in 'a'..'z' || c in 'A'..'Z' || c in '0'..'9' || c == '-' || c == '_' })
@@ -279,7 +348,7 @@ class ChatClient(
             limit = if (document != null) MESSAGE_RESPONSE_BYTES else 64L * 1024) {
             parse(it, scope, sessionScope, id).also { m ->
                 require(m.materialName == material?.name.orEmpty() && m.quoteId == quoteId.orEmpty())
-                require(m.reminderPlanId.isNotEmpty() == reminder && m.documentId == document?.id)
+                require(m.reminderPlanId.isNotEmpty() == reminder && m.selectedDocumentIds == document?.ids.orEmpty())
                 if (document != null) require(m.usesSource && m.content == content)
             }
         }
@@ -364,12 +433,12 @@ class ChatClient(
         token: String, messageId: String, retry: Boolean, botId: String? = null, runId: String? = null,
         regenerate: Boolean = false, sessionId: String? = null, autoLookup: Boolean = false,
         resumeLookup: String? = null, onLookup: (List<LookupStep>) -> Unit = {},
-        expectedDocumentId: String? = null, onDelta: (String) -> Unit,
+        expectedDocumentId: String? = null, expectedDocumentIds: List<String> = listOfNotNull(expectedDocumentId), onDelta: (String) -> Unit,
     ): ChatMessage {
         val scope = botId?.let(::validateBotId) ?: DEFAULT_BOT_ID
         val payload = replyBody(messageId, retry, botId, scope, runId, regenerate,
             sessionId?.let(::validateSessionId), autoLookup, resumeLookup)
-        if (expectedDocumentId != null && (autoLookup || resumeLookup != null)) {
+        if (expectedDocumentIds.isNotEmpty() && (autoLookup || resumeLookup != null)) {
             throw ChatException("文档回复不使用联网或自动查询", "document_source_conflict")
         }
         // Once the response is a 200 the reply stream is open: everything that happens while
@@ -405,7 +474,7 @@ class ChatClient(
                 }
                 streaming = true
                 try {
-                    readEventStream(response.bodyAsChannel(), scope, sessionId, messageId, expectedDocumentId, onLookup, onDelta)
+                    readEventStream(response.bodyAsChannel(), scope, sessionId, messageId, expectedDocumentIds, onLookup, onDelta)
                 } catch (cancelled: CancellationException) {
                     throw cancelled
                 } catch (failure: ChatException) {
@@ -554,7 +623,7 @@ class ChatClient(
         }
 
     private suspend fun readEventStream(
-        channel: ByteReadChannel, scope: String, session: String?, id: String, expectedDocumentId: String?,
+        channel: ByteReadChannel, scope: String, session: String?, id: String, expectedDocumentIds: List<String>,
         onLookup: (List<LookupStep>) -> Unit, onDelta: (String) -> Unit,
     ): ChatMessage {
         var event = ""
@@ -566,7 +635,7 @@ class ChatClient(
             val payload = data.toString()
             when (event) {
                 "lookup" -> onLookup(requireProtocol {
-                    require(expectedDocumentId == null)
+                    require(expectedDocumentIds.isEmpty())
                     parseLookup(requireElement(payload))
                 })
                 "delta" -> {
@@ -575,10 +644,11 @@ class ChatClient(
                 }
                 "done" -> message = requireProtocol {
                     parse(requireElement(payload).jsonObject, scope, session, id).also { result ->
-                        if (expectedDocumentId != null) require(
-                            (result.documentId ?: result.documentSources.firstOrNull()?.documentId) == expectedDocumentId &&
-                                (result.replyStatus != "completed" || result.documentSources.isNotEmpty()),
-                        )
+                        if (expectedDocumentIds.isNotEmpty()) {
+                            val cited = result.documentSources.map { it.documentId }.distinct()
+                            require(result.selectedDocumentIds.ifEmpty { cited } == expectedDocumentIds &&
+                                (result.replyStatus != "completed" || cited == expectedDocumentIds))
+                        }
                     }
                 }
                 "error" -> {
@@ -620,6 +690,7 @@ class ChatClient(
     ): T = try {
         val server = endpoint()
         val summaryRead = method == HttpMethod.Get && path == "summary"
+        val searchRead = path == "search" || method == HttpMethod.Get && path.startsWith("messages/")
         val statement = client.prepareRequest(server + path) {
             this.method = method
             expectSuccess = false
@@ -645,13 +716,13 @@ class ChatClient(
                 throw cancelled
             } catch (failure: Exception) {
                 // A lost error body must not turn a known rejection (especially 401) into a retry.
-                if (!success && (path.startsWith("documents") || method == HttpMethod.Get && path == "messages")) {
+                if (!success && (path.startsWith("documents") || searchRead || method == HttpMethod.Get && path == "messages")) {
                     fail(status, errorCode(status, path, null))
                 }
                 throw failure
             }
             if (packet.size > bound) {
-                if (!success && path.startsWith("documents")) fail(status, errorCode(status, path, null))
+                if (!success && (path.startsWith("documents") || searchRead)) fail(status, errorCode(status, path, null))
                 throw ChatException("聊天响应过大", "response_too_large", status)
             }
             val bytes = packet.readByteArray()
@@ -669,7 +740,7 @@ class ChatClient(
             var rejection: Int? = null
             return try {
                 statement.execute { response ->
-                    if (summaryRead && response.status.value != 200) rejection = response.status.value
+                    if ((summaryRead || searchRead) && response.status.value != 200) rejection = response.status.value
                     readResponse(response)
                 }
             } catch (failure: Exception) {
@@ -725,8 +796,9 @@ class ChatClient(
             LookupStep(tool, status, links, route, handoff)
         }
 
-    private fun parse(value: JsonObject, scope: String, session: String?, id: String? = null): ChatMessage =
-        ChatMessage(value.string("id"), value.string("content"), value.string("createdAt"),
+    private fun parse(value: JsonObject, scope: String, session: String?, id: String? = null): ChatMessage {
+        val documentIds = value.messageDocumentIds()
+        return ChatMessage(value.string("id"), value.string("content"), value.string("createdAt"),
             if ("reply" in value) value.string("reply") else "",
             if ("replyStatus" in value) value.string("replyStatus") else "",
             value.responseBotId(scope),
@@ -737,14 +809,18 @@ class ChatClient(
             value["runId"]?.let { validateRunId(value.string("runId")) },
             value["lookup"]?.let(::parseLookup).orEmpty(),
             "usesSource" in value && value.booleanFlag("usesSource"),
-            value.messageDocumentId(),
+            documentIds.singleOrNull(),
             value.documentSources(),
+            if (value["document"]?.jsonObject?.containsKey("documentIds") == true) documentIds else emptyList(),
         ).also { m ->
             require(m.sessionId == (session ?: DEFAULT_SESSION_ID) && (id == null || m.id == id))
             if (m.isDocumentTurn) require(m.usesSource && m.lookup.isEmpty() && m.materialName.isEmpty() &&
                 m.quoteId.isEmpty() && m.reminderPlanId.isEmpty() &&
-                m.documentSources.all { m.documentId == null || it.documentId == m.documentId })
+                (documentIds.isEmpty() || m.documentSources.map { it.documentId }.distinct().let { cited ->
+                    documentIds.filter { it in cited } == cited
+                }))
         }
+    }
 
     private fun JsonObject.booleanFlag(key: String): Boolean =
         getValue(key).jsonPrimitive.let {
@@ -754,6 +830,7 @@ class ChatClient(
 
     private fun errorCode(status: Int, path: String, code: String?): String = when {
         code in serverErrors -> checkNotNull(code)
+        path == "search" && status in setOf(404, 405, 501) -> "search_unavailable"
         path.startsWith("documents") && status in setOf(404, 405, 501) -> "documents_unavailable"
         path.startsWith("documents") && status == 413 -> "document_limit"
         else -> "http_error"
@@ -779,6 +856,9 @@ class ChatClient(
         "bot_not_found", "invalid_bot_id" -> "角色不可用，请刷新角色列表"
         "message_not_found" -> "此角色下未找到消息，请刷新历史"
         "not_latest_message" -> "仅支持编辑当前角色的最新一条消息"
+        "search_unavailable" -> "当前服务版本不支持全历史搜索，请升级服务端，或使用已加载消息搜索。"
+        "invalid_search" -> "搜索词、时间范围或分页参数无效"
+        "invalid_cursor" -> "搜索分页已失效，请重新搜索"
         "invalid_session" -> "会话参数不合法"
         "invalid_session_id" -> "会话标识不合法"
         "session_not_found" -> "会话不存在，请刷新会话列表"
@@ -796,7 +876,7 @@ class ChatClient(
 
     private companion object {
         // A full summary can cite 512 segments, each repeating the escaped file name.
-        const val MESSAGE_RESPONSE_BYTES = 1024L * 1024
+        const val MESSAGE_RESPONSE_BYTES = 4L * 1024 * 1024
         const val MAX_PAGE_LIMIT = 200
         const val MAX_SESSIONS = 50
         const val MAX_TITLE_LENGTH = 60
@@ -807,6 +887,6 @@ class ChatClient(
             "revision_conflict", "collaboration_disabled", "no_recipient", "collaboration_busy",
             "collaboration_limit", "run_not_found", "storage_failed", "model_not_configured", "reply_in_progress_or_not_latest", "explicit_retry_required",
             "reply_storage_failed", "model_reply_failed", "not_latest_message", "invalid_session",
-            "invalid_session_id", "session_not_found", "session_limit", "cannot_delete_default_session") + documentErrors
+            "invalid_search", "invalid_cursor", "invalid_session_id", "session_not_found", "session_limit", "cannot_delete_default_session") + documentErrors
     }
 }

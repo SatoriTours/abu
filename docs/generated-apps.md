@@ -18,6 +18,8 @@
 | `GET /api/app-drafts/{id}` | 200 Job |
 | `GET /api/app-drafts/{id}/progress` | 200 `text/event-stream`，事件只有 `data: {"phase":"queued\|waiting\|receiving\|validating\|ready\|failed\|cancelled\|interrupted"}` 加空行；仅 draft，先发当前阶段、变化才发、终态后关闭 |
 | `POST /api/app-drafts/{id}/cancel` | 空 body → 200 Job；排队／运行可取消，终态原样返回，迟到模型输出不能覆盖取消 |
+| `GET /api/app-drafts/{id}/repair` | 200 `{code,hint}`；读取可修复失败草稿的固定拒绝原因与修改提示 |
+| `POST /api/app-drafts/{id}/repair` | `{id}`（新的任务 ID）→ Job；用户显式要求修复失败草稿时调用，首次 201，同一来源与新 ID 重发返回 200 |
 | `GET /api/app-drafts/{id}/assets/{path}` | 200 原始资源，只能下载 ready 草稿；不签发草稿数据会话 |
 | `POST /api/app-drafts/{id}/publish` | `{hash,expectedVersion,expectedRevision}` → 200 `{appId,version,revision}`；首次发布传 0/0，更新须与该草稿的基版本及当前激活修订一致 |
 | `GET /api/generated-apps` | 200 `{apps:[{id,name,currentVersion,revision,versions:[1,...]}]}`，revision 是资源激活修订，不是数据修订 |
@@ -29,6 +31,24 @@
 | `PUT /api/generated-apps/{appId}/data` | `{mutationId,baseRevision,document}` → 200 新快照；只从原生可信确认流程调用 |
 
 Job 在 summary 字段之外返回 `request,baseVersion,error?,hash?,manifest?,proposal?,publishedVersion?`。kind 为 `draft/proposal`，状态为 `queued/running/ready/failed/cancelled/interrupted`。ready 草稿含 hash+manifest；ready 建议含 `proposal:{baseRevision,document}`。任务详细回执不返回角色系统说明、原始模型响应或令牌；旧文本任务列表不掺入生成任务。UI 聊天可保存 `botId + jobId` 链接，按 job 查询，不解析普通模型回复触发操作。
+
+### 失败反馈与显式修复
+
+草稿校验失败的 Job 继续返回 `status=failed`、`error=invalid_generated_output`，兼容现有客户端。原任务无资源清单，不能预览或发布。原生可读取 repair 的 `code` 并按下表显示中文反馈，`hint` 是服务端固定的英文修复提示。读取详情不会启动任务。
+
+| `code` | 可显示的反馈 |
+| --- | --- |
+| `invalid_generated_output_outer` | 返回内容无法解析为一个完整 JSON 对象。可精简需求或要求完整返回一个对象。 |
+| `invalid_generated_output_fields` | 需要且只允许 `index.html`、`app.css`、`app.js` 三个不同字段，值不能为 null。 |
+| `invalid_generated_output_file_type` | 三份资源都必须编码成 JSON 字符串。 |
+| `invalid_generated_output_file` | 需要非空 HTML、合法 UTF-8 字节、无 NUL；每份打包资源最多 64 KiB，JS 要预留包装空间。 |
+| `invalid_generated_output_assets` | HTML 需引用同包 CSS 和普通 JS 脚本，各一次。 |
+| `invalid_generated_output_save` | HTML 需有唯一的普通保存按钮 `<button type="button" id="abu-save">`。 |
+| `invalid_generated_output_script` | JS 作者标记后缺少实现，需提供初始化、渲染和构建保存文档的逻辑。 |
+| `invalid_generated_output_size`、`model_output_truncated`、`model_incomplete_output` | 返回超限或未完整结束。可缩小需求，保留最必要的交互后再生成。 |
+| `invalid_generated_output`、`model_invalid_response` | 无法使用本次返回。可要求重新生成完整的三资源 JSON 对象。旧版草稿沿用通用错误码。 |
+
+客户端接入时，在 repair 详情返回 200 的失败草稿上提供「修复生成结果（再次请求 AI）」。点击时创建一个新 ID 并 POST，继续跟踪返回的新 job；如果提交回执丢失，显式重发时复用该 ID。修复沿用原需求、应用、角色和基版本，仅附加固定校验反馈。POST 若复用了其他任务的 ID 则返回 409 `id_conflict`。GET 和 POST 对不支持修复的状态或建议任务返回 409 `draft_not_repairable`，跨账号或来源不存在返回 404。刷新原任务与观察进度只读，修复调用由用户发起，服务端不自动重试。失败产物及上游正文不会进入修复提示。原发布前置条件仍适用，激活版本已变化时可从当前版本显式新建修改。若需要改需求或修正已能安装但交互不正确的页面，沿用创建／更新表单，写明动作、实际结果和预期。当前安卓可用该表单手动提交，专用修复按钮与细类展示由客户端接入。
 
 草稿进度流与任务查询共用同一端口和同一账号/开发令牌鉴权，`Cache-Control: no-store`，事件不返回正文、百分比、任务/应用 ID 或令牌，也不代表生成效果。它是只读观察者：`GET` 永不启动、重发或取消生成，断连或离页不影响 worker；普通聊天和建议协议不变。首次连接发该任务的实际当前阶段，之后只在阶段变化时发一次，终态（`ready/failed/cancelled/interrupted`）发出后关闭；客户端可忽略极短中间阶段。`waiting` 是已运行但还没收到非空正文，`receiving` 只在真正收到首段非空正文后出现（非流式提供方或极快阶段可能被跳过），`validating` 是模型已交回完整回复、正在做严格校验，`ready` 只在结果正规落盘后出现。每个进程最多同时保持 32 条进度流，单条流最多约 3 分钟；超出或单流到期时直接关闭连接，客户端保留原有手动刷新，不循环重连。`proposal` 任务拒绝该端点（409 `progress_unavailable`），流池已满返回 503 `progress_unavailable`；两者都在开流前按普通 HTTP 错误返回，没有任务时 404 `generated_not_found`，存储损坏 503 `storage_unavailable`。生成只把阶段状态放在内存中，不持久化正文、不按 token 写盘，也不靠后台轮询或定时器扫库。
 
@@ -44,7 +64,7 @@ Manifest 为 `{schemaVersion:1,appId,version,hash,entry:"index.html",assets:[{pa
 
 历史终态不占用 300 个排队/运行席位。列表默认取最新 300 条摘要，页内依旧按创建顺序；满页时可用 `GET /api/app-drafts?before=<首条ID>` 显式读取更早页，短页/空页结束，不调用模型。原 GET 的字段形状不变；按 ID 详情及原提交的幂等重放不受分页影响。所有资源和保留记录仍受 **48 MiB 逻辑字节额度**（按旧快照等价编码，含未完成任务的终态预留）约束，15 个已发布应用、每应用 16 个版本及单文件大小限制不变。命中真实资源配额时拒绝超额写入，不自动删历史或提高额度。该额度不是 SQLite 索引、日志与备份的物理磁盘容量。
 
-旧 text worker 轮流处理两类队列；仅三文件草稿生成（新建或修改，kind=draft）允许最多 90 秒，聊天、普通后台文本与数据建议仍最多 45 秒。模型 HTTP 请求遵守调用截止时间；未指定时默认 45 秒。三文件草稿使用流式 Chat Completions 单次请求（请求形状在发送前确定，失败不转发第二次），使首包更早返回；对 docs/model-adapter.md 记录的 `https://magpie.home.jimxl.com/v1` + `group/deepseek-flash-4.1` 组合，仅三文件草稿流的请求体额外带顶层 `thinking:{"type":"disabled"}`（已实测首次 ready 的唯一差异）；聊天、普通文本、建议以及其他服务或模型请求字节不变。累计回复以 768 KiB 为界，仍走同一严格解析与三文件校验，未正常结束、上游截断或超限都不会 ready。草稿流失败时另写一行服务端日志，只含失败类别、是否已见 HTTP 响应头与首段正文及对应毫秒数（`headers=none|seen@ms`、`first_text=none|seen@ms`、`frames=true|false`、`aux=true|false`、`total_ms`）。`frames` 表示是否读到至少一个完整 SSE 数据帧（注释或 keep-alive 行不算帧），`aux` 表示有完整帧但不含任何回复正文（例如只有 role、usage 或空 delta）；两者只用来区分“已出流但没有正文”与“连帧都没读到”，仍不能据此断定上游内因，不含提示、任务/应用 ID、地址、模型名、令牌、响应头值或正文；只含空白字符的 delta 不记为首段正文（与最终空回复判定一致），空白本身仍照常进入内容与回调；该日志只描述 Go 适配器看到的 HTTP 阶段，不能推断上游内因。草稿输出可以是裸 JSON 对象，也可以整段只由一个 Markdown json 围栏包裹（开头行为 ````json```、结尾为独占一行的 ````````，围栏内外只允许 JSON 空白，即空格、TAB、CR、LF，其他 Unicode 空白（如 U+00A0）一律拒绝，JSON 字符串内部的合法字符不受此限）；只剥除这一层，不改动任何文件内容，不从散文或多块中提取，也不修复截断或破损 JSON。草稿校验不通过时另写一行 `generated draft output rejected reason=size|outer|fields|file_type|file`，同样只含固定类别，不含正文、键名或提示；语法或外层问题（缺括号、坏 JSON、尾随文字、非对象）归 `outer`，只有合法 JSON 对象的键集合/重复/缺键/额外才归 `fields`，类型不符归 `file_type`，文件约束归 `file`。流中第一个非空终止原因即为结论：带终止原因的帧可以携带最后的正文，其后任何新增正文或第二个终止原因都是非法响应（`model_invalid_response`），只允许 usage-only 块、注释/空帧与 `[DONE]`；聊天流共用同一解析规则。聊天、普通后台文本与数据建议仍为非流式。更早取消或截止优先，超时不自动重发；角色说明和建议的输入数据在提交时冻结。运行中断重启转 interrupted，不重发模型；从未发出的 queued 工作可正常开跑。生成模型输出必须完整 JSON，超限或无效只记录通用错误，不截断代码后置 ready。失败原因写在 job 的 `error`：`model_timeout`（本地期限到）、`model_http_<状态码>`（上游返回非 2xx）、`model_connection_failed`（连接或读取中断）、`model_output_truncated`（上游 finish_reason=length）、`model_incomplete_output`（其他不完整回执，如工具调用或空内容）、`model_invalid_response`（JSON、编码或大小不可用）、`model_failed`（未分类）；只含类别与 HTTP 状态码，不含提示、回复、地址或供应商正文，仍不自动重试。一个空间只允许一个服务进程。
+旧 text worker 轮流处理两类队列；仅三文件草稿生成（新建或修改，kind=draft）允许最多 90 秒，聊天、普通后台文本与数据建议仍最多 45 秒。模型 HTTP 请求遵守调用截止时间；未指定时默认 45 秒。三文件草稿使用流式 Chat Completions 单次请求（请求形状在发送前确定，失败不转发第二次），使首包更早返回；对 docs/model-adapter.md 记录的 `https://magpie.home.jimxl.com/v1` + `group/deepseek-flash-4.1` 组合，仅三文件草稿流的请求体额外带顶层 `thinking:{"type":"disabled"}`（已实测首次 ready 的唯一差异）；聊天、普通文本、建议以及其他服务或模型请求字节不变。累计回复以 768 KiB 为界，仍走同一严格解析与三文件校验，未正常结束、上游截断或超限都不会 ready。草稿流失败时另写一行服务端日志，只含失败类别、是否已见 HTTP 响应头与首段正文及对应毫秒数（`headers=none|seen@ms`、`first_text=none|seen@ms`、`frames=true|false`、`aux=true|false`、`total_ms`）。`frames` 表示是否读到至少一个完整 SSE 数据帧（注释或 keep-alive 行不算帧），`aux` 表示有完整帧但不含任何回复正文（例如只有 role、usage 或空 delta）；两者只用来区分“已出流但没有正文”与“连帧都没读到”，仍不能据此断定上游内因，不含提示、任务/应用 ID、地址、模型名、令牌、响应头值或正文；只含空白字符的 delta 不记为首段正文（与最终空回复判定一致），空白本身仍照常进入内容与回调；该日志只描述 Go 适配器看到的 HTTP 阶段，不能推断上游内因。草稿输出可以是裸 JSON 对象，也可以整段只由一个 Markdown json 围栏包裹（开头行为 ````json```、结尾为独占一行的 ````````，围栏内外只允许 JSON 空白，即空格、TAB、CR、LF，其他 Unicode 空白（如 U+00A0）一律拒绝，JSON 字符串内部的合法字符不受此限）；只剥除这一层，不改动任何文件内容，不从散文或多块中提取，也不修复截断或破损 JSON。草稿校验不通过时另写一行 `generated draft output rejected reason=size|outer|fields|file_type|file|assets|save|script`，同样只含固定类别，不含正文、键名或提示；语法或外层问题（缺括号、坏 JSON、尾随文字、非对象）归 `outer`，只有合法 JSON 对象的键集合/重复/缺键/额外才归 `fields`，类型不符归 `file_type`，文件约束归 `file`。流中第一个非空终止原因即为结论：带终止原因的帧可以携带最后的正文，其后任何新增正文或第二个终止原因都是非法响应（`model_invalid_response`），只允许 usage-only 块、注释/空帧与 `[DONE]`；聊天流共用同一解析规则。聊天、普通后台文本与数据建议仍为非流式。更早取消或截止优先，超时不自动重发；角色说明和建议的输入数据在提交时冻结。运行中断重启转 interrupted，不重发模型；从未发出的 queued 工作可正常开跑。生成模型输出必须完整 JSON，超限或无效只记录通用错误，不截断代码后置 ready。失败原因写在 job 的 `error`：`model_timeout`（本地期限到）、`model_http_<状态码>`（上游返回非 2xx）、`model_connection_failed`（连接或读取中断）、`model_output_truncated`（上游 finish_reason=length）、`model_incomplete_output`（其他不完整回执，如工具调用或空内容）、`model_invalid_response`（JSON、编码或大小不可用）、`model_failed`（未分类）；只含类别与 HTTP 状态码，不含提示、回复、地址或供应商正文，仍不自动重试。一个空间只允许一个服务进程。
 
 通用错误 `{"error":"..."}`：400 `invalid_generated_request`；401 `unauthorized/invalid_app_token`；403 `app_scope_mismatch`；404 `generated_not_found/bot_not_found`；409 `id_conflict/revision_conflict/mutation_conflict/version_conflict/draft_not_ready/draft_hash_conflict/publication_conflict/generated_job_limit/generated_app_limit/version_limit/generated_storage_limit/progress_unavailable`；413 `body_too_large`；503 `generation_unavailable/storage_unavailable/progress_unavailable`。损坏生成文件不会被覆盖，不阻断旧聊天、任务及内置应用。
 
@@ -68,15 +88,22 @@ Manifest 为 `{schemaVersion:1,appId,version,hash,entry:"index.html",assets:[{pa
 
 原生确认状态绑定当前页面，不信网页自报身份。原生决定页面来源、绑定应用和会话代次；固定消息格式 `["read"]` 或 `["propose",revision,document]`，有限大小/速率，不能选择 app、命令、路径或自带确认布尔值。`reviewModelProposal(page,jobId)` 在当前身份下重取 job 并验证归属和修订。原生应展示 app、旧文档与新文档，调用 `confirm(page,ticket)` / `dismiss(page,ticket)`；票据一次性、最多一个且 60 秒过期，换页、换身份或修订变更即失效。下一条页面消息或原生提议会清掉过期票据，合法新提议可直接换票，无需定时器。确认后先保存原 mutationId/baseRevision/document；每次发送前锁定重试，只有收到响应并持久化确认态才解除。取消、网络异常或确认态落盘失败均不报成功；必须显式 `refresh(page)` 成功后才能 `retry(page)`，不会后台排队；冲突保留正文，原生可审阅后 `discardPending(page)` 并新建变更。不允许重放旧票据。
 
-### 作者格式 abu-page v1（当前生成使用）
+### 作者格式 abu-page v2（当前生成使用）
 
-模型在 `app.js` 第一行写 `// abu-page v1`，正文只定义三个函数：`init()`（绑定普通 UI 动作，DOM 可用后由宿主执行一次）、`render(state)`（只展示 `state.document/mode/theme/error`）、`buildDocument(state)`（纯函数，从当前输入返回替换 document 或 false）。宿主在打包时把该行替换为固定的 SDK 前缀和 DOM-ready 包装：页面就绪后只启动一次，把最新状态接给 render，并把唯一普通按钮 `<button type="button" id="abu-save">` 的点击经既有 bindSave 交给 buildDocument 与 propose。页面不写握手、监听、端口或对话框，不自行确认或声称写成功；无效输入用页面内提示，不用表单提交。打包后的最终字节计入 64 KiB、参与哈希和预览/激活；V2 上下文只剥除这段固定包装并还原标记，业务正文不变。
+模型在 `app.js` 第一行写 `// abu-page v2`，定义三个入口及需要的业务辅助函数。提示要求输出完整的单行三文件 JSON，整包建议约 4,000 字符。HTML 属性和 JS 字符串优先用单引号，外层仍遵守 JSON 转义，作者标记后的换行写作 `\n`。优先精简样式及重复逻辑，保留所需交互和数据契约。宿主在 DOM 就绪后运行 `init()` 一次，后续用最新宿主状态调用 `render(state)`。校验器检查作者标记后的正文以及 HTML 的本地资源引用和保存按钮。校验器不执行生成脚本，交互仍需预览及安装后验证。
 
-旧的 `// abu-sdk v1/v2` 资源、raw 草稿和已发布版本字节不变，继续按原协议工作；新生成任务使用 abu-page v1。模型看到的系统提示不再包含 WebMessagePort、旧标记或原始 read/propose 协议说明。
+上游报告 `finish_reason=length` 时，显式修复从原需求及已有基版本重新生成更紧凑的完整包，给三个字符串和最终闭合括号留空间。约 4,000 字符是写作目标，流式适配器的累计正文上限仍为 768 KiB，整段 SSE 响应上限为 4 MiB，单份打包资源上限为 64 KiB。流式请求沿用上游配置的 token 预算。
+
+- 在 `init()` 给新增、编辑、打卡、筛选等普通操作绑定事件，操作后立刻重绘。这样的监听器属于页面业务。用页面内文字提示无效输入，保存交给原生对比确认。
+- 分开保留宿主文档和本页暂存。明细、汇总和 `buildDocument(state)` 使用同一份合并后数据；保存输出是包含所有暂存变更及原有未改字段的完整 JSON 对象。无效或无变更返回 false。包装为唯一的 `#abu-save` 绑定保存事件，构建函数不提交、不清理暂存。
+- 取消、冲突、离线、确认途中及错误状态保留暂存。仅在无错误、无 `localDraft` 的新版 online 确认快照中逐项核对暂存效果，清理已落入快照的项。同项冲突由用户审阅，禁止静默覆盖或自动重提。稳定记录 ID 或业务键保证已保存记录重开后只出现一次。修改界面应读取原有数据结构。
+- `localDraft` 沿用现有页面端 ABI，由新版包装传给 render；为真时包装不会发出保存提议。原生仍负责未确认写入、冲突处理和票据失效。打包后的最终字节计入 64 KiB，参与哈希和预览/激活。修改时上下文剥除固定包装并还原对应作者标记，业务正文逐字节保留。
+
+旧 `// abu-page v1`、`// abu-sdk v1/v2` 及无标记资源继续支持现有打包方式和已发布字节。生成任务要求使用新版作者格式，对旧格式仍提供原协议兼容。
 
 ### 可选页面 helper（abu-sdk v1/v2）
 
-模型可以在 `app.js` 第一行写固定标识 `// abu-sdk v2`（当前默认）或旧标识 `// abu-sdk v1`，用助手代替每次重写握手和保存样板；选择按最长精确标记匹配，v2 在 v1 助手之外只追加一个保存绑定函数，v1 打包字节、旧哈希和旧资源保持不变。该标识必须独占第一行（允许行尾 `\r`）；草稿通过严格三文件解析后、判定大小与生成清单前，这一行被替换为固定的可审计 helper，其后每个字节原样保留。没有标识的草稿字节不变，旧资源包、旧哈希和验证合同都不变；打包不解析、不重写业务代码，也不会在请求模型时注入。
+兼容资源可以在 `app.js` 第一行使用 `// abu-sdk v2` 或 `// abu-sdk v1`。v2 在 v1 助手之外追加一个保存绑定函数。该标识必须独占第一行（允许行尾 `\r`）；严格解析三文件后、判定大小与生成清单前，该行替换为固定 helper，其后每个字节原样保留。没有标识的草稿保持原字节。
 
 - 大小上限、清单摘要、预览下载和发布激活都按打包后的最终字节计算；helper 计入 `app.js` 的 65536 字节上限。模型再次修改同一应用时，上下文里的 `app.js` 是标识行加它自己的业务代码，不重复包含 helper。
 - helper 只实现本页 ABI，不增加原生能力、不包含业务或界面模板：加载即监听 `message`，只接受首个 `abu-generated-v1` 端口，`port.start()` 后发送一次 `["read"]`；收到 JSON 状态后规范化并回调页面。
@@ -105,7 +132,26 @@ Manifest 为 `{schemaVersion:1,appId,version,hash,entry:"index.html",assets:[{pa
 - 资源通过校验或已就绪不等于每项业务功能通过。常规 WebView 防护不等于 OS 级绝对断网。
 - 断网冷启动时，曾验证过的家庭登录可从恢复页选“打开本机小程序”，继续编辑该身份已缓存的安装版本。该入口没有联网业务操作；回恢复页、联网后重试登录验证，再选择是否同步。明确失效的会话不展示缓存。
 
+## 费用记录与习惯打卡隔离验收
+
+2026-12-27 使用隔离合成账号，在 Go 服务和断网隔离的 Chromium 中验收真实模型产物。Chromium 使用测试宿主模拟页面消息端口与确认状态。本轮未在 Android 真机上执行。
+
+| 轮次 | 费用记录 | 习惯打卡 |
+| --- | --- | --- |
+| 第一轮 | 首次生成用时 16.52 秒，因 JSON 外层校验失败，修复详情为 `invalid_generated_output_outer`。一次显式修复用时 32.82 秒，因上游截断以 `model_output_truncated` 失败。两次均无可发布结果。 | 一次生成通过，用时 34.48 秒，发布 V1。 |
+| 更新提示后 | 沿用原需求，一次生成通过，用时 15.56 秒，发布 V1。 | 沿用原需求，一次生成通过，用时 15.97 秒，发布 V1。 |
+
+两轮共使用 **5 / 6 次**累计真实模型调用预算，5 次调用有 3 个草稿就绪。更新提示后的两个样本均一次通过，样本结果不能外推为任意小程序的生成成功率。
+
+第二轮两款应用均完成三文件预览、确认发布和数据写入。发布前的应用会话请求返回 404，另一合成账号查询不到草稿、目录条目或应用会话。相同写入重发返回原回执，写入标识冲突或数据修订过期返回 409。停用模型配置并重启 Go 服务后，旧令牌返回 401，新会话读到原文档及字节一致的 V1 脚本，两款应用均成功写入修订 2。
+
+断网隔离的 Chromium 验证了两款页面的握手、预览禁止保存、在线录入和提出保存。无效输入被阻止或得到页内提示。模拟取消确认后暂存保留，能够再次提出同一变更。模拟确认回执后暂存清理，再点保存不会重复提议。本轮确认发布由验收流程通过 Go 接口完成，Android 预览、原生确认和 WebView 交互仍待目标版本实机验收。
+
+脱敏证据位于本机 `~/.local/state/agent-artifacts/abu/2026-12-27-miniapps-real-model/` 下的 `summary.json` 和 `summary-round2.json`。
+
 ## 本轮真实验收
+
+以下是阅读记录 V3 的历史 Android 真机验收。
 
 **当前可用：Reading Log Final V3。** 登录原账号，在「小程序」打开该工具。填写书名、日期和页数，每条点 **Add row**；明细、当日合计与书名汇总随暂存行更新。点 **save** 核对原生前后对比，再确认写入。取消不改后台数据，仍可在本页继续编辑；未确认的暂存不等于已持久化。
 

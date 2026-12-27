@@ -11,8 +11,7 @@ proc readDocumentFile*(path:string):tuple[name,raw,code:string] =
   if not documentName(name): return ("","","invalid_document_name")
   let dot = name.rfind('.')
   case (if dot < 0: "" else: name[dot..^1].toLowerAscii)
-  of ".pdf": return ("","","pdf_extraction_unavailable")
-  of ".txt",".md",".markdown",".csv",".docx": discard
+  of ".txt",".md",".markdown",".csv",".docx",".pdf": discard
   else: return ("","","unsupported_document_format")
   var raw = newString(maxDocumentFile)
   let n = abuReadDocument(path.cstring,addr raw[0],maxDocumentFile.cint)

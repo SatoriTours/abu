@@ -1,6 +1,7 @@
 ## Short-lived, account-scoped tools. No service document goes into the vault.
 import std/[json,strutils,unicode,times]
-import ./[protocol,services,transport]
+import ./[protocol,services,transport,task_receipt]
+export task_receipt
 export services
 
 proc viewFor*(op:Operation):Operation =
@@ -33,9 +34,16 @@ proc backDesk*(m:var Model) =
   m.panel=home
   m.selected=""
 
-proc perform*(m:var Model,op:Operation,id="",body:JsonNode=nil,cursor="") =
+proc perform*(m:var Model,op:Operation,id="",body:JsonNode=nil,cursor="",receiptRetry=false,receiptCheck=false,planOrigin="") =
   if m.phase!=idle or not m.bound or m.checkFrom!=idle: return
   if m.panel notin {servicesPanel,serviceMenu}: m.newDesk()
+  let journal=op==taskAdd and body.opt("sessionId")!=""
+  if journal:
+    try: m.saveReceipt(body,receiptRetry)
+    except CatchableError:
+      m.note="无法保存提交记录，或此会话已有待确认任务。请返回任务中心核对"
+      return
+  m.desk.receiptCheck=receiptCheck or journal
   let view=viewFor(op)
   m.panel=servicesPanel
   m.desk.op=op
@@ -56,6 +64,9 @@ proc perform*(m:var Model,op:Operation,id="",body:JsonNode=nil,cursor="") =
     m.desk.taskSession=body.opt("sessionId")
     m.desk.scoped=m.desk.taskSession!=""
   if op in {planAdd,reminderDraft}: m.desk.scoped=true
+  if op in {planAdd,reminderDraft}:m.desk.planSession=m.scope.session
+  elif op==planRead and planOrigin!="":m.desk.planSession=planOrigin
+  elif op in {planList,planHistory}:m.desk.planSession=""
   inc m.epoch
   m.phase=business
   var scope=m.scope
@@ -63,9 +74,26 @@ proc perform*(m:var Model,op:Operation,id="",body:JsonNode=nil,cursor="") =
   if op in {taskRead,taskCancel}:
     scoped=m.desk.taskSession!=""
     if scoped:scope.session=m.desk.taskSession
+  if op in {planRead,planPause,planDelete} and m.desk.planSession!="":
+    scope.session=m.desk.planSession
+    scoped=true
   submit Job(phase:business,epoch:m.epoch,scope:scope,server:m.server,username:m.username,
     token:m.token,binding:m.binding,body:(if body==nil:"" else: $body),op:op,before:id,cursor:cursor,
     scoped:scoped,control:(if op==webScreen:m.desk.control else:""))
+
+proc recoverTask*(m:var Model,pending:TaskReceipt,retry=false) =
+  if m.phase!=idle or not m.bound: return
+  try: require(pending.id != "" and m.readReceipt() == pending)
+  except CatchableError:
+    m.note="待确认记录已变化，请重新核对"
+    return
+  if m.panel notin {servicesPanel,serviceMenu}:m.newDesk()
+  m.desk.taskSession=m.scope.session
+  if retry:
+    m.perform(taskAdd,pending.id,%*{"botId":m.scope.bot,"sessionId":m.scope.session,
+      "id":pending.id,"content":pending.content},receiptRetry=true)
+  else:
+    m.perform(taskRead,pending.id,receiptCheck=true)
 
 proc selectIdentity*(m:var Model,row:JsonNode) =
   let id=row.field("id")
@@ -83,7 +111,8 @@ proc selectIdentity*(m:var Model,row:JsonNode) =
 proc refreshTool*(m:var Model) =
   let d=m.desk
   case d.view
-  of taskRead,planRead,mailRead: m.perform(d.view,d.id)
+  of taskRead: m.perform(taskRead,d.id,receiptCheck=d.receiptCheck)
+  of planRead,mailRead: m.perform(d.view,d.id)
   of webTasks: m.perform(webTasks,d.identity)
   of noOp: m.newDesk()
   else: m.perform(d.view)
@@ -94,8 +123,10 @@ proc draftPlan*(m:var Model,kind:string) =
   m.desk.kind=kind
   m.desk.text=""
   m.desk.zone="Asia/Shanghai"
-  m.desk.frequency="once"
-  m.desk.clock=(now().utc+initDuration(hours=1)).format("yyyy-MM-dd'T'HH:mm:ss'Z'")
+  m.desk.target=""
+  m.desk.frequency=if kind=="web_monitor":"daily" else:"once"
+  m.desk.clock=if kind=="web_monitor":"09:00"
+    else:(now().utc+initDuration(hours=1)).format("yyyy-MM-dd'T'HH:mm:ss'Z'")
   m.desk.day="1"
 
 proc openReminder*(m:var Model,row:Message) =
@@ -103,15 +134,23 @@ proc openReminder*(m:var Model,row:Message) =
   m.newDesk()
   m.desk.planId=row.reminder
   m.desk.messageId=row.id
-  m.perform(planRead,row.reminder)
+  m.perform(planRead,row.reminder,planOrigin=m.scope.session)
 
 proc planBody*(m:Model):JsonNode =
   let d=m.desk
-  require(validId(d.planId) and d.kind in ["reminder","ai_task"] and d.text.runeLen in 1..4000 and not d.text.isSpace)
+  require(validId(d.planId) and d.kind in ["reminder","ai_task","web_monitor"] and d.text.runeLen in 1..4000 and not d.text.isSpace)
   require(d.zone.len in 1..128 and d.zone!="Local" and ".." notin d.zone)
   result = %*{"botId":m.scope.bot,"sessionId":m.scope.session,"id":d.planId,
     "content":d.text,"kind":d.kind,"frequency":d.frequency,"timeZone":d.zone}
-  if d.frequency=="weekly":
+  if d.kind=="web_monitor":
+    require(d.text.runeLen<=webMonitorContentLimit and d.frequency=="daily" and lookupUrl(d.target) and d.target.len<=2048 and
+      d.clock.len==5 and d.clock[2]==':' and d.clock[0..1].allCharsInSet(Digits) and
+      d.clock[3..4].allCharsInSet(Digits) and parseInt(d.clock[0..1]) in 0..23 and
+      parseInt(d.clock[3..4]) in 0..59)
+    result["localTime"] = %d.clock
+    result["targetUrl"] = %d.target
+    result["confirmed"] = %true
+  elif d.frequency=="weekly":
     let day=parseInt(d.day)
     require(day in 1..7)
     require(d.clock.len==5 and d.clock[2]==':' and parseInt(d.clock[0..1]) in 0..23 and parseInt(d.clock[3..4]) in 0..59)
@@ -127,6 +166,10 @@ proc serviceResult*(m:var Model,u:Update) =
   let op=m.desk.op
   let id=m.desk.id
   if u.status!=200:
+    if m.desk.receiptCheck:
+      m.desk.failed=true
+      m.note="未取得可核实回执，原 ID 和正文仍保留。可查证或手动按原 ID 重试"
+      return
     if op==webStatus and u.status==503:
       m.desk=Desk(view:webStatus,data: %*{"enabled":false,"identities":[]})
       m.note="受控浏览器未配置或暂不可用"
@@ -191,9 +234,20 @@ proc serviceResult*(m:var Model,u:Update) =
     m.desk.source=""
     m.desk.target=""
     m.perform(teamRead)
+  of taskRead,taskAdd:
+    m.desk.data=doc
+    if m.desk.receiptCheck:
+      try:
+        m.confirmReceipt(doc["task"])
+        m.desk.receiptCheck=false
+        m.note="已核实任务回执"
+      except CatchableError:
+        m.desk.failed=true
+        m.desk.data=nil
+        m.note="任务回执或本机记录未通过核对，未自动重发"
   of planDelete: m.perform(planList)
   of planRead,planAdd,planPause:
-    m.desk.taskSession=doc["plan"].opt("sessionId")
+    m.desk.planSession=doc["plan"].opt("sessionId")
     m.desk.messageId=""
     m.desk.data=doc
   of reminderDraft:
@@ -249,8 +303,9 @@ proc serviceResult*(m:var Model,u:Update) =
     m.perform(webTasks,m.desk.identity)
   else: m.desk.data=doc
 
-proc prepareAction*(m:var Model,op:Operation,id:string,body:JsonNode,prompt:string) =
+proc prepareAction*(m:var Model,op:Operation,id:string,body:JsonNode,prompt:string,receiptRetry=false) =
   if m.phase!=idle or m.panel!=servicesPanel or m.desk.form==confirmForm: return
+  m.desk.confirmReceiptRetry=receiptRetry
   m.desk.confirm=op
   m.desk.key=id
   m.desk.payload=body
@@ -267,6 +322,7 @@ proc previous*(m:var Model) =
   if m.desk.form==confirmForm:
     m.desk.form=m.desk.prior
     m.desk.payload=nil
+    m.desk.confirmReceiptRetry=false
     m.desk.code=""
     return
   if m.desk.form!=overview:

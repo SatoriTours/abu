@@ -3,11 +3,13 @@ import os
 from pathlib import Path
 import subprocess as sp
 import sys
+import tempfile
 import threading
 import time
 from http.server import ThreadingHTTPServer
 from urllib.parse import urlsplit
 import fixture
+from gtk_window import Viewport
 
 checks = 0
 
@@ -59,16 +61,27 @@ def login(user):
     wait(lambda:(user,"abu","default") in fixture.pages)
 
 
+def tap(label):
+    window=xd("getwindowfocus")
+    pid=int(xd("getwindowpid",window))
+    click(*probe.find(pid,"button",label))
+
+
 def send(user,value):
-    click(1047,706)
+    def enabled():
+        pid=int(xd("getwindowpid",xd("getwindowfocus")))
+        return any(row[9]=="1" for row in probe.controls(pid,"button","发送"))
+    wait(enabled)
+    tap("发送")
     wait(lambda:any(item.get("content")==value for item in fixture.pages[user,"abu","default"]))
     time.sleep(.6)
 
 
-with ThreadingHTTPServer(("127.0.0.1",0),Api) as server:
+with tempfile.TemporaryDirectory(prefix="abu-gtk-system-") as directory, ThreadingHTTPServer(("127.0.0.1",0),Api) as server:
     t=threading.Thread(target=server.serve_forever,daemon=True)
     t.start()
-    app=sp.Popen([sys.argv[1]])
+    probe=Viewport(directory)
+    app=sp.Popen([sys.argv[1]],env=dict(os.environ,**probe.env))
     bus=None
     try:
         wait(lambda:len(windows())==1)
@@ -86,21 +99,21 @@ with ThreadingHTTPServer(("127.0.0.1",0),Api) as server:
         login("second")
         field(515,633,"beta")
         send("second","beta")
-        click(237,660)
-        click(387,453)
+        tap("设置")
+        tap("退出本窗口")
         wait(lambda:windows()==[main])
         xd("windowfocus",main)
         send("family","alpha")
         print("two independent windows, no credentials on argv, distinct drafts OK",flush=True)
-        click(237,660)
-        click(387,407)
+        tap("设置")
+        tap("隐藏到托盘")
         assert main in windows() and checks==0
         print("absent tray preserved window; alerts initially off OK",flush=True)
         bus=sp.Popen([sys.argv[2]],stdout=sp.PIPE,text=True)
         time.sleep(.5)
-        click(387,361)
+        tap("开启任务通知")
         wait(lambda:checks==1)
-        click(387,407)
+        tap("隐藏到托盘")
         wait(lambda:not windows())
         assert bus.poll() is None
         peer=bus.stdout.readline().strip().split()[1]
@@ -114,7 +127,7 @@ with ThreadingHTTPServer(("127.0.0.1",0),Api) as server:
                 "--method","org.kde.StatusNotifierItem.Activate","1","1"],check=True,timeout=4)
         wait(lambda:main in windows())
         xd("windowfocus",main)
-        click(387,361)
+        tap("关闭任务通知")
         time.sleep(.6)
         menu("Event","2","clicked","<0>","0")
         wait(lambda:not windows())
@@ -123,7 +136,7 @@ with ThreadingHTTPServer(("127.0.0.1",0),Api) as server:
         wait(lambda:main in windows())
         assert out==["private notice","closed"],out
         xd("windowfocus",main)
-        click(387,453)
+        tap("退出本窗口")
         assert app.wait(4)==0
         print("SNI hide, activation, watcher loss recovery, one generic notification, close and exit OK")
     finally:

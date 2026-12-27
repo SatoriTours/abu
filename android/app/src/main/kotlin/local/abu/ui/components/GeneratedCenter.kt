@@ -24,6 +24,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.currentStateAsState
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import local.abu.R
 import local.abu.data.Bot
@@ -603,6 +604,15 @@ private fun JobDetail(state: GeneratedUiState, id: String, bots: List<Bot>, scop
     val foreground = lifecycleState.isAtLeast(Lifecycle.State.STARTED)
     val isDraft = summary?.kind == "draft"
 
+    val repairScope = rememberCoroutineScope()
+    val review = state.repairReview?.takeIf { it.source.summary.id == id }
+    var confirmRepair by remember(state, id) { mutableStateOf<GeneratedRepairReview?>(null) }
+    var readingRepair by remember(state, id) { mutableStateOf(false) }
+    var repairRead by remember(state, id) { mutableStateOf<Job?>(null) }
+    LaunchedEffect(lifecycleState) {
+        if (lifecycleState != Lifecycle.State.RESUMED) confirmRepair = null
+    }
+
     // Keyed only on identity (state), job id, foreground visibility, and draft kind so manual
     // refreshes or recompositions never cause repeated /progress subscriptions.
     LaunchedEffect(state, id, foreground, isDraft) {
@@ -656,6 +666,49 @@ private fun JobDetail(state: GeneratedUiState, id: String, bots: List<Bot>, scop
             }
         }
     }
+    if (job?.summary?.kind == "draft" && job.summary.status == "failed") {
+        if (review == null) {
+            if (readingRepair) {
+                TextButton(onClick = { repairRead?.cancel(); readingRepair = false }) { Text("取消读取原因") }
+            } else {
+                OutlinedButton(enabled = !state.busy, onClick = {
+                    readingRepair = true
+                    repairRead = repairScope.launch {
+                        try { state.inspectRepair(id) } finally { readingRepair = false }
+                    }
+                }) { Text("查看失败原因") }
+            }
+        } else {
+            GeneratedCard {
+                Text(describeRepairReason(review.reason), style = MaterialTheme.typography.bodyMedium)
+                if (review.retryId != null) Text("上次提交尚未确认。重试会使用原编号。")
+                Button(
+                    enabled = !state.busy && (review.retryId != null || state.modelConfigured != false) &&
+                        lifecycleState == Lifecycle.State.RESUMED,
+                    onClick = { confirmRepair = review },
+                ) {
+                    Text(if (review.retryId == null) "修复生成结果（再次请求 AI）" else "重试原修复任务")
+                }
+                TextButton(enabled = !state.busy, onClick = { state.dismissRepair(review) }) { Text("关闭原因") }
+            }
+        }
+    }
+    confirmRepair?.takeIf { it === review }?.let { confirmation ->
+        AlertDialog(
+            onDismissRequest = { confirmRepair = null },
+            title = { Text(if (confirmation.retryId == null) "确认请求 AI 修复？" else "确认重试原修复？") },
+            text = {
+                Text("沿用原需求、角色和基版本。此次操作可能产生模型费用，修复结果仍需预览确认。")
+            },
+            confirmButton = {
+                TextButton(enabled = !state.busy && lifecycleState == Lifecycle.State.RESUMED, onClick = {
+                    confirmRepair = null
+                    scope.launch { state.confirmRepair(confirmation) }
+                }) { Text(if (confirmation.retryId == null) "确认修复" else "确认重试") }
+            },
+            dismissButton = { TextButton(onClick = { confirmRepair = null }) { Text("取消") } },
+        )
+    }
     FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
         OutlinedButton(onClick = { scope.launch { state.seeJob(id) } }, enabled = !state.busy) { Text("刷新原任务") }
         if (summary?.status in listOf("queued", "running")) {
@@ -674,7 +727,7 @@ private fun JobDetail(state: GeneratedUiState, id: String, bots: List<Bot>, scop
         }
         if (job != null && summary?.status in listOf("failed", "cancelled", "interrupted")) {
             TextButton(onClick = { state.redo(job) }, enabled = !state.busy && state.generation.pending == null) {
-                Text("用原需求新建任务（再次请求 AI）")
+                Text("编辑原需求并新建任务")
             }
         }
     }

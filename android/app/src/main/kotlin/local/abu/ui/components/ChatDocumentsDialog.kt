@@ -41,7 +41,9 @@ internal data class DocumentLocation(val source: DocumentSource, val botId: Stri
 private data class DocumentRead(
     val scope: DocumentScope, val id: String, val offset: Int = 0, val highlight: Int? = null,
 )
-private data class DocumentUse(val document: DocumentInfo, val mode: DocumentMode, val content: String)
+private data class DocumentUse(
+    val documents: List<DocumentInfo>, val mode: DocumentMode, val content: String, val legacy: Boolean = false,
+)
 private data class DocumentReview(val use: DocumentUse, val route: FrozenRouteTarget)
 private class SearchRequest(val scope: DocumentScope, val query: String, val document: DocumentInfo?)
 private sealed interface DocumentWrite {
@@ -51,8 +53,20 @@ private sealed interface DocumentWrite {
 }
 
 private val DocumentScope.label get() = if (this == DocumentScope.Library) "个人知识库" else "当前对话临时"
-private val DocumentMode.label get() = if (this == DocumentMode.Ask) "关键词问答" else "全文总结"
-private const val SUMMARY_QUESTION = "请总结这篇文档的全文。"
+private val DocumentMode.label get() = when (this) {
+    DocumentMode.Ask -> "关键词问答"
+    DocumentMode.Summarize -> "全文总结"
+    DocumentMode.Compare -> "全文比较"
+}
+private const val SUMMARY_QUESTION = "请总结所选文档的全文。"
+private const val COMPARE_QUESTION = "请比较所选文档全文的共同点、差异和依据。"
+private const val MATERIAL_COST = "大材料可能超出所选模型的上下文限制。确认后会调用模型，输入越长可能需要更多费用。"
+
+internal fun <T> moveDocument(items: List<T>, index: Int, direction: Int): List<T> =
+    items.toMutableList().apply {
+        val target = index + direction
+        if (index in indices && target in indices) add(target, removeAt(index))
+    }
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -78,8 +92,10 @@ internal fun ChatDocumentsDialog(
     val gate = remember { DocumentPreviewGate<DocumentReview>() }
     var previewJob by remember { mutableStateOf<Job?>(null) }
     var activeRequest by remember { mutableStateOf<DocumentPreviewGate.Request<DocumentReview>?>(null) }
-    var review by remember { mutableStateOf<Pair<DocumentPreviewGate.Request<DocumentReview>, DocumentPreview>?>(null) }
+    var review by remember { mutableStateOf<Pair<DocumentPreviewGate.Request<DocumentReview>, GroupedDocumentPreview>?>(null) }
     var preparing by remember { mutableStateOf(false) }
+    var reviewedIds by remember { mutableStateOf(emptySet<String>()) }
+    var selectedDocuments by remember { mutableStateOf(emptyList<DocumentInfo>()) }
     var error by remember { mutableStateOf<String?>(null) }
     var notice by remember { mutableStateOf<String?>(null) }
 
@@ -110,6 +126,7 @@ internal fun ChatDocumentsDialog(
         previewJob?.cancel()
         previewJob = null
         review = null
+        reviewedIds = emptySet()
         preparing = false
     }
 
@@ -209,6 +226,7 @@ internal fun ChatDocumentsDialog(
                 write = null
                 notice = message
                 if (operation is DocumentWrite.Copy) area = DocumentScope.Library
+                if (operation is DocumentWrite.Delete) selectedDocuments = selectedDocuments.filterNot { it.id == operation.document.id }
                 read = null
                 use = null
                 search = null
@@ -232,7 +250,9 @@ internal fun ChatDocumentsDialog(
     }
 
     fun requestPreview(input: DocumentUse) {
-        if (preparing || !canInteract() || !canSend() || use != input) return
+        if (preparing || !canInteract() || !canSend() || use != input ||
+            (input.mode == DocumentMode.Compare && input.documents.size < 2)
+        ) return
         invalidatePreview()
         preparing = true
         error = null
@@ -243,8 +263,14 @@ internal fun ChatDocumentsDialog(
                 if (!canInteract() || use != input) return@launch
                 val request = gate.begin(DocumentReview(input, effective)) ?: return@launch
                 activeRequest = request
-                val result = client.previewDocument(token, target, input.document.id, input.mode,
-                    input.content, effective.modelId, effective.destinationId)
+                val result = if (input.legacy) {
+                    val old = client.previewDocument(token, target, input.documents.single().id, input.mode,
+                        input.content, effective.modelId, effective.destinationId)
+                    GroupedDocumentPreview(old.selection, listOf(DocumentPreviewGroup(old.document, old.segments)))
+                } else {
+                    client.previewDocuments(token, target, input.documents.map { it.id }, input.mode,
+                        input.content, effective.modelId, effective.destinationId)
+                }
                 currentCoroutineContext().ensureActive()
                 if (!canInteract() || use != input) return@launch
                 val live = currentRoute()
@@ -252,7 +278,7 @@ internal fun ChatDocumentsDialog(
                     error = "目标模型已改变，请重新预览。"
                     return@launch
                 }
-                if (result.document.scope != input.document.scope || result.document.name != input.document.name) {
+                if (result.documents.map { it.document } != input.documents) {
                     error = "文档已改变，请刷新后重新选择。"
                     return@launch
                 }
@@ -295,10 +321,14 @@ internal fun ChatDocumentsDialog(
     LaunchedEffect(page) {
         if (!foreground || reading == null || !isCurrent()) return@LaunchedEffect
         try {
-            val result = client.readDocument(token, reading.scope, reading.id, reading.offset)
+            val result = client.readDocument(token, reading.scope, reading.id, reading.offset,
+                limit = if (reading.highlight != null) 1 else 20)
             currentCoroutineContext().ensureActive()
             if (isCurrent()) {
-                if (reading.highlight != null && result.segments.none { it.segment == reading.highlight })
+                if (reading.highlight != null && result.segments.none {
+                        it.segment == reading.highlight && (origin == null ||
+                            it.page == origin.source.page && result.document.name == origin.source.name)
+                    })
                     readError.value = "原定位已不可用。"
                 else page.value = result
             }
@@ -379,7 +409,7 @@ internal fun ChatDocumentsDialog(
                 TopAppBar(
                     title = { Text(when {
                         shown != null -> "确认把原文发给模型"
-                        input != null -> "使用一篇文档"
+                        input != null -> "使用所选文档"
                         origin != null -> "回看文档来源"
                         reading != null -> "阅读文档"
                         else -> "文档与知识库"
@@ -423,24 +453,40 @@ internal fun ChatDocumentsDialog(
                         } else if (shown != null && input != null) {
                             val (request, preview) = shown
                             item {
-                                Text(preview.document.name, style = MaterialTheme.typography.titleLarge)
                                 val targetModel = request.inputs.route
                                 Text("${targetModel.botName} · $sessionTitle · 有效模型：${targetModel.modelName}（${targetModel.modelId.ifEmpty { "服务器默认" }}）",
                                     style = MaterialTheme.typography.titleMedium)
-                                Text("模式：${input.mode.label} · 入选 ${preview.segments.size} 段")
+                                Text("${input.mode.label} · ${preview.documents.size} 份文档 · ${preview.documents.sumOf { it.segments.size }} 段")
+                                Text(MATERIAL_COST)
                                 Text("发送给模型的问题／指令：")
                                 SelectionContainer { Text(input.content) }
                                 Text("只有确认后才会发送下面全部原文及上述问题给这个模型；不附加普通草稿、历史、记忆或联网查询。")
                             }
-                            items(preview.segments, key = { it.segment }) { segment -> DocumentText(segment) }
+                            preview.documents.forEachIndexed { index, group ->
+                                val doc = group.document
+                                item(key = "heading-${doc.id}") {
+                                    Text("${index + 1}. ${doc.name}", style = MaterialTheme.typography.titleLarge)
+                                    Text(doc.scope.inConversation(target.botId, target.sessionId).label)
+                                }
+                                items(group.segments, key = { "${doc.id}/${it.segment}" }) { segment -> DocumentText(segment) }
+                                item(key = "review-${doc.id}") {
+                                    val checked = doc.id in reviewedIds
+                                    TextButton(onClick = focusedClick {
+                                        reviewedIds = if (checked) reviewedIds - doc.id else reviewedIds + doc.id
+                                    }, enabled = interactive) {
+                                        Text(if (checked) "已确认 · ${index + 1}（点按取消）" else "确认第 ${index + 1} 份文档的上述原文")
+                                    }
+                                }
+                            }
                             item {
                                 if (!canSend()) Text("正在同步或回复，或有未确认消息。请先返回聊天处理。")
                                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                     TextButton(onClick = ::back, enabled = interactive) { Text("取消") }
-                                    Button(enabled = canSend() && interactive, onClick = {
+                                    Button(enabled = canSend() && interactive && reviewedIds.size == preview.documents.size, onClick = {
                                         val live = currentRoute()
                                         if (!canInteract() ||
                                             !canSend() || use != input || live == null ||
+                                            preview.documents.any { it.document.id !in reviewedIds } ||
                                             !gate.consume(request, DocumentReview(input, live))) {
                                             invalidatePreview()
                                             error = "预览或发送目标已失效，请重新预览确认。"
@@ -452,32 +498,52 @@ internal fun ChatDocumentsDialog(
                             }
                         } else if (input != null) {
                             item {
-                                Text(input.document.name, style = MaterialTheme.typography.titleLarge)
-                                Text("只使用这一篇文档。预览不会调用模型。")
+                                Text("按以下顺序使用所选文档。预览不会调用模型。")
+                                input.documents.forEachIndexed { index, doc ->
+                                    Text("${index + 1}. ${doc.name} · ${doc.scope.inConversation(target.botId, target.sessionId).label}",
+                                        style = MaterialTheme.typography.titleMedium)
+                                    if (!input.legacy && input.documents.size > 1) FlowRow {
+                                        TextButton(enabled = interactive && index > 0, onClick = focusedClick {
+                                            invalidatePreview()
+                                            selectedDocuments = moveDocument(input.documents, index, -1)
+                                            use = input.copy(documents = selectedDocuments)
+                                            error = null
+                                        }) { Text("上移第 ${index + 1} 份") }
+                                        TextButton(enabled = interactive && index < input.documents.lastIndex, onClick = focusedClick {
+                                            invalidatePreview()
+                                            selectedDocuments = moveDocument(input.documents, index, 1)
+                                            use = input.copy(documents = selectedDocuments)
+                                            error = null
+                                        }) { Text("下移第 ${index + 1} 份") }
+                                    }
+                                }
                                 FlowRow(
                                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                                     verticalArrangement = Arrangement.spacedBy(4.dp),
                                 ) {
-                                    DocumentMode.entries.forEach { mode ->
+                                    DocumentMode.entries.filter { it != DocumentMode.Compare || input.documents.size > 1 }.forEach { mode ->
                                         FilterChip(selected = input.mode == mode, enabled = interactive, onClick = focusedClick {
                                             invalidatePreview()
                                             error = null
-                                            use = input.copy(mode = mode, content = if (mode == DocumentMode.Ask) "" else SUMMARY_QUESTION)
+                                            if (mode != input.mode) use = input.copy(mode = mode, content = when (mode) {
+                                                DocumentMode.Ask -> ""
+                                                DocumentMode.Summarize -> SUMMARY_QUESTION
+                                                DocumentMode.Compare -> COMPARE_QUESTION
+                                            })
                                         }, label = { Text(mode.label) })
                                     }
                                 }
-                                if (input.mode == DocumentMode.Summarize) {
-                                    Text("全文超过上限会拒绝，不会截取开头冒充全文。")
-                                    Text(SUMMARY_QUESTION)
-                                } else {
-                                    OutlinedTextField(input.content, { text ->
-                                        invalidatePreview()
-                                        error = null
-                                        use = input.copy(content = text)
-                                    }, modifier = Modifier.fillMaxWidth(), label = { Text("关键词问题") }, maxLines = 5,
-                                        isError = input.content.isNotEmpty() && chatMessageError(input.content) != null)
-                                    Text("从这篇文档找关键词匹配的原文，最多 6 段。")
-                                }
+                                OutlinedTextField(input.content, { text ->
+                                    invalidatePreview()
+                                    error = null
+                                    use = input.copy(content = text.take(8000))
+                                }, modifier = Modifier.fillMaxWidth(), label = {
+                                    Text(if (input.mode == DocumentMode.Ask) "关键词问题" else "给模型的指令")
+                                }, maxLines = 5, isError = input.content.isNotEmpty() && chatMessageError(input.content) != null)
+                                Text(if (input.mode == DocumentMode.Ask) {
+                                    "每份文档最多选中 6 个匹配段落。PDF 来源会标明页码。"
+                                } else "使用每份解析出的全文。超过材料上限时会拒绝。")
+                                Text(MATERIAL_COST)
                                 if (!canSend() && !preparing) Text("请先等待聊天同步、回复或核对原消息。")
                                 Button(enabled = !preparing && canSend() && interactive && chatMessageError(input.content) == null,
                                     onClick = { requestPreview(input) }) {
@@ -500,7 +566,7 @@ internal fun ChatDocumentsDialog(
                                     else -> {
                                         Text("共 ${opened.document.segmentCount} 段")
                                         if (origin == null) {
-                                            Button(enabled = interactive, onClick = focusedClick { use = DocumentUse(opened.document, DocumentMode.Ask, ""); error = null }) {
+                                            Button(enabled = interactive, onClick = focusedClick { use = DocumentUse(listOf(opened.document), DocumentMode.Ask, "", legacy = true); error = null }) {
                                                 Text("用这篇文档问答／总结")
                                             }
                                             TextButton(enabled = interactive, onClick = focusedClick {
@@ -553,6 +619,19 @@ internal fun ChatDocumentsDialog(
                                     }
                                 }
                                 Text(retention(area, botName, sessionTitle))
+                                Text("已选 ${selectedDocuments.size} / $MAX_SELECTED_DOCUMENTS，切换范围后保留选择。")
+                                selectedDocuments.forEachIndexed { index, doc ->
+                                    TextButton(enabled = interactive && !operationsLocked, onClick = focusedClick {
+                                        invalidatePreview()
+                                        selectedDocuments = selectedDocuments - doc
+                                    }) { Text("移除第 ${index + 1} 份 · ${doc.name}") }
+                                }
+                                Button(enabled = selectedDocuments.isNotEmpty() && interactive && !operationsLocked,
+                                    onClick = focusedClick {
+                                        invalidatePreview()
+                                        use = DocumentUse(selectedDocuments, DocumentMode.Ask, "")
+                                        error = null
+                                    }) { Text("使用所选文档") }
                                 Button(enabled = !operationsLocked && interactive && listError.value == null, onClick = focusedClick {
                                     pickerScope = area
                                     error = null
@@ -564,8 +643,8 @@ internal fun ChatDocumentsDialog(
                                         pickerScope = null
                                         error = "无法打开系统文件选择器。"
                                     }
-                                }) { Text(if (staging) "正在读取本地文件…" else "选择文件…（TXT / Markdown / CSV / DOCX）") }
-                                Text("最多 4 MiB。先选文件，再明确确认上传；整本 PDF 不导入。")
+                                }) { Text(if (staging) "正在读取本地文件…" else "选择文件…（TXT / Markdown / CSV / DOCX / PDF）") }
+                                Text("最多 4 MiB。先选文件，再确认上传。整本 PDF 需可完整提取文字。")
                                 TextButton(enabled = !operationsLocked && interactive, onClick = focusedClick {
                                     refresh++; search = null; error = null
                                 }) { Text("刷新清单") }
@@ -619,6 +698,19 @@ internal fun ChatDocumentsDialog(
                                     Column(Modifier.padding(12.dp)) {
                                         Text(doc.name, style = MaterialTheme.typography.titleMedium)
                                         Text("${doc.format.uppercase()} · ${doc.segmentCount} 段 · ${doc.textBytes} 字节正文")
+                                        val chosen = selectedDocuments.any { it.id == doc.id }
+                                        FilterChip(
+                                            selected = chosen,
+                                            enabled = interactive && !operationsLocked &&
+                                                (chosen || selectedDocuments.size < MAX_SELECTED_DOCUMENTS),
+                                            onClick = focusedClick {
+                                                invalidatePreview()
+                                                selectedDocuments = if (chosen) {
+                                                    selectedDocuments.filterNot { it.id == doc.id }
+                                                } else selectedDocuments + doc
+                                            },
+                                            label = { Text(if (chosen) "已选入问答" else "选入问答") },
+                                        )
                                     }
                                 }
                             }

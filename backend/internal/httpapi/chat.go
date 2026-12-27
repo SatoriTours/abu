@@ -85,8 +85,8 @@ type chatSnapshot struct {
 // activeReply tracks the single in-flight generation of one (role, session) so that a client can
 // cancel it without holding the store lock across the model call.
 type activeReply struct {
-	documentID string
-	messageID  string
+	documentIDs []string
+	messageID   string
 	// runID is the caller-supplied round identifier. A cancel request that names a different
 	// round must not stop this generation.
 	runID     string
@@ -637,7 +637,7 @@ func (s *chatStore) createMessage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if input.Document != nil {
-		if exactTodoObject(fields["document"], "id", "mode", "modelId", "destinationId", "selectionId") == nil || !input.Document.valid() {
+		if !input.Document.valid(fields["document"]) {
 			apiError(w, 400, "invalid_document_selection")
 			return
 		}
@@ -698,7 +698,7 @@ func (s *chatStore) createMessage(w http.ResponseWriter, r *http.Request) {
 				apiError(w, 409, "material_model_changed")
 				return
 			}
-			if _, _, ok := s.resolveDocumentSelection(w, message, s.sessionModelIDLocked(bot, sessionID), dest, false); !ok {
+			if _, ok := s.resolveDocumentSelection(w, message, s.sessionModelIDLocked(bot, sessionID), dest, input.Document.DestinationID, false); !ok {
 				return
 			}
 			message.UsesSource = true

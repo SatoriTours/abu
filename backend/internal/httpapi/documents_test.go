@@ -165,7 +165,7 @@ func TestDocumentsFormatsAndLimits(t *testing.T) {
 		{"too.txt", strings.Repeat("x", 4<<20+1), "document_limit", 413},
 		{"text.txt", strings.Repeat("x", 300<<10), "document_limit", 413},
 		{"many.txt", strings.Repeat("hello\n\n", 600), "document_limit", 413},
-		{"wait.pdf", "%PDF-1.7\n", "pdf_extraction_unavailable", 501},
+		{"broken.pdf", "%PDF-1.7\n", "invalid_document", 422},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			v := docUpload(t, e, token, fmt.Sprintf("format-%d", i), tc.name, "&scope=library", tc.input, tc.status)
@@ -226,7 +226,9 @@ func TestDocumentsChatFrozenSources(t *testing.T) {
 	message := func(id, content string) string {
 		return fmt.Sprintf(`{"id":%q,"content":%q,"document":%s}`, id, content, selectionJSON)
 	}
-	apiRequest(t, e, "POST", "/api/chat/messages", alice, message("tampered", "different question"), 409)
+	if changed := docJSON(t, apiRequest(t, e, "POST", "/api/chat/messages", alice, message("tampered", "different question"), 409)); changed["error"] != "document_selection_changed" {
+		t.Fatalf("changed content must require a new selection: %v", changed)
+	}
 	p.mu.Lock()
 	p.dest = "model-B"
 	p.mu.Unlock()
@@ -243,7 +245,9 @@ func TestDocumentsChatFrozenSources(t *testing.T) {
 	p.mu.Lock()
 	p.dest, p.fail = "model-B", true
 	p.mu.Unlock()
-	apiRequest(t, e, "POST", "/api/chat/replies", alice, `{"messageId":"m","runId":"not-sent"}`, 409)
+	if changed := docJSON(t, apiRequest(t, e, "POST", "/api/chat/replies", alice, `{"messageId":"m","runId":"not-sent"}`, 409)); changed["error"] != "material_model_changed" {
+		t.Fatalf("changed destination must require a new model preview: %v", changed)
+	}
 	p.mu.Lock()
 	p.dest = "model-A"
 	p.mu.Unlock()
@@ -286,30 +290,81 @@ func TestDocumentsChatFrozenSources(t *testing.T) {
 	}
 }
 
+func TestDocumentsModelPreviewEpochAndDestinationAfterRestart(t *testing.T) {
+	upstream := newRecordingModelUpstream(t)
+	newProvider := func(modelID string) *model.OpenAI {
+		t.Helper()
+		provider, err := model.NewOpenAI(model.Config{
+			BaseURL: upstream.server.URL, APIKey: "loopback-test", Model: modelID,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return provider
+	}
+	dir := t.TempDir()
+	provider := newProvider("original")
+	e := newHouseholdEnv(t, dir, provider, "")
+	token := registerMember(t, e, "alice", "test password")
+	doc := docUpload(t, e, token, "routing", "routing.txt", "", "ORCHID records", 201)
+	_, _, originalTarget := model.Resolve(provider, "")
+	originalPreviewID := model.PreviewID(provider, originalTarget)
+	pr := docJSON(t, apiRequest(t, e, "POST", documentsURL+"/"+doc["id"].(string)+"/preview", token,
+		fmt.Sprintf(`{"mode":"ask","content":"ORCHID","modelId":"","destinationId":%q}`, originalPreviewID), 200))
+	sel, err := json.Marshal(pr["selection"])
+	if err != nil {
+		t.Fatal(err)
+	}
+	message := func(id string) string {
+		return fmt.Sprintf(`{"id":%q,"content":"ORCHID","document":%s}`, id, sel)
+	}
+	apiRequest(t, e, "POST", "/api/chat/messages", token, message("confirmed"), 201)
+	e.cleanup()
+
+	restarted := newProvider("original")
+	_, _, restartedTarget := model.Resolve(restarted, "")
+	if restartedTarget != originalTarget || model.PreviewID(restarted, restartedTarget) == originalPreviewID {
+		t.Fatal("fixture must reset the public preview epoch while preserving the stable target")
+	}
+	e = newHouseholdEnv(t, dir, restarted, "")
+	stale := docJSON(t, apiRequest(t, e, "POST", "/api/chat/messages", token, message("unconfirmed"), 409))
+	if stale["error"] != "material_model_changed" {
+		t.Fatalf("unsubmitted preview must be refreshed after restart: %v", stale)
+	}
+	apiRequest(t, e, "POST", "/api/chat/replies", token, `{"messageId":"confirmed","runId":"same-target"}`, 200)
+	e.cleanup()
+
+	e = newHouseholdEnv(t, dir, newProvider("different"), "")
+	changed := docJSON(t, apiRequest(t, e, "POST", "/api/chat/replies", token,
+		`{"messageId":"confirmed","runId":"new-target","regenerate":true}`, 409))
+	if changed["error"] != "material_model_changed" {
+		t.Fatalf("persisted turn must re-preview after its target changes: %v", changed)
+	}
+	if models := upstream.called(); len(models) != 1 || models[0] != "original" {
+		t.Fatalf("unconfirmed model destination was called: %v", models)
+	}
+}
+
 func TestDocumentsCompleteSummaryOrReject(t *testing.T) {
 	p := &documentModelProbe{dest: "model-A"}
 	e := newHouseholdEnv(t, t.TempDir(), p, "")
 	token := registerMember(t, e, "alice", "test password")
-	for _, tc := range []struct {
-		id, raw string
-		status  int
-	}{
-		{"fits", "START\n\n" + strings.Repeat("甲", 9201) + "\n\nEND", 200},
-		{"large", "START\n\n" + strings.Repeat("甲", 20000) + "\n\nEND", 422},
-	} {
-		d := docUpload(t, e, token, tc.id, tc.id+".txt", "", tc.raw, 201)
-		pr := apiRequest(t, e, "POST", documentsURL+"/"+d["id"].(string)+"/preview", token,
-			`{"mode":"summarize","content":"Summarize it","modelId":"","destinationId":"model-A"}`, tc.status)
-		v := docJSON(t, pr)
-		if tc.status == 422 {
-			if v["error"] != "document_summary_limit" {
-				t.Fatalf("wrong refusal: %s", pr)
-			}
-			continue
-		}
-		sel, _ := json.Marshal(v["selection"])
-		apiRequest(t, e, "POST", "/api/chat/messages", token, fmt.Sprintf(`{"id":"s","content":"Summarize it","document":%s}`, sel), 201)
-		apiRequest(t, e, "POST", "/api/chat/replies", token, `{"messageId":"s"}`, 200)
+	// Exercise the old single-document protocol with a body above the old 16,000-rune ceiling.
+	raw := "START\n\n" + strings.Repeat("甲", 20000) + "\n\nEND"
+	d := docUpload(t, e, token, "long-summary", "whole.txt", "", raw, 201)
+	pr := apiRequest(t, e, "POST", documentsURL+"/"+d["id"].(string)+"/preview", token,
+		`{"mode":"summarize","content":"Summarize it","modelId":"","destinationId":"model-A"}`, 200)
+	sel, _ := json.Marshal(docJSON(t, pr)["selection"])
+	apiRequest(t, e, "POST", "/api/chat/messages", token, fmt.Sprintf(`{"id":"s","content":"Summarize it","document":%s}`, sel), 201)
+	apiRequest(t, e, "POST", "/api/chat/replies", token, `{"messageId":"s"}`, 200)
+	var largeIDs []string
+	for i := range 3 {
+		d := docUpload(t, e, token, fmt.Sprintf("huge-%d", i), "oversized-total.txt", "", strings.Repeat("x", 200000), 201)
+		largeIDs = append(largeIDs, d["id"].(string))
+	}
+	tooLarge := multiDocumentPreview(t, e, token, "", largeIDs, "summarize", "Summarize all", "model-A", 422)
+	if tooLarge["error"] != "document_summary_limit" {
+		t.Fatalf("wrong limit response: %v", tooLarge)
 	}
 	if len(p.calls) != 1 {
 		t.Fatalf("summary called model %d times", len(p.calls))
@@ -321,7 +376,7 @@ func TestDocumentsCompleteSummaryOrReject(t *testing.T) {
 		}
 		combined.WriteString(m.Content)
 	}
-	if raw := combined.String(); strings.Count(raw, "甲") != 9201 || !strings.Contains(raw, "START") || !strings.Contains(raw, "END") {
+	if raw := combined.String(); strings.Count(raw, "甲") != 20000 || !strings.Contains(raw, "START") || !strings.Contains(raw, "END") {
 		t.Fatal("whole-document summary truncated the original text")
 	}
 }
@@ -399,7 +454,9 @@ func TestDocumentsDeleteFencesActiveReply(t *testing.T) {
 	token := registerMember(t, e, "alice", "test password")
 	doc := docUpload(t, e, token, "key", "brief.txt", "", "ORCHID data", 201)
 	path := documentsURL + "/" + doc["id"].(string)
-	pr := docJSON(t, apiRequest(t, e, "POST", path+"/preview", token, `{"mode":"ask","content":"ORCHID","modelId":"","destinationId":"test-doc-model"}`, 200))
+	library := docUpload(t, e, token, "lib", "brief.txt", "&scope=library", "ORCHID in the library", 201)["id"].(string)
+	libPath := documentsURL + "/" + library + "?scope=library"
+	pr := multiDocumentPreview(t, e, token, "", []string{doc["id"].(string), library}, "ask", "ORCHID", "test-doc-model", 200)
 	sel, _ := json.Marshal(pr["selection"])
 	apiRequest(t, e, "POST", "/api/chat/messages", token, fmt.Sprintf(`{"id":"m","content":"ORCHID","document":%s}`, sel), 201)
 	finished := make(chan int, 1)
@@ -415,6 +472,7 @@ func TestDocumentsDeleteFencesActiveReply(t *testing.T) {
 	apiRequest(t, e, "POST", "/api/chat/sessions", token, `{"id":"different"}`, 201)
 	apiRequest(t, e, "DELETE", path+"?sessionId=different", token, "", 404)
 	apiRequest(t, e, "DELETE", path, token, "", 409)
+	apiRequest(t, e, "DELETE", libPath, token, "", 409)
 	release.Do(func() { close(p.release) })
 	select {
 	case code := <-finished:
@@ -424,7 +482,7 @@ func TestDocumentsDeleteFencesActiveReply(t *testing.T) {
 	case <-time.After(3 * time.Second):
 		t.Fatal("reply did not finish")
 	}
-	apiRequest(t, e, "DELETE", path, token, "", 200)
+	apiRequest(t, e, "DELETE", libPath, token, "", 200)
 	apiRequest(t, e, "POST", "/api/chat/messages", token, fmt.Sprintf(`{"id":"m2","content":"ORCHID","document":%s}`, sel), 404)
 }
 

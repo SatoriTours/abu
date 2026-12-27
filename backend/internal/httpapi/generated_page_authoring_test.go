@@ -77,8 +77,8 @@ func TestPagePromptDescribesOnlyTheAuthoringContract(t *testing.T) {
 			job.BaseVersion = 1
 		}
 		system := genPrompt(job, base)[0].Content
-		for _, want := range []string{genPageMark, "function init()", "function render(state)", "function buildDocument(state)",
-			`id="abu-save"`, `type="button"`, "after the DOM is ready", "natively"} {
+		for _, want := range []string{genPageMarkV2, "function init()", "function render(state)", "function buildDocument(state)",
+			`id='abu-save'`, `type="button"`, "after the DOM is ready", "natively"} {
 			if !strings.Contains(system, want) {
 				t.Fatalf("system prompt lost %q: %q", want, system)
 			}

@@ -3,7 +3,7 @@ import std/[json, strutils, unicode, monotimes, times]
 import ./[protocol, transport, vault, features, alerts]
 export startClient, closeClient
 
-proc request(m: var Model, phase: Phase, body = "", before = "", area=thisChat, target=Hit()) =
+proc request(m: var Model, phase: Phase, body = "", before = "", area=thisChat, target=Hit(), remoteSearch=false,retryDocument=Message()) =
   if phase!=signingIn and not m.bound:
     m.clearAccount()
     m.note="登录身份已变化，请重新登录"
@@ -11,7 +11,12 @@ proc request(m: var Model, phase: Phase, body = "", before = "", area=thisChat, 
   inc m.epoch
   m.phase = phase
   submit Job(phase:phase, epoch:m.epoch, scope:m.scope, server:m.server,
-    username:m.username, binding:m.binding, token:m.token, body:body, before:before, area:area, target:target,
+    username:m.username, binding:m.binding, token:m.token, body:body, before:before, area:area, target:target, remoteSearch:remoteSearch,
+    retryDocument:retryDocument,
+    documentIds:(if phase==posting: m.documentPost.ids
+      elif phase==streaming and m.page.rows.len>0:m.page.rows[^1].documentIds else: @[]),
+    lookupTicket:(if phase==handoffWork: m.page.rows[^1].ticket else: LookupTicket()),
+    exportPath:(if phase==exporting: m.exportPath else: ""),
     documentTurn:(if phase == posting: m.documentPost.id
       elif phase == streaming and m.page.rows.len > 0: m.page.rows[^1].documentId else: ""))
 
@@ -44,7 +49,7 @@ proc resumeLogin*(m:var Model) =
   m.request(restoring)
 
 proc logout*(m: var Model) =
-  if m.token == "": return
+  if m.phase == exporting or m.token == "": return
   let failed = m.remember and not forget()
   m.request(signingOut)
   let epoch = m.epoch
@@ -164,6 +169,50 @@ proc searchHistory*(m:var Model,q:string,area:SearchRange) =
   m.partial = false
   m.request(searching,query,area=area)
 
+proc searchServer*(m:var Model, more=false) =
+  if m.navigationLocked or m.phase != idle or not m.bound or m.panel != search: return
+  if more and (m.historySearch.body == "" or m.historySearch.cursor == ""): return
+  if not more:
+    var enabled = false
+    for role in m.roles:
+      if role.id == m.historySearch.bot: enabled = true
+    let query = unicode.strip(m.query)
+    if not enabled or query.runeLen notin 1..120:
+      m.note = "请选择角色并输入 1–120 字关键词"
+      return
+    var body = %*{"query":query,"botId":m.historySearch.bot,"limit":20}
+    if m.searchRange == thisChat: body["sessionId"] = %m.scope.session
+    try:
+      var bounds:seq[DateTime]
+      for (key,value) in [("from",m.historySearch.fromTime),("to",m.historySearch.toTime)]:
+        let clock = strutils.strip(value)
+        if clock == "": continue
+        const seconds = "yyyy-MM-dd'T'HH:mm:ss"
+        var normalized = clock
+        var pattern = seconds
+        if clock.len>19 and clock[19]=='.':
+          var endFraction=20
+          while endFraction<clock.len and clock[endFraction] in Digits:inc endFraction
+          let fraction=endFraction-20
+          require(fraction in 1..9)
+          normalized=clock[0..<endFraction] & repeat('0',9-fraction) & clock[endFraction..^1]
+          pattern.add ".fffffffff"
+        let stamp = parse(normalized,pattern & "zzz",utc())
+        bounds.add stamp
+        body[key] = %stamp.utc.format(pattern & "'Z'")
+      require(bounds.len < 2 or bounds[0] < bounds[1])
+    except CatchableError:
+      m.note = "请输入 RFC3339 时间，起点须早于终点"
+      return
+    m.historySearch.body = $body
+    m.historySearch.cursor = ""
+  var body = parseJson(m.historySearch.body)
+  if more: body["cursor"] = %m.historySearch.cursor
+  m.hits = @[]
+  m.note = ""
+  m.partial = false
+  m.request(searching,$body,remoteSearch=true)
+
 proc cancelSearch*(m:var Model) =
   if m.phase in {searching,locating}:
     inc m.epoch
@@ -171,12 +220,40 @@ proc cancelSearch*(m:var Model) =
     m.phase = idle
   m.hits = @[]
   m.partial = false
+  m.historySearch.body = ""
+  m.historySearch.cursor = ""
 
 proc jump*(m:var Model,hit:Hit) =
   if m.navigationLocked or m.phase != idle or not m.bound: return
   if hit.epoch!=m.epoch or hit notin m.hits: return
   m.note = ""
-  m.request(locating,target=hit)
+  let query = if hit.remote: parseJson(m.historySearch.body).field("query") else: ""
+  m.request(locating,body=query,target=hit)
+
+proc startExport*(m:var Model) =
+  if m.phase!=idle or not m.bound or m.panel!=exportPanel or not m.ready or m.exportPath=="":return
+  m.note=""
+  m.request(exporting)
+
+proc cancelExport*(m:var Model) =
+  if m.phase==exporting and abandonExport(m.epoch):
+    inc m.epoch
+    m.phase=idle
+    m.note="已取消导出"
+    m.exportPath=""
+
+proc loadSummary*(m:var Model) =
+  if m.phase!=idle or not m.bound or not m.ready:return
+  m.panel=summaryPanel
+  m.earlySummary=""
+  m.note=""
+  m.request(loadingSummary)
+
+proc cancelChatTool*(m:var Model) =
+  if m.phase in {loadingSummary,handoffWork}:
+    inc m.epoch
+    invalidate(m.epoch)
+    m.phase=idle
 
 proc cancelRender*(m:var Model) =
   if m.phase==rendering:
@@ -230,6 +307,54 @@ proc canSend*(m:Model):bool =
   m.phase == idle and m.checkFrom == idle and m.ready and m.page.configured and
     not m.older and not m.running and m.token != "" and m.panel != documentsPanel
 
+proc lookupEligible*(m:Model):bool =
+  m.quote=="" and m.material.name=="" and not m.reminderIntent
+
+proc toggleLookup*(m:var Model) =
+  if m.panel notin {home,management} or not m.canSend: return
+  if m.autoLookup or m.lookupEligible:
+    m.autoLookup=not m.autoLookup
+    m.panel=home
+    m.note=if m.autoLookup:"" else:"联网查询已关闭"
+
+proc latestTicket*(m:Model):LookupTicket =
+  if m.bound and m.ready and not m.older and m.page.rows.len>0:
+    let row=m.page.rows[^1]
+    if row.id==m.selected and row.status=="completed":return row.ticket
+
+proc lookupHandoff*(m:var Model,action:string) =
+  if m.panel!=handoffPanel or m.phase!=idle or m.checkFrom!=idle: return
+  let ticket=m.latestTicket()
+  if ticket.id=="" or (action!="cancel" and ticket.expires<=getTime().toUnix) or
+      (action=="browser" and ticket!=m.handoffTarget):
+    m.note="接管目标已过期或变化，请刷新原会话"
+    return
+  let row=m.page.rows[^1]
+  m.scope.message=row.id
+  m.scope.run=row.run
+  m.request(handoffWork,before=action)
+
+proc resumeLookup*(m:var Model) =
+  if m.panel!=handoffPanel or not m.canSend: return
+  let ticket=m.latestTicket()
+  if ticket.id=="" or not ticket.opened or ticket.expires<=getTime().toUnix:
+    m.note="接管已过期或未打开，请刷新原会话"
+    return
+  m.scope.message=m.selected
+  m.scope.run=newId()
+  var body=m.replyBody()
+  body["autoLookup"] = %true
+  body["regenerate"] = %true
+  body["resumeLookup"] = %ticket.id
+  m.page.rows[^1].lookup = @[]
+  m.page.rows[^1].reply = ""
+  m.page.rows[^1].status = "running"
+  m.handoffTarget=LookupTicket()
+  m.panel=home
+  m.note=""
+  inc m.tail
+  m.request(streaming,$body)
+
 include document_client
 
 proc retryReply*(m:var Model, expected="") =
@@ -247,10 +372,11 @@ proc retryReply*(m:var Model, expected="") =
   body["retry"] = %true
   if last.status == "completed": body["regenerate"] = %true
   m.page.rows[^1].reply = ""
+  m.page.rows[^1].lookup = @[]
   m.page.rows[^1].status = "running"
   m.note = ""
   inc m.tail
-  m.request(streaming,$body)
+  m.request(streaming,$body,retryDocument=(if last.documentId!="":last else:Message()))
 
 proc editLatest*(m:var Model,text:string) =
   if not m.canSend or m.page.rows.len == 0: return
@@ -295,6 +421,8 @@ proc sendMessage*(m:var Model,confirmed=false) =
       m.panel = attachment
       m.note = "材料或模型目标已变化，请重新预览"
       return
+  m.lookupPost=m.autoLookup and m.lookupEligible
+  m.autoLookup=false
   m.panel = home
   m.documentReceiptHold = false
   m.request(posting, $body)
@@ -306,6 +434,8 @@ proc remind*(m:var Model) =
     return
   m.scope.message=newId()
   m.scope.run=""
+  m.autoLookup=false
+  m.lookupPost=false
   m.panel=home
   m.request(posting,$(%*{"botId":m.scope.bot,"sessionId":m.scope.session,
     "id":m.scope.message,"content":m.draft,"reminder":true}))
@@ -331,7 +461,8 @@ proc checkedHistory(m: var Model) =
   for row in m.page.rows:
     if row.id != m.scope.message: continue
     if m.checkFrom == posting:
-      if (if m.documentPost.id != "": row.content != m.documentPost.content or row.documentId != m.documentPost.id
+      if (if m.documentPost.id != "": row.content != m.documentPost.content or row.documentIds != m.documentPost.ids or
+          row.documentSelection != m.documentPost.selection
           else: row.content != m.draft or row.documentId != ""):
         m.note = "提交内容不一致，请刷新核对"
         return
@@ -378,12 +509,15 @@ proc recoverMissingChat(m:var Model,missing:MissingChat):bool =
 
 proc apply(m: var Model, u: Update) =
   if m.phase!=signingOut and ((m.phase!=signingIn and not m.bound) or
-      (u.delta=="" and (m.server!=u.origin or m.username!=u.account))):
+      (u.delta=="" and u.lookup.len==0 and (m.server!=u.origin or m.username!=u.account))):
     m.clearAccount()
     m.note="身份核对未通过，请重新登录"
     return
   if u.delta.len > 0:
     m.page.rows[^1].reply.add u.delta
+    return
+  if u.lookup.len>0:
+    m.page.rows[^1].lookup=u.lookup
     return
   let phase = m.phase
   m.phase = idle
@@ -432,6 +566,7 @@ proc apply(m: var Model, u: Update) =
   if u.status != 200:
     case phase
     of posting, streaming, stopping:
+      m.lookupPost=false
       let documentReply = phase == streaming and m.page.rows.len > 0 and m.page.rows[^1].documentId != ""
       if documentReply and u.status in [400,404,405,409,422,429,501]:
         m.reconcile(phase,documentFeedback(u.status,u.code,docPreview) & "；未自动重试")
@@ -442,7 +577,19 @@ proc apply(m: var Model, u: Update) =
       m.note="无法转换：请检查本地文件、页码或大小。超时可重试或改用单页图片"
     of locating, searching:
       m.cancelSearch()
-      m.note = "搜索或定位失败，请重新搜索"
+      m.note = case u.code
+        of "legacy_search": "服务器版本不支持全历史搜索。可切换到本地查找，或升级服务器。"
+        of "stale_hit": "结果已过期或原消息不可用，请重新搜索"
+        of "missing_message": "服务未提供精确定位或原消息不可用。可改用本地查找或升级服务"
+        else:
+          if phase == locating: "无法核对原消息，请重新搜索"
+          else: "搜索失败，请核对范围后重试"
+    of handoffWork:
+      m.handoffTarget=LookupTicket()
+      m.note="接管目标、浏览器身份或授权未能核实，请刷新后再操作"
+    of exporting: m.note = "导出失败，请核对连接、文件夹写权限及目标是否已存在"
+    of loadingSummary: m.note = if u.status in [404,405,501]:
+      "服务器不支持早期摘录，或此会话已删除" else: "无法读取早期摘录，请重试"
     of changingModel: m.note = "模型已锁定或不可用，请用此模型新建对话"
     of loadingModels: m.note = "无法读取模型目录，请重试"
     of editing,renaming,deleting,clearing,removing: m.note = "修改未确认，请刷新核对"
@@ -508,9 +655,38 @@ proc apply(m: var Model, u: Update) =
     m.panel = home
     if phase == clearing or m.quote == m.scope.message: m.quote = ""
     m.loadPage()
+  of handoffWork:
+    if m.panel!=handoffPanel or m.page.rows.len==0 or m.page.rows[^1].id!=u.message.id or
+        m.page.rows[^1].content!=u.message.content:return
+    m.page.rows[^1]=u.message
+    m.handoffTarget=u.message.ticket
+    if m.handoffTarget.id=="":
+      m.panel=reading
+      m.note="已取消人工接管"
+    elif u.browser!="":
+      let identity=parseJson(u.browserIdentity)
+      let browser=parseJson(u.browser)
+      m.newDesk()
+      m.selectIdentity(identity)
+      m.desk.view=webStatus
+      m.desk.data= %*{"enabled":true,"identities":[identity]}
+      m.desk.control=browser.field("token")
+      let view=browser.copy()
+      view.delete("token")
+      m.desk.record["session"]=view
+      m.desk.generation=browser{"generation"}.getInt
+      m.perform(webScreen,m.desk.identity,cursor= $m.desk.generation)
+    else: m.note="已核对网址及专属身份，可确认打开"
+  of exporting:
+    m.note="已导出 " & $u.exported & " 条消息"
+    m.exportPath=""
+  of loadingSummary:
+    m.earlySummary=u.resource
+    if u.resource=="":m.note="暂无早期摘录"
   of searching:
     m.hits = u.hits
     m.partial = u.partial
+    m.historySearch.cursor = u.searchCursor
     m.note = if u.hits.len == 0 and not u.partial: "没有匹配的消息" else: ""
   of rendering:
     if m.panel!=attachment or m.pdfPath=="":return
@@ -524,7 +700,7 @@ proc apply(m: var Model, u: Update) =
       m.sessions=u.list
       m.roles=u.roles
       m.locate=u.target.id
-      m.older=u.target.before!=""
+      m.older=u.target.remote or u.target.before!=""
     m.page = u.page
     m.ready = true
     m.rememberChat()
@@ -541,7 +717,8 @@ proc apply(m: var Model, u: Update) =
     if phase == recovering:
       m.note = if m.running and m.recoveries >= 40: "已暂停自动同步，请刷新历史" else: ""
     if not m.running: m.recoveries = 0
-    if not m.page.configured and m.note=="": m.note = "当前会话未配置模型"
+    if not (phase==locating and u.target.remote) and not m.page.configured and m.note=="":
+      m.note = "当前会话未配置模型"
   of posting,editing:
     if phase == posting:
       if m.documentPost.id == "": m.consumeDraft()
@@ -558,9 +735,13 @@ proc apply(m: var Model, u: Update) =
       return
     var body = m.replyBody()
     body["retry"] = %false
+    if phase==posting and m.lookupPost and u.message.material=="" and u.message.quote=="" and
+        u.message.reminder=="" and u.message.documentId=="":
+      body["autoLookup"] = %true
+    m.lookupPost=false
     m.request(streaming, $body)
   of streaming:
-    if m.page.rows[^1].content != u.message.content or m.page.rows[^1].documentId != u.message.documentId:
+    if m.page.rows[^1].content != u.message.content or m.page.rows[^1].documentIds != u.message.documentIds:
       m.reconcile(phase, "回复内容不匹配，请核对历史")
       return
     if u.unbound:

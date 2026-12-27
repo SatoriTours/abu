@@ -35,7 +35,7 @@ proc abuTapX():cint {.importc,cdecl.}
 proc abuTapY():cint {.importc,cdecl.}
 proc abuWidth():cint {.importc,cdecl.}
 proc abuHeight():cint {.importc,cdecl.}
-proc abuChooseDocument(serial:uint64):cint {.importc,cdecl.}
+proc abuChooseDocument(serial:uint64,save:cint):cint {.importc,cdecl.}
 proc abuDocumentSerial():uint64 {.importc,cdecl.}
 proc abuDocumentPath():cstring {.importc,cdecl.}
 proc abuReleaseDocument() {.importc,cdecl.}
@@ -56,7 +56,13 @@ proc openConfirmed*(m:var Model) =
   m.panel = if m.selected != "": Panel.reading else: home
 
 proc goBack*(m:var Model) =
+  if m.phase == exporting:
+    m.cancelExport()
+    return
+  if m.phase in {loadingSummary,handoffWork}: m.cancelChatTool()
   if m.navigationLocked:return
+  m.exportChooser=0
+  m.exportPath=""
   if m.panel == documentsPanel:
     m.leaveDocuments()
     return
@@ -66,7 +72,7 @@ proc goBack*(m:var Model) =
   m.cancelSearch()
   m.cancelRender()
   m.note = ""
-  if m.panel == confirmLink and m.selected != "": m.panel = Panel.reading
+  if m.panel in {confirmLink,handoffPanel} and m.selected != "": m.panel = Panel.reading
   else: m.panel = home
   m.pdfPath = ""
   m.editingRole = false
@@ -77,9 +83,18 @@ proc goBack*(m:var Model) =
 
 proc chooseDocument*(m:var Model) =
   let serial = m.startDocumentPicker()
-  if serial != 0 and abuChooseDocument(serial) == 0:
+  if serial != 0 and abuChooseDocument(serial,0) == 0:
     m.pickedDocument(serial,"")
     m.note = "无法打开本地文档选择器"
+
+proc chooseExport*(m:var Model) =
+  if m.phase!=idle or not m.bound or m.panel!=exportPanel or m.exportChooser!=0:return
+  inc m.epoch
+  m.exportChooser=m.epoch
+  m.exportPath=""
+  if abuChooseDocument(m.exportChooser,1)==0:
+    m.exportChooser=0
+    m.note="无法打开导出目标选择器"
 
 proc useMaterial(m:var Model,a:Material) =
   m.material = a
@@ -200,11 +215,24 @@ proc menu*(m:var Model) =
     return
   if cmd == 16:
     let path = abuDocumentPath()
-    m.pickedDocument(abuDocumentSerial(),if path == nil: "" else: $path)
+    let serial=abuDocumentSerial()
+    let picked=if path == nil: "" else: $path
+    if serial!=0 and serial==m.exportChooser and m.accepts(serial) and m.bound and m.panel==exportPanel:
+      m.exportChooser=0
+      if picked.isAbsolute and not fileExists(picked) and not symlinkExists(picked) and not dirExists(picked):
+        m.exportPath=picked
+        m.note=""
+      elif picked!="": m.note="请选择尚不存在的本地文件"
+      else: m.note="已取消选择目标"
+    else:
+      m.pickedDocument(serial,picked)
     abuReleaseDocument()
     return
   if cmd == 9 and m.panel == documentsPanel:
     m.refreshDocuments()
+    return
+  if m.phase==exporting and cmd in [5,14,0]:
+    m.cancelExport()
     return
   if m.navigationLocked:
     if cmd==7:abuRelease()
@@ -254,6 +282,7 @@ proc menu*(m:var Model) =
     m.query = ""
     m.hits = @[]
     m.partial=false
+    m.historySearch = HistorySearch(bot:m.scope.bot,local:cmd==3)
     m.searchRange = if cmd==3:allRoles else:thisChat
     m.note = ""
   else:

@@ -81,6 +81,7 @@ import local.abu.data.DocumentScope
 import local.abu.data.DocumentSelection
 import local.abu.data.TaskScheduleClient
 import local.abu.data.reminderDraft
+import local.abu.data.summary
 import local.abu.ui.ChatSession
 import local.abu.ui.ChatState
 import local.abu.ui.model.BotsState
@@ -136,6 +137,9 @@ internal fun ChatDetailScreen(
         local.abu.ui.model.SessionModelSeed(null, null)
     },
     isDocumentOwnerCurrent: () -> Boolean = { true },
+    onLocateHistory: (ChatMessage) -> Unit = {},
+    focusedHistory: ChatMessage? = null,
+    onCloseFocusedHistory: () -> Unit = {},
     onApps: () -> Unit,
 ) {
     val listState = rememberLazyListState()
@@ -153,11 +157,14 @@ internal fun ChatDetailScreen(
     var editingMessage by remember { mutableStateOf<ChatMessage?>(null) }
     var editDraft by remember { mutableStateOf("") }
     var searchOpen by remember { mutableStateOf(false) }
+    var historySearchOpen by remember { mutableStateOf(false) }
+    var exportRequested by remember { mutableStateOf(false) }
     var searchQuery by remember { mutableStateOf("") }
     var searchCursor by remember { mutableIntStateOf(0) }
     var copiedKey by remember { mutableStateOf<String?>(null) }
     var showSessionList by remember { mutableStateOf(false) }
     var showActions by remember { mutableStateOf(false) }
+    var showEarlySummary by remember(state, client, token) { mutableStateOf(false) }
     var replyMenuId by remember { mutableStateOf<String?>(null) }
     var distillConfirmMessageId by remember { mutableStateOf<String?>(null) }
     var expandedReplyId by remember { mutableStateOf<String?>(null) }
@@ -215,6 +222,9 @@ internal fun ChatDetailScreen(
     val foreground = lifecycle == State.RESUMED
     fun documentOwnerCurrent() = isCurrentConversation() && isDocumentOwnerCurrent()
     fun documentForeground() = lifecycleOwner.lifecycle.currentState == State.RESUMED
+    LaunchedEffect(foreground) {
+        if (!foreground) showEarlySummary = false
+    }
     val activeSessionTitle = sessions.firstOrNull { it.id == state.sessionId }?.title
         ?: if (state.sessionId == DEFAULT_SESSION_ID) "默认对话" else "对话"
     var memoryPage by remember { mutableStateOf<MemoryPage?>(null) }
@@ -272,6 +282,33 @@ internal fun ChatDetailScreen(
             if (rememberPrompt != null && state.draft == rememberPrompt) state.draft = ""
             rememberPrompt = null
         }) { memoryPage = null; rememberPrompt = null }
+    }
+    if (historySearchOpen) {
+        ChatHistorySearch(
+            client, token, bot, bots, state.sessionId, searchQuery,
+            sessionTitle = { role, id ->
+                session.sessionsForBot(role).firstOrNull { it.id == id }?.title ?: fallbackHistorySessionTitle(id)
+            },
+            isCurrent = ::documentOwnerCurrent,
+            onUnauthorized = onUnauthorized,
+            onLocate = { original ->
+                historySearchOpen = false
+                searchOpen = false
+                searchQuery = ""
+                onLocateHistory(original)
+            },
+        ) { historySearchOpen = false }
+    }
+    ChatExportAction(exportRequested, client, token, bot.id, state.sessionId, activeSessionTitle,
+        ::documentOwnerCurrent, onUnauthorized) { exportRequested = false }
+    focusedHistory?.takeIf { it.botId == bot.id && it.sessionId == state.sessionId }?.let { original ->
+        val jump = state.messages.indexOfFirst { it.id == original.id }.takeIf { it >= 0 }
+        FocusedHistoryMessage(original, activeSessionTitle, onCloseFocusedHistory, jump?.let { index ->
+            {
+                onCloseFocusedHistory()
+                scope.launch { listState.scrollToItem(index + if (state.hasMore) 1 else 0) }
+            }
+        })
     }
     fun messageStartIndex() = if (state.hasMore) 1 else 0
     val headerOffset = messageStartIndex()
@@ -370,7 +407,8 @@ internal fun ChatDetailScreen(
     }
 
     val visibleDetail = foreground && LocalWindowInfo.current.isWindowFocused &&
-        !showSessionList && !showActions && !searchOpen && !showCollaboration && collabReminderTarget == null &&
+        !showSessionList && !showActions && !searchOpen && !historySearchOpen &&
+        !exportRequested && focusedHistory == null && !showCollaboration && collabReminderTarget == null &&
         memoryPage == null && editingMessage == null && pendingDelete == null && !confirmClear &&
         !showDocuments && documentSourcesFor == null && missingDocumentTurn == null &&
         distillConfirmMessageId == null && !menuOpen && !composerMenuOpen && messageMenuId == null && replyMenuId == null
@@ -599,6 +637,7 @@ internal fun ChatDetailScreen(
                     // The focused dialog consumed the confirmation before handing off. Its normal
                     // dismissal must not gate the accepted reply on either window's focus.
                     canGenerate = { documentOwnerCurrent() && documentForeground() && documentRoute() == route },
+                    documentIds = selection.documentIds,
                 )
             } catch (e: CancellationException) {
                 if (replyStarted && scope.isActive && documentOwnerCurrent()) scope.launch { refreshDocumentHistory() }
@@ -1214,6 +1253,9 @@ internal fun ChatDetailScreen(
                     },
                     contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp),
                 ) { Text("关闭") }
+            }
+            TextButton(onClick = { keyboard?.hide(); historySearchOpen = true }, enabled = token.isNotBlank()) {
+                Text("搜索全历史")
             }
             if (matchingIndices.isNotEmpty()) Row(
                 Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 12.dp),
@@ -2123,15 +2165,21 @@ internal fun ChatDetailScreen(
                 val sources = sourceTurn?.documentSources.orEmpty()
                 if (sources.isEmpty()) Text("该条消息的来源已不可用。")
                 else LazyColumn(Modifier.heightIn(max = 360.dp)) {
-                    item { Text(sources.first().name) }
-                    items(sources, key = { it.segment }) { source ->
-                        TextButton(onClick = {
-                            if (documentOwnerCurrent() && sourceTurn != null) {
-                                documentOrigin = DocumentLocation(source, sourceTurn.botId, sourceTurn.sessionId)
-                                documentSourcesFor = null
-                                showDocuments = true
-                            }
-                        }) { Text(position(source.segment, source.page)) }
+                    sources.groupBy { it.documentId }.values.forEachIndexed { index, group ->
+                        val first = group.first()
+                        item(key = first.documentId) {
+                            val label = if (first.scope == local.abu.data.DocumentArea.Library) "个人库" else "会话临时"
+                            Text("${index + 1}. ${first.name} · $label")
+                        }
+                        items(group, key = { it.documentId + "/" + it.segment }) { source ->
+                            TextButton(onClick = {
+                                if (documentOwnerCurrent() && sourceTurn != null) {
+                                    documentOrigin = DocumentLocation(source, sourceTurn.botId, sourceTurn.sessionId)
+                                    documentSourcesFor = null
+                                    showDocuments = true
+                                }
+                            }) { Text(position(source.segment, source.page)) }
+                        }
                     }
                 }
             },
@@ -2161,8 +2209,16 @@ internal fun ChatDetailScreen(
             }) { Text("放弃核对") } },
         )
     }
-    BackHandler(enabled = showSessionList || showActions) {
-        if (showSessionList) showSessionList = false else showActions = false
+    BackHandler(enabled = showSessionList || showActions || searchOpen) {
+        when {
+            showSessionList -> showSessionList = false
+            showActions -> showActions = false
+            else -> {
+                keyboard?.hide()
+                searchOpen = false
+                searchQuery = ""
+            }
+        }
     }
     AnimatedVisibility(
         visible = showSessionList,
@@ -2242,7 +2298,7 @@ internal fun ChatDetailScreen(
                     ),
                     ChatDetailAction(
                         label = if (searchOpen) "关闭搜索" else "搜索消息",
-                        secondary = "只在当前会话内查找",
+                        secondary = "查找已加载的正文、回复与材料名",
                         enabled = state.messages.isNotEmpty() || searchOpen,
                         onClick = {
                             showActions = false
@@ -2252,6 +2308,35 @@ internal fun ChatDetailScreen(
                             } else {
                                 searchOpen = true
                             }
+                        },
+                    ),
+                    ChatDetailAction(
+                        label = "全历史搜索",
+                        secondary = "按角色、会话和时间查找服务端消息",
+                        enabled = token.isNotBlank(),
+                        onClick = {
+                            showActions = false
+                            keyboard?.hide()
+                            historySearchOpen = true
+                        },
+                    ),
+                    ChatDetailAction(
+                        label = "查看早期摘要",
+                        secondary = "只读查看当前会话的早期摘录",
+                        enabled = token.isNotBlank(),
+                        onClick = {
+                            keyboard?.hide()
+                            showEarlySummary = true
+                        },
+                    ),
+                    ChatDetailAction(
+                        label = "导出当前会话",
+                        secondary = "将完整历史保存为本地文本",
+                        enabled = token.isNotBlank(),
+                        onClick = {
+                            showActions = false
+                            keyboard?.hide()
+                            exportRequested = true
                         },
                     ),
                     ChatDetailAction(
@@ -2301,6 +2386,22 @@ internal fun ChatDetailScreen(
                         },
                     ),
                 ),
+            )
+        }
+    }
+    if (showActions && showEarlySummary && foreground) {
+        val summaryVersion = revision?.version
+        key(state, client, token) {
+            ChatEarlySummaryDialog(
+                sessionTitle = activeSessionTitle,
+                version = summaryVersion,
+                isCurrent = {
+                    showActions && showEarlySummary && documentForeground() && documentOwnerCurrent() &&
+                        session.snapshot(bot.id)?.sessions?.get(state.sessionId)?.version == summaryVersion
+                },
+                onUnauthorized = onUnauthorized,
+                onClose = { showEarlySummary = false },
+                load = { client.summary(token, bot.id, state.sessionId) },
             )
         }
     }

@@ -1,6 +1,6 @@
 ## Only the network thread touches sockets. Jobs contain immutable snapshots,
 ## never a reference to the window or the UI model.
-import std/[atomics, json, monotimes, strutils, times, uri, unicode]
+import std/[atomics, json, monotimes, strutils, times, uri, unicode, os, tempfiles, locks, sets]
 import ./[protocol,services,materials,document_file]
 when defined(windows):
   import std/httpcore
@@ -35,15 +35,24 @@ type
     directory*:string
     document*: DocumentRequest
     documentTurn*: string
+    documentIds*: seq[string]
+    retryDocument*: Message
+    remoteSearch*: bool
+    exportPath*: string
+    lookupTicket*: LookupTicket
+  ExportOutput = ref object
+    file: File
   MissingChat* = enum noMissingChat, missingBot, missingSession, missingSyncRoute
   Update* = object
     missing*:MissingChat
     phase*: Phase
     epoch*: uint64
-    status*: int
+    status*, exported*: int
     snapshot*:ChatSnapshot
     hasPage*:bool
-    delta*, token*: string
+    delta*, token*, searchCursor*: string
+    lookup*: seq[LookupStep]
+    browser*, browserIdentity*: string
     list*: seq[Choice]
     page*: Page
     material*:Material
@@ -64,6 +73,8 @@ type
     missing:MissingChat
 
 var
+  exportLock: Lock
+  committedExport:uint64
   jobs: Channel[Job]
   updates: Channel[Update]
   current: Atomic[uint64]
@@ -72,6 +83,14 @@ var
   syncUpdates:Channel[Update]
   syncCurrent:Atomic[uint64]
   syncThread {.threadvar.}:bool
+
+initLock(exportLock)
+
+proc abandonExport*(epoch:uint64):bool =
+  withLock exportLock:
+    if committedExport==epoch:return false
+    current.store(epoch+1)
+    return true
 
 proc activeEpoch():uint64 =
   if syncThread:syncCurrent.load() else:current.load()
@@ -116,8 +135,16 @@ else:
       result.destroyContext()
       raise newException(IOError, "certificate configuration failed")
 
+const
+  # Four 512-segment documents can repeat a 120-rune filename per citation.
+  # Go can JSON-escape each rune to six bytes, even for ASCII such as '<'.
+  chatMessageBytes = 3 * 1024 * 1024
+  documentFrameBytes = chatMessageBytes + 64
+  # Go may send one delta frame per rune as well as the terminal message.
+  documentStreamBytes = documentFrameBytes + 16000 * (6 + "event: delta\ndata: {\"delta\":\"\"}\n\n".len)
+
 proc exchange(client: NativeClient, job: Job, path, token: string,
-              body = "", post = false, verb=HttpGet, binary=false): Future[JsonNode] {.async.} =
+              body = "", post = false, verb=HttpGet, binary=false, messageRows=0): Future[JsonNode] {.async.} =
   require(activeEpoch() == job.epoch)
   # Endpoint and authentication are a single immutable job snapshot. Only
   # /auth/login + its same-origin /auth/me can run before a binding exists.
@@ -127,7 +154,7 @@ proc exchange(client: NativeClient, job: Job, path, token: string,
     require(job.binding.matches(job.server,job.username,job.token))
     if path==todoPath & "/data": require(token!=job.token and opaque(token,140))
     else: require(token==job.token)
-  let stream = job.phase == streaming
+  let stream = job.phase == streaming and path=="chat/replies/stream"
   let picture = job.phase==business and job.op==webScreen
   let accept = if stream: "text/event-stream" elif picture: "image/jpeg" else: "application/json"
   let httpVerb = if post: HttpPost else: verb
@@ -158,7 +185,10 @@ proc exchange(client: NativeClient, job: Job, path, token: string,
       var error = newException(ServiceError,"service")
       error.status = if code==401 and path==todoPath & "/data": 419 else: code
       raise error
-  let missing = job.phase in {following,loadingSessions,loadingPage} and code in [404,405]
+  let lookupStream = stream and parseJson(job.body){"autoLookup"}.getBool
+  let lookupRead = (job.phase in {searching,locating} and (job.remoteSearch or job.target.remote)) or
+    job.phase in {exporting,loadingSummary,handoffWork} or lookupStream
+  let missing = lookupRead and code in [400,403,404,405,501] or job.phase in {following,loadingSessions,loadingPage} and code in [404,405]
   if code == 401: raise newException(Unauthorized, "unauthorized")
   let docExchange = job.phase == documentWork or job.documentTurn != ""
   let docError = docExchange and code notin [200,201]
@@ -167,7 +197,7 @@ proc exchange(client: NativeClient, job: Job, path, token: string,
     require(code == 204)
     return nil
   require(missing or docError or code == 200 or (code == 201 and
-    (job.phase in {posting,creating,creatingRole,business} or
+    (job.phase in {posting,creating,creatingRole,business,handoffWork} or
      (job.phase == documentWork and job.document.kind in {docUpload,docCopy}))))
   let mime=contentType.split(';',1)[0].toLowerAscii
   require(missing or docError or mime == accept)
@@ -175,6 +205,16 @@ proc exchange(client: NativeClient, job: Job, path, token: string,
     var error = newException(ServiceError,"document request failed")
     error.status = code
     raise error
+  let documentStream = stream and job.documentTurn != ""
+  let byteLimit =
+    if docError or missing: 4096
+    elif documentStream: documentStreamBytes
+    elif messageRows > 0: messageRows * chatMessageBytes + 1024
+    elif path.startsWith("chat/messages/") or (docExchange and job.phase in {posting,editing}):
+      chatMessageBytes
+    elif job.phase == documentWork and job.document.kind == docPreview: 8 * 1024 * 1024
+    elif job.phase == business: 4 * 1024 * 1024
+    else: 2 * 1024 * 1024
   var data: string
   var parser: Events
   var received, characters: int
@@ -194,17 +234,20 @@ proc exchange(client: NativeClient, job: Job, path, token: string,
       var error = newException(ServiceError,"document request failed")
       error.status = code
       raise error
-    if missing:require(received<=4096)
-    require(received <= (if job.phase in {loadingPage,checking,searching,locating,recovering,following}: 10 elif job.phase==business: 4 else: 2)*1024*1024)
+    require(received <= byteLimit)
     if stream and not docError:
-      # A full summary may cite 512 segments, repeating the filename per source.
-      for event in parser.feed(chunk,if job.documentTurn == "": 512*1024 else: 1024*1024):
+      for event in parser.feed(chunk,if documentStream: documentFrameBytes else: 512*1024):
         case event.kind
         of "delta":
           let delta = event.data.field("delta")
           characters += delta.runeLen
           require(characters <= 16000 and delta.len > 0)
           updates.send Update(epoch:job.epoch, phase:streaming, delta:delta)
+        of "lookup":
+          require(lookupStream)
+          let steps=event.data.lookupSteps()
+          require(steps.len>0)
+          updates.send Update(epoch:job.epoch,phase:streaming,lookup:steps)
         of "done": return event.data
         else: raise newException(IOError, "stream error")
     else: data.add chunk
@@ -220,6 +263,7 @@ proc exchange(client: NativeClient, job: Job, path, token: string,
           "document_quota","document_busy","document_no_match","document_summary_limit",
           "invalid_document_name","invalid_document","empty_document","unsafe_document",
           "document_limit","unsupported_document_format","pdf_extraction_unavailable",
+          "pdf_encrypted","pdf_no_text","pdf_extraction_timeout",
           "invalid_document_query","invalid_document_scope","invalid_document_selection",
           "invalid_document_preview","document_source_conflict","reply_in_progress"]:
         error.code = reason
@@ -233,6 +277,11 @@ proc exchange(client: NativeClient, job: Job, path, token: string,
     let reason=if mime=="application/json" and data.len>0:parseJson(data){"error"}.getStr else:""
     if code==404 and reason=="bot_not_found":error.missing=missingBot
     elif code==404 and reason=="session_not_found":error.missing=missingSession
+    elif lookupRead:
+      if path == "chat/search" and code in [404,405,501] and reason in ["","not_found","method_not_allowed"]:
+        error.code = "legacy_search"
+      elif path.startsWith("chat/messages/") and code in [404,405,501]:
+        error.code = if reason == "message_not_found": "stale_hit" else: "missing_message"
     elif path.startsWith("chat/sync?") and reason in ["","not_found","method_not_allowed"]:
       error.missing=missingSyncRoute
     raise error
@@ -242,14 +291,46 @@ proc exchange(client: NativeClient, job: Job, path, token: string,
   require(not stream and validateUtf8(data) == -1)
   return parseJson(data)
 
-proc readPage(client:NativeClient, job:Job, scope:Scope, before:string):Future[Page] {.async.} =
+proc readPage(client:NativeClient, job:Job, scope:Scope, before:string,retryCheck=false):Future[Page] {.async.} =
   require(validId(scope.bot) and validId(scope.session))
-  var path = "chat/messages?botId=" & scope.bot & "&sessionId=" & scope.session &
-    "&limit=" & $pageSize
+  let count = if retryCheck: 1 else: pageSize
+  var path = "chat/messages?botId=" & scope.bot & "&sessionId=" & scope.session & "&limit=" & $count
   if before != "": path.add "&before=" & encodeUrl(before)
-  return history(await client.exchange(job,path,job.token), scope)
+  return history(await client.exchange(job,path,job.token,messageRows=count), scope)
 
-proc execute(client: NativeClient, job: Job): Future[Update] {.async.} =
+proc readMessage(client: NativeClient, job: Job, scope: Scope, id:string):Future[Message] {.async.} =
+  let path = "chat/" & messagePath(id) & "?botId=" & scope.bot & "&sessionId=" & scope.session
+  result = (await client.exchange(job,path,job.token)).parseMessage(
+    Scope(bot:scope.bot,session:scope.session))
+  require(result.id==id)
+
+proc exportSources(client:NativeClient,job:Job,row:Message):Future[JsonNode] {.async.} =
+  result = newJArray()
+  var previous:DocumentPage
+  for citation in row.documentSources:
+    var refInfo = %*{"documentId":citation.id,"name":citation.name,"segment":citation.segment,
+      "scope":(if citation.area==libraryDocs: "library" else: "temporary")}
+    if citation.page!=0: refInfo["page"] = %citation.page
+    var call=citation.sourceRequest(job.scope)
+    call.offset=((citation.segment-1) div 50)*50
+    call.limit=50
+    try:
+      if previous.info.id!=call.id or previous.parts.len==0 or
+          previous.parts[0].segment!=call.offset+1:
+        previous = DocumentPage()
+        let j = await client.exchange(job,documentPath(call,job.scope),job.token)
+        previous = j.documentPage(call)
+      let position=citation.segment-call.offset-1
+      require(position in 0..previous.parts.high)
+      let part=previous.parts[position]
+      require(previous.info.name==citation.name and part.page==citation.page)
+      refInfo["text"] = %part.text
+    except ServiceError as error:
+      if error.status notin [403,404,405,501]:raise
+      refInfo["note"] = %"原段落目前不可读取，保留历史来源位置"
+    result.add refInfo
+
+proc execute(client: NativeClient, job: Job, exportFile:ExportOutput=nil): Future[Update] {.async.} =
   let scope = job.scope
   result = Update(epoch:job.epoch, phase:job.phase, status:200)
   case job.phase
@@ -415,6 +496,77 @@ proc execute(client: NativeClient, job: Job): Future[Update] {.async.} =
     if job.phase == clearing: require(j{"deletedCount"}.getInt(-1) >= 0)
     else: require(j.flag("deleted") and j.field("id") ==
       (if job.phase == deleting: scope.session else: scope.message))
+  of exporting:
+    var before=""
+    var visited:HashSet[string]
+    require(exportFile.file!=nil)
+    exportFile.file.writeLine $(%*{"type":"abu-chat","version":1,"order":"newest-first",
+      "botId":scope.bot,"sessionId":scope.session,
+      "note":"按历史分页导出。引用按原消息 ID 和时间对应；普通附件接口仅返回名称。"})
+    while true:
+      let page = await client.readPage(job,scope,before)
+      for i in countdown(page.rows.high,0):
+        let row=page.rows[i]
+        require(activeEpoch()==job.epoch and not visited.containsOrIncl(row.id))
+        let sources=await client.exportSources(job,row)
+        var entry= %*{"id":row.id,"createdAt":row.created,"content":row.content,
+          "reply":row.reply,"replyStatus":row.status}
+        if row.material!="":
+          entry["material"] = %*{"name":row.material,"note":"服务端历史仅提供附件名称"}
+        if row.quote!="":
+          entry["quote"] = %*{"messageId":row.quote,"createdAt":row.quoteCreated}
+        if sources.len>0: entry["documentSources"] = sources
+        elif row.documentId!="":
+          entry["documentSources"] = %*{"documentIds":row.documentIds,"note":"此轮没有可读取的段落位置"}
+        if row.lookup.len>0:
+          var trail=newJArray()
+          for step in row.lookup:
+            trail.add %*{"tool":step.tool,"status":step.status,"route":step.route,"sources":step.sources}
+          entry["lookup"] = trail
+        require(exportFile.file!=nil and activeEpoch()==job.epoch)
+        exportFile.file.writeLine $entry
+        inc result.exported
+      if page.before=="":break
+      require(page.before!=before)
+      before=page.before
+  of loadingSummary:
+    let data=await client.exchange(job,"chat/summary?botId=" & scope.bot & "&sessionId=" & scope.session,job.token)
+    require(data.field("botId")==scope.bot and data.field("sessionId")==scope.session)
+    result.resource=data.field("summary")
+    require(result.resource.runeLen<=8000)
+  of handoffWork:
+    let ticket=job.lookupTicket
+    let action=job.before
+    require(validId(ticket.id) and validId(scope.message) and action in ["open","browser","cancel"])
+    if action!="cancel": require(ticket.expires>getTime().toUnix)
+    let body= %*{"botId":scope.bot,"sessionId":scope.session,"messageId":scope.message,
+      "ticket":ticket.id,"action":(if action=="cancel": "cancel" else: "open")}
+    let row=(await client.exchange(job,"chat/replies/handoff",job.token,$body,true)).parseMessage(scope)
+    require(row.status=="completed")
+    result.message=row
+    if action=="cancel":
+      require(row.ticket.id=="")
+      return
+    var opened=ticket
+    opened.opened=true
+    require(row.ticket==opened)
+    let browser=await client.exchange(job,"browser",job.token)
+    validate(webStatus,scope,"",nil,browser)
+    require(browser.flag("enabled"))
+    for identity in browser["identities"]:
+      if identity.opt("ownerBotId")!=scope.bot or identity.revision.int64!=ticket.revision:continue
+      for grant in identity["grants"]:
+        if grant.getStr==scope.bot: result.browserIdentity = $identity
+    require(result.browserIdentity!="" and ticket.expires>getTime().toUnix)
+    if action=="browser":
+      let identity=parseJson(result.browserIdentity)
+      require(not identity{"session","open"}.getBool)
+      let id=identity.field("id")
+      let route=endpoint(webOpen,scope,id,"","")
+      let openedBrowser=await client.exchange(job,route.path,job.token,$(%*{"url":ticket.url}),true)
+      validate(webOpen,scope,id,nil,openedBrowser)
+      require(openedBrowser.field("url")==ticket.url)
+      result.browser = $openedBrowser
   of loadingPage, checking, recovering:
     result.page = await client.readPage(job,scope,job.before)
   of locating, searching:
@@ -434,8 +586,47 @@ proc execute(client: NativeClient, job: Job): Future[Update] {.async.} =
         if session.id==target.session: allowed=true
       require(allowed)
       let destination=Scope(bot:target.bot,session:target.session)
-      result.page=await client.readPage(job,destination,target.before)
+      if target.remote:
+        let row = await client.readMessage(job,destination,target.id)
+        require(row.created == target.created)
+        let matched = if target.match == "reply": row.reply else: row.content
+        require(unicode.toLower(job.body) in unicode.toLower(matched) and
+          not row.usesSource and row.taskDelivery=="" and row.material=="" and row.quote=="" and
+          row.reminder=="" and row.documentId=="")
+        result.page = Page(rows: @[row])
+      else:
+        result.page=await client.readPage(job,destination,target.before)
       result.target=target
+      return
+    if job.remoteSearch:
+      let query = parseJson(job.body)
+      let bot = query.field("botId")
+      let session = query.field("sessionId",optional=true)
+      let role = roles.label(bot)
+      var allowed = false
+      for candidate in roles:
+        if candidate.id == bot: allowed = true
+      require(validId(bot) and allowed)
+      let directory = choices(await client.exchange(job,"chat/sessions?botId=" & bot,job.token),bot)
+      let j = await client.exchange(job,"chat/search",job.token,job.body,true)
+      require(j.field("sessionId",optional=true) == session)
+      let rows = j{"hits"}
+      require(rows != nil and rows.kind == JArray and rows.len <= 20)
+      for item in rows:
+        let sid = item.field("sessionId")
+        let id = item.field("messageId")
+        let created = item.field("createdAt")
+        let matched = item.field("match")
+        let excerpt = item.field("excerpt")
+        require(validId(sid) and (session == "" or session == sid) and id.len in 1..128 and
+          matched in ["content","reply"] and excerpt.runeLen <= 120 and created.len in 1..96)
+        result.hits.add Hit(epoch:job.epoch,bot:bot,role:role,session:sid,title:directory.label(sid),
+          id:id,created:created,match:matched,snippet:excerpt,remote:true)
+      if j.flag("hasMore"):
+        let cursor = j.field("nextCursor")
+        require(rows.len > 0 and cursor.len in 1..19 and cursor.allCharsInSet(Digits) and
+          cursor.parseBiggestInt > 0 and cursor != query.field("cursor",optional=true))
+        result.searchCursor = cursor
       return
     var reads=1
     let needle=unicode.toLower(job.body)
@@ -469,9 +660,9 @@ proc execute(client: NativeClient, job: Job): Future[Update] {.async.} =
       for i in countdown(page.rows.high,0):
         let row=page.rows[i]
         let text=row.content & "\n" & row.reply
-        if needle in unicode.toLower(text):
+        if needle in unicode.toLower(text & "\n" & row.material):
           hit.id=row.id
-          hit.snippet=text.runeSubStr(0,80)
+          hit.snippet=(if needle in unicode.toLower(row.material): "材料 · " & row.material else: text).runeSubStr(0,80)
           result.hits.add hit
           if result.hits.len==80:
             result.partial=true
@@ -495,9 +686,22 @@ proc execute(client: NativeClient, job: Job): Future[Update] {.async.} =
         result.message.material == body{"material","name"}.getStr and
         result.message.documentId == job.documentTurn)
       if job.documentTurn != "":
-        for key in ["id","mode","modelId","destinationId","selectionId"]:
-          require(j{"document"}.field(key) == body{"document"}.field(key))
+        require(j{"document"} == body{"document"} and result.message.documentIds==job.documentIds)
   of streaming:
+    if job.retryDocument.id!="":
+      var latest:Message
+      try:
+        latest=await client.readMessage(job,scope,job.retryDocument.id)
+      except ServiceError as error:
+        if error.status notin [404,405,501] or error.code!="":raise
+        # A service without the exact message route can still confirm its latest turn.
+        let page=await client.readPage(job,scope,"",retryCheck=true)
+        if page.rows.len>0:latest=page.rows[^1]
+      if latest!=job.retryDocument:
+        var error=newException(ServiceError,"document turn changed")
+        error.status=409
+        error.code="document_selection_changed"
+        raise error
     let j = await client.exchange(job,"chat/replies/stream",job.token,job.body,true)
     # b0f3215 accepts runId for cancellation but omits it on done.
     # Never publish such an answer directly: validate the other IDs and
@@ -506,7 +710,8 @@ proc execute(client: NativeClient, job: Job): Future[Update] {.async.} =
     result.unbound = j.kind == JObject and not j.hasKey("runId")
     if result.unbound: expected.run = ""
     result.message = j.parseMessage(expected)
-    require(result.message.status in ["completed","interrupted"] and result.message.documentId == job.documentTurn)
+    require(result.message.status in ["completed","interrupted"] and result.message.documentId == job.documentTurn and
+      result.message.documentIds == job.documentIds)
     if job.documentTurn != "" and result.message.status == "completed":
       require(result.message.documentSources.len > 0)
   of stopping:
@@ -516,7 +721,7 @@ proc execute(client: NativeClient, job: Job): Future[Update] {.async.} =
     discard j.flag("cancelled")
   of idle: discard
 
-proc transfer(job: Job): Update =
+proc transferRequest(job: Job, exportFile:ExportOutput=nil): Update =
   if job.phase==rendering:
     let epoch=job.epoch
     let item=readMaterial(job.pdfPath,job.pageNumber,proc():bool = activeEpoch()!=epoch)
@@ -525,13 +730,13 @@ proc transfer(job: Job): Update =
     let value = readDocumentFile(job.before)
     return Update(epoch:job.epoch,phase:documentWork,status:(if value.code == "": 200 else: 0),
       code:value.code,document:DocumentResult(name:value.name,raw:value.raw))
-  let deadline = getMonoTime() + initDuration(seconds=if job.phase == streaming: 150 else: 20)
+  let deadline = getMonoTime() + initDuration(seconds=if job.phase in {streaming,exporting}: 150 elif job.phase==handoffWork: 75 else: 20)
   when defined(windows):
-    result = NativeClient(deadline:deadline).execute(job)
+    result = NativeClient(deadline:deadline).execute(job,exportFile)
   else:
     let ctx = if job.server.startsWith("https://"): context(job.server) else: nil
     let client = newAsyncHttpClient(maxRedirects=0, sslContext=ctx)
-    let pending = client.execute(job)
+    let pending = client.execute(job,exportFile)
     # Dial may still be pending when a new chat invalidates this job.
     # Keep the TLS context alive until that future actually settles.
     pending.addCallback(proc() =
@@ -543,6 +748,34 @@ proc transfer(job: Job): Update =
         client.close()
         raise newException(IOError, "obsolete or timed out")
     result = pending.read()
+
+proc exportFlush(file:File):cint {.importc:"fflush",header:"<stdio.h>".}
+
+when defined(windows):
+  proc driveType(path:WideCString):uint32 {.stdcall,importc:"GetDriveTypeW",dynlib:"kernel32".}
+  proc publishLocal(src,dest:WideCString):int32 {.stdcall,importc:"MoveFileW",dynlib:"kernel32".}
+
+proc transfer(job:Job):Update =
+  if job.phase!=exporting: return transferRequest(job)
+  let path=job.exportPath
+  require(path.isAbsolute and not fileExists(path) and not symlinkExists(path) and not dirExists(path))
+  when defined(windows):
+    require(path.len>3 and path[0] in Letters and path[1]==':' and path[2] in {'/','\\'} and
+      driveType(newWideCString(path[0..1] & "\\")) in [2'u32,3'u32,6'u32])
+  let (file,tmp)=createTempFile(".abu-export-",".tmp",path.parentDir)
+  defer: discard tryRemoveFile(tmp)
+  let output=ExportOutput(file:file)
+  try:
+    result=transferRequest(job,output)
+    require(exportFlush(file)==0)
+  finally:
+    output.file=nil
+    file.close()
+  withLock exportLock:
+    require(activeEpoch()==job.epoch)
+    when defined(windows):require(publishLocal(newWideCString(tmp),newWideCString(path))!=0)
+    else:createHardlink(tmp,path)
+    committedExport=job.epoch
 
 proc networkLoop(queue:var Channel[Job], results:var Channel[Update]) =
   while true:

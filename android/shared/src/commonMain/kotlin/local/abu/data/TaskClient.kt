@@ -78,9 +78,12 @@ class TaskClient(
     suspend fun listAllPage(token: String, before: String?): TaskList =
         fetch(token, HttpMethod.Get, "", listLimit, allBots = true, before = before) { parseList(it, null) }
 
-    suspend fun detail(token: String, id: String, botId: String? = null): TaskDetail {
+    suspend fun detail(token: String, id: String, botId: String? = null, sessionId: String? = null): TaskDetail {
         val scope = botId?.let(::validateBotId) ?: DEFAULT_BOT_ID
-        return fetch(token, HttpMethod.Get, "/${validateId(id)}", detailLimit, queryBot = botId) { parseDetail(it, scope) }
+        return fetch(token, HttpMethod.Get, "/${validateId(id)}", detailLimit,
+            queryBot = botId, sessionId = sessionId?.let(::validateId)) { root ->
+            parseDetail(root, scope).also { require(sessionId == null || it.task.sessionId == sessionId) }
+        }
     }
 
     suspend fun cancel(token: String, id: String, botId: String? = null): TaskDetail {

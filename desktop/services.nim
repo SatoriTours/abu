@@ -6,6 +6,7 @@ const
   todoPath* = "apps/personal-todo"
   authBase = "https://accounts.google.com/o/oauth2/v2/auth?"
   safeChars = Letters + Digits + {'_','-'}
+  webMonitorContentLimit* = 300
   maxRevision* = 9007199254740991
 
 proc opaque*(s:string,limit:int):bool = s.len in 1..limit and s.allCharsInSet(safeChars)
@@ -178,6 +179,9 @@ proc validate*(op:Operation,s:Scope,id:string,b,j:JsonNode,scoped=true) =
     require(row.field("kind") in ["ai_task","reminder","web_monitor"] and
       row.field("status") in ["paused","active","finished"] and row.field("frequency") in ["once","weekly","daily"])
     for field in ["runAt","localTime","timeZone","lastAt","nextAt","lastStatus"]:discard row.opt(field)
+    if row.field("kind")=="web_monitor":
+      row.bounded("content",webMonitorContentLimit)
+      require(row.field("frequency")=="daily" and row.flag("confirmed") and lookupUrl(row.field("targetUrl")))
     if row.opt("lastTaskId")!="": require(validId(row.field("lastTaskId")))
   proc summary(row:JsonNode) =
     require(validId(row.field("id")) and row.field("from").len<=4096 and row.field("subject").len<=8192 and
@@ -234,7 +238,7 @@ proc validate*(op:Operation,s:Scope,id:string,b,j:JsonNode,scoped=true) =
     if op==taskAdd: require(row.field("content")==b.field("content"))
   of planList,planHistory:
     discard j.opt("nextBefore")
-    for row in j.rows("plans",100): plan(row)
+    for row in j.rows("plans",100,bySession=true): plan(row)
   of planRead,planAdd,planPause:
     let row=j{"plan"}
     plan(row)

@@ -1,9 +1,9 @@
 # 开发环境聊天记录
 
-个人文字记录已扩展为可配置的模型聊天。真实回复接入见 model-adapter.md；基础文本后台任务的开发 API 和 Android 共享客户端见下文。安卓任务 UI 已接入并完成开发者自测，真实后端与设备闭环待独立验收。
+本文记录开发环境的聊天、会话和文本任务协议。模型回复的配置与调试见[模型适配器](model-adapter.md)。
 
 ## 启动
-家庭账号模式是默认入口：设置 ABU_HOUSEHOLD_INVITE 后运行 go run ./cmd/abu，安卓在设置页用注册/登录得到的会话令牌访问；从空目录到两个成员聊天的完整步骤见 household.md。
+家庭账号模式是默认入口。设置 `ABU_HOUSEHOLD_INVITE` 后运行 `go run ./cmd/abu`，家庭成员可在安卓账号入口注册或登录，客户端保存会话令牌。从空目录到两个成员聊天的完整步骤见[家庭账号](household.md)。
 旧本机开发模式仍可用：通过本机环境设置 ABU_DEV_TOKEN（至少 32 字节的随机值），可选 ABU_DATA_DIR 指定私有目录，然后执行 go run ./cmd/abu；该令牌只能访问数据根目录里的旧记录，不能访问任何账号空间。
 不要把令牌或密码写入仓库、命令日志或公开截图。未配置 ABU_DEV_TOKEN 时旧记录接口不开放，但家庭账号仍可用。
 安卓 Debug 设置页填写服务端地址与应用令牌后即可在聊天页保存记录。
@@ -18,9 +18,9 @@
 - `GET /api/chat/messages/{id}?botId=...&sessionId=...`：按精确角色和会话读取单条消息；角色、会话或消息不匹配均返回 404，不跨角色或会话定位，供检索结果直接打开原消息。
 - `POST /api/chat/search`：请求体 `{query, botId?, sessionId?, from?, to?, limit?, cursor?}`，不接受查询参数。`query` 为 1–120 个 Unicode 字符的非空字面量，中文和英文大小写不敏感，`%`、`_`、引号等按普通字符匹配；省略 `sessionId` 时检索本角色全部会话，指定时只检索该会话；结果按新到旧。`from`/`to` 为 RFC3339 的半开区间 `[from,to)`；`limit` 默认 20、最大 50；`cursor` 是稳定的正整数行位置，通常直接回传上一页的 `nextCursor`，客户端续页须沿用同一 `query`、`botId`、`sessionId`、`from`、`to` 和 `limit`，服务端不会把筛选条件绑定到游标；删除消息后仍可继续翻页，已删除消息不再返回。响应 `{hits:[{messageId,sessionId,createdAt,match,excerpt}], sessionId?, hasMore, nextCursor?}`，`match` 为 `content` 或 `reply`，`excerpt` 是命中处附近短摘录，含省略号不超过 120 字符。沿用自动查询的普通消息边界：附件、引用、提醒、任务投递、记忆指令和来源衍生回合不可检索；不返回附件正文、记忆或其他私密元数据，也不记录查询内容。错误码为 400 `invalid_search`/`invalid_cursor`/`invalid_bot_id`/`invalid_session_id`、404 `bot_not_found`/`session_not_found`、401 `unauthorized`、500 `storage_failed`。
 - `POST /api/chat/messages`：`{id, content, botId?, sessionId?}`；首次 201，相同 `id/content/sessionId` 重试 200，不重复保存。无累计消息条数限制；按角色/会话顺序索引分页，模型仅取该会话最近最多 20 轮，并按时间正序连续整轮纳入历史正文至多 32000 Unicode 码点（不含完整的当前问题及早期摘录、角色说明、记忆、引用、附件等独立来源；码点不是精确 Token 数）。紧邻上一完整长问答保持整轮，当前问题完整作为最后一轮，已完成且非来源的回复才纳入，重新生成不携带旧答。
-- `GET /api/chat/summary?botId=...&sessionId=...`：返回与回复注入相同边界和逻辑的实时早期摘录；候选限定为边界前最早 4 条和最近 128 条早期轮次中的普通用户原文，最多 8 条、每条 160 码点（含省略号），按最新提问补充相关中段并按时间排序，稳定去重，排除附件/引用/提醒/任务/记忆指令/忘记请求/来源衍生回合，不重复已纳入近期的行，不额外调用模型；删除或编辑来源实时生效，副本和已发请求不可撤回。
+- `GET /api/chat/summary?botId=...&sessionId=...`：返回与回复注入相同边界和逻辑的实时早期摘录。以边界前最早 4 条和最后 128 条早期轮次为基础，并按当前问题从两者之间查找最多 4 条相关原文。中段检索按小批释放 SQLite 连接，在账号和角色锁外排名，并随请求或登录会话取消。可选召回预算为 4 秒，超时可使用预算内取得的候选。呈现摘要或开始回复前复核会话版本，期间有消息变更时丢弃旧摘录。最终至多 8 条，每条 160 码点（含省略号），整份摘要至多 1600 码点，按时间排序并稳定去重，排除附件/引用/提醒/任务/记忆指令/忘记请求/来源衍生回合，不重复已纳入近期的行，不额外调用模型。删除或编辑来源实时生效，副本和已发请求不可撤回。
 - `PUT /api/chat/messages/{id}`：`{content, botId?, sessionId?}`；允许编辑该会话最新一条消息（非生成中），保存后清空原回复状态便于重发；非最新消息返回 409 `not_latest_message`。
-- `POST /api/chat/replies` 与 `POST /api/chat/replies/stream`：支持 `messageId`、`retry`、`regenerate`（允许对当前会话最新一条已完成消息重新生成）、`runId`、`botId`、`sessionId`；流式通过 SSE 推送 `delta`/`done`/`error`。单条回复上限 16000 Unicode 字符。
+- `POST /api/chat/replies` 与 `POST /api/chat/replies/stream`：支持 `messageId`、`retry`、`regenerate`（允许对当前会话最新一条已完成消息重新生成）、`runId`、`botId`、`sessionId`；流式通过 SSE 推送 `delta`/`done`/`error`。单条回复上限 16000 Unicode 字符。可选召回期间当前消息或回复轮次改变，或有效模型目标变化时，返回 409 `reply_context_changed`，刷新当前会话后可重新确认生成。
 - `POST /api/chat/replies/cancel`：按 `(botId, sessionId, messageId)` 及可选 `runId` 显式中止在途回复，防止迟到取消误杀新一轮重试；已生成部分以 `interrupted` 保留，可显式重试。
 - `DELETE /api/chat/messages/{id}` 与 `DELETE /api/chat/messages`：支持 `?botId=...&sessionId=...`，按会话删除单条消息或清空当前会话记录（回复生成中返回 409）。
 - 相同 id 不同内容返回 409；无令牌/错误令牌 401；输入无效 400。用户输入最多 4000 Unicode 字符，不接受 role 等额外字段。
@@ -29,9 +29,10 @@
 - 安卓设置页支持配置服务端地址（Debug 支持 `http://`/`https://`，Release 强制 `https://`）并通过 AndroidKeyStore AES-GCM 加密持久化访问令牌（重开自动恢复，支持一键清除）；未发送草稿按服务端身份、角色和会话持久化到应用私有存储，沿用原有退出时清理草稿的行为。
 - **发送回执不明**：Android 在 POST 前把原 ID、正文和草稿修订号原子保存到不参与备份的应用私有目录。每个服务端、账号、角色、会话各有一个待确认位置；家庭账号使用服务端确认的用户名，开发令牌使用身份摘要，记录中不存令牌。切换身份不会重放，切回原身份可继续核对。
 - 重开聊天详情可“查历史”，较早的记录可通过“加载更早消息”核对。只有 ID、正文、角色和会话均匹配才确认；没有查到不代表发送失败。也可点“重试原消息”，按原 ID 和原文幂等保存，不自动生成回复。待确认时仍可编辑下一条草稿，但不能以新 ID 覆盖旧记录；确认不会清除后来编辑的草稿。放弃本机记录需二次确认，不删除服务端消息，此后主动发送属于新消息。
-- 账号连接、长期记忆抽取、数据导出与生产级数据库仍待实现。
+- 家庭账号支持注册、登录、会话撤销和账号隔离。长期记忆支持手动管理，普通对话的低敏感偏好可在角色显式开启后有界提炼，默认关闭。[家庭账号](household.md) · [普通聊天的自动记忆](chat-collaboration.md#普通聊天的自动记忆)
+- 安卓和桌面支持导出当前会话。客户端用历史分页读取当前角色和会话，并按用户选定的本地位置保存，包含消息、回复、来源定位及仍可读取的引用文档段落。全账号自助导出仍未提供。管理员备份和恢复整个数据根目录有独立的运维流程。[备份、恢复与故障](household.md#备份恢复与故障)
 
-聊天文档与个人知识库的 API、确认流程和整本 PDF 缺口见[文档接口](documents.md)。
+聊天文档与个人知识库的 API、确认流程和整本 PDF 的限制见[文档接口](documents.md)。
 
 ## 续接、查询和监控
 
@@ -64,7 +65,6 @@
 - 写入故障会暂停 worker 并拒绝新写入；同进程仍可读取最后确认的记录（`storageAvailable:false`）。运行结果未能确认落盘时显示 `interrupted/storage_uncertain`，不会伪报完成。启动时如果任务快照无效或无法保存恢复状态，只禁用任务，不影响已正常初始化的聊天和健康检查。任务 API 仍要求令牌：缺少或错误令牌返回 401；令牌正确返回 503 `storage_unavailable`，不返回空列表。后端保留原快照，不启动任务 worker 或自动重试；修复快照路径和可写性后再重启。同一空间只允许一个服务进程；备份、故障恢复需使用完整一致的数据目录。
 - Android 共享层提供 `TaskClient(http)` 的 `create/list/detail/cancel` 方法。使用现有禁止重定向的 `createHealthHttpClient()`，调用方负责关闭 HTTP 客户端。客户端不自动重试或持久化提交；UI 必须保留未确认提交的原 ID 和正文（即使 HTTP 请求超时也重用），确认后用户若明确选择重跑则生成新 ID，旧记录不变。
 
-## 验证
-最新模型聊天闭环已在真实后端与获准模拟器通过开发者自测，详见 model-adapter.md。
-此前设备离线/检查工具退出137为历史失败，相关日志保留；后续恢复后已补发送/回复/历史恢复验证。
-Go race/test/vet/build、Android11项共享层测试与构建通过。独立验收未完成。
+## 历史验证记录
+
+早期模型聊天和基础文本后台任务接入阶段，在真实后端和当时获准的模拟器上进行了开发者自测。曾遇到设备离线和检查工具退出码 137，恢复后补测了发送、回复和历史恢复。该阶段的 Go race、test、vet、build 及 Android 共享层 11 项测试和构建通过。当时独立验收仍待完成。[模型适配器](model-adapter.md)

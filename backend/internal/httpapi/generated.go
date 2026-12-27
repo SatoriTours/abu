@@ -28,6 +28,8 @@ type genJob struct {
 	Name          string           `json:"name,omitempty"`
 	Request       string           `json:"request"`
 	BaseVersion   int              `json:"baseVersion,omitempty"`
+	RepairOf      string           `json:"repairOf,omitempty"`
+	RepairReason  string           `json:"repairReason,omitempty"`
 	BaseRevision  int64            `json:"baseRevision,omitempty"`
 	Instructions  string           `json:"instructions,omitempty"`
 	InputDocument json.RawMessage  `json:"inputDocument,omitempty"`
@@ -61,6 +63,9 @@ type generatedJobView struct {
 
 func (j genJob) view() generatedJobView {
 	v := generatedJobView{ID: j.ID, BotID: j.BotID, AppID: j.AppID, Kind: j.Kind, Name: j.Name, Request: j.Request, BaseVersion: j.BaseVersion, Status: j.Status, Error: j.Error}
+	if strings.HasPrefix(v.Error, "invalid_generated_output_") {
+		v.Error = "invalid_generated_output"
+	}
 	if j.Bundle != nil {
 		m := j.Bundle.manifest(j.AppID, 0)
 		v.Hash, v.Manifest = m.Hash, &m
@@ -168,6 +173,8 @@ func NewGenerated(path, token string, bots *Bots) *Generated {
 	mux.HandleFunc("GET /api/app-drafts/{id}", g.job)
 	mux.HandleFunc("GET /api/app-drafts/{id}/progress", g.progress)
 	mux.HandleFunc("POST /api/app-drafts/{id}/cancel", g.cancelJob)
+	mux.HandleFunc("GET /api/app-drafts/{id}/repair", g.repairDetails)
+	mux.HandleFunc("POST /api/app-drafts/{id}/repair", g.createJob)
 	mux.HandleFunc("GET /api/app-drafts/{id}/assets/{asset}", g.draftAsset)
 	mux.HandleFunc("POST /api/app-drafts/{id}/publish", g.publish)
 	mux.HandleFunc("GET /api/generated-apps", g.catalog)
@@ -222,13 +229,18 @@ func (j genJob) validRecord() bool {
 	switch j.Kind {
 	case "draft":
 		if !validGenName(j.Name) || j.BaseVersion < 0 || j.BaseVersion > genMaxVersions ||
-
 			j.InputDocument != nil || j.Proposal != nil {
 			return false
 		}
+		if j.RepairOf != "" || j.RepairReason != "" {
+			if !taskIDPattern.MatchString(j.RepairOf) || j.RepairOf == j.ID || draftRepairHint(j.RepairReason) == "" {
+				return false
+			}
+		}
 	case "proposal":
 		if !validGeneratedDocument(j.InputDocument) || j.BaseRevision < 0 ||
-			j.BaseRevision > todoMaxRevision || j.Bundle != nil || j.Publication != nil {
+			j.BaseRevision > todoMaxRevision || j.Bundle != nil || j.Publication != nil ||
+			j.RepairOf != "" || j.RepairReason != "" {
 			return false
 		}
 	default:
@@ -432,7 +444,7 @@ func (g *Generated) runNext(parent context.Context, provider model.Completer, ti
 		if result, reason := parseDraftOutput(output); reason == "" {
 			j.Status, j.Bundle = "ready", &result
 		} else {
-			j.Error = "invalid_generated_output"
+			j.Error = "invalid_generated_output_" + reason
 			logDraftOutputRejected(reason)
 		}
 	default:

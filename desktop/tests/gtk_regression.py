@@ -1,11 +1,13 @@
 """Run inside a fresh Xvfb at 1120x740 or larger, with an abuLoopback build."""
+import os
 import subprocess
+import tempfile
 import sys
 import threading
 import time
 
 import fixture
-from gtk_window import wait_for_window
+from gtk_window import Viewport, wait_for_window
 
 
 def xd(*args, data=None):
@@ -42,7 +44,7 @@ def login(name):
 
 
 def send(text):
-    click(463, 633)
+    click(*composer())
     enter(text)
     xd("key", "Return")
 
@@ -74,23 +76,39 @@ r3_rows = [
          content="最后一条中文用户消息：帮我规划一周的晚餐，少油少盐。", reply="", replyStatus=""),
 ]
 
-with fixture.serve() as server:
+def tap(label):
+    click(*probe.find(app, "button", label))
+
+
+def composer():
+    editor, = probe.controls(app, "edit")
+    return probe.point(editor)
+
+
+def quote(index):
+    row = probe.controls(app, "button", "引用")[index]
+    assert int(row[1]) > 900, ("reply-less quote is no longer right aligned", row)
+    click(*probe.point(row))
+
+
+with tempfile.TemporaryDirectory(prefix="abu-gtk-chat-") as directory, fixture.serve() as server:
     url = "http://127.0.0.1:%d" % server.server_port
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
-    app = subprocess.Popen([sys.argv[1]])
+    probe = Viewport(directory)
+    app = subprocess.Popen([sys.argv[1]], env=dict(os.environ, **probe.env))
     try:
         xd("windowfocus", wait_for_window(app))
         login("focus")
         xd("key", "ctrl+n")
         wait_for(lambda: len(fixture.sessions["focus", "abu"]) == 2)
         time.sleep(.55)
-        n = fixture.calls.count(("GET", "/api/chat/messages"))
+        n = fixture.calls.count(("POST", "/api/chat/search"))
         xd("key", "ctrl+f")
         time.sleep(.3)
         enter("missing")
         xd("key", "Return")
-        wait_for(lambda: fixture.calls.count(("GET", "/api/chat/messages")) > n)
+        wait_for(lambda: fixture.calls.count(("POST", "/api/chat/search")) > n)
         time.sleep(.3)
         xd("key", "Escape")
         time.sleep(.3)
@@ -117,13 +135,13 @@ with fixture.serve() as server:
         wait_for(lambda: ("POST", "/api/chat/replies/stream") in fixture.calls)
         rows = next(rows for (_, bot, sid), rows in fixture.pages.items() if sid != "default" and bot=="abu")
         time.sleep(.08)
-        click(462, 633)
+        click(*composer())
         enter("before-")
         assert rows[-1]["replyStatus"] == "running"
         wait_for(lambda: fixture.calls[-1] == ("GET", "/api/chat/messages"))
         time.sleep(.45)
         enter("after")  # No click between the two fragments.
-        click(1047, 706)
+        tap("发送")
         wait_for(lambda: len(rows) == 2)
         assert rows[-1]["content"] == "before-after", rows[-1]["content"]
         print("GTK: continued typing through unbound done + GET OK", flush=True)
@@ -132,7 +150,7 @@ with fixture.serve() as server:
         send("stop-race")
         wait_for(lambda: len(fixture.disconnected) == 1)
         time.sleep(.25)
-        click(465,633)
+        click(*composer())
         xd("key","Escape","key","Escape")
         wait_for(lambda: rows[-1].get("replyStatus") == "interrupted" and
                  fixture.calls[-1] == ("GET", "/api/chat/messages"))
@@ -160,7 +178,7 @@ with fixture.serve() as server:
         wait_for(lambda: fixture.calls.count(("GET", "/api/chat/messages")) >= n+4)
         time.sleep(.55)
         print("GTK: role navigation restored immediately after stop OK", flush=True)
-        click(462, 633)
+        click(*composer())
         enter("first")
         xd("key", "shift+Return")
         enter("second")
@@ -168,25 +186,25 @@ with fixture.serve() as server:
         wait_for(lambda: rows[-1].get("content") == "first\nsecond")
         wait_for(lambda: rows[-1].get("replyStatus") == "completed")
         print("GTK: Shift+Enter preserved one multi-line message OK", flush=True)
-        click(237, 660)
+        tap("设置")
         time.sleep(.35)
-        click(410, 213)
+        tap("注销后切换服务器")
         time.sleep(.5)
         xd("mousemove", 466, 263, "click", 1, "key", "ctrl+a", "key", "BackSpace")
         login("oldids")
         n = len(fixture.calls)
-        click(1086, 26)
+        tap("更多")
         time.sleep(.3)
-        click(362, 150)
+        tap("更早消息")
         wait_for(lambda: len(fixture.calls) > n)
         time.sleep(.4)
         assert fixture.calls[-1] == ("GET", "/api/chat/messages")
         assert fixture.cursors[-1] == fixture.cursor
         print("GTK: old item loaded, opaque cursor round-trip OK", flush=True)
         # 无回复的中文用户消息：工具栏跟随该条用户气泡右对齐并作用于这条消息。
-        click(237, 660)
+        tap("设置")
         time.sleep(.35)
-        click(410, 213)
+        tap("注销后切换服务器")
         time.sleep(.5)
         xd("mousemove", 466, 263, "click", 1, "key", "ctrl+a", "key", "BackSpace")
         fixture.pages["visual", "abu", "default"] = quote_rows
@@ -196,8 +214,8 @@ with fixture.serve() as server:
         time.sleep(.5)
         before_posts = (fixture.calls.count(("POST", "/api/chat/messages")),
                         fixture.calls.count(("POST", "/api/chat/replies/stream")))
-        click(982, 200)  # 「引用」在中间那条无回复用户消息 u1 的右对齐工具栏上
-        click(462, 640)  # 引用前后均位于输入框内
+        quote(1)  # u1 is the middle unanswered turn.
+        click(*composer())
         enter("quote-u1")
         xd("key", "Return")
         wait_for(lambda: len(quote_rows) == 5 and quote_rows[-1].get("replyStatus") == "completed")
@@ -207,9 +225,9 @@ with fixture.serve() as server:
                 fixture.calls.count(("POST", "/api/chat/replies/stream"))) == (before_posts[0] + 1, before_posts[1] + 1)
         print("GTK: reply-less message actions follow the user bubble; single quote send OK", flush=True)
         # R3：选中引用保留取消按钮和短摘；取消不发送且草稿不丢；再次引用只发送一次。
-        click(237, 660)
+        tap("设置")
         time.sleep(.35)
-        click(410, 213)
+        tap("注销后切换服务器")
         time.sleep(.5)
         xd("mousemove", 466, 263, "click", 1, "key", "ctrl+a", "key", "BackSpace")
         cancel_rows = [dict(item) for item in r3_rows]
@@ -220,14 +238,14 @@ with fixture.serve() as server:
         time.sleep(.5)
         before_posts = (fixture.calls.count(("POST", "/api/chat/messages")),
                         fixture.calls.count(("POST", "/api/chat/replies/stream")))
-        click(982, 583)   # q5 右对齐「引用」
-        click(462, 640)
+        quote(-1)  # q5 is the latest unanswered turn.
+        click(*composer())
         enter("r3-keep-draft")
-        click(1022, 588)  # 输入台引用短摘行的「取消引用」
+        tap("取消引用")
         time.sleep(.3)
         assert (fixture.calls.count(("POST", "/api/chat/messages")),
                 fixture.calls.count(("POST", "/api/chat/replies/stream"))) == before_posts
-        click(462, 640)
+        click(*composer())
         xd("key", "Return")
         wait_for(lambda: len(cancel_rows) == 4 and cancel_rows[-1].get("replyStatus") == "completed")
         assert cancel_rows[-1]["content"] == "r3-keep-draft", cancel_rows[-1]
@@ -235,9 +253,9 @@ with fixture.serve() as server:
         assert (fixture.calls.count(("POST", "/api/chat/messages")),
                 fixture.calls.count(("POST", "/api/chat/replies/stream"))) == (before_posts[0] + 1, before_posts[1] + 1)
         print("GTK: cancel quote keeps draft, sends once without quote OK", flush=True)
-        click(237, 660)
+        tap("设置")
         time.sleep(.35)
-        click(410, 213)
+        tap("注销后切换服务器")
         time.sleep(.5)
         xd("mousemove", 466, 263, "click", 1, "key", "ctrl+a", "key", "BackSpace")
         quote_rows2 = [dict(item) for item in r3_rows]
@@ -248,8 +266,8 @@ with fixture.serve() as server:
         time.sleep(.5)
         before_posts = (fixture.calls.count(("POST", "/api/chat/messages")),
                         fixture.calls.count(("POST", "/api/chat/replies/stream")))
-        click(982, 583)
-        click(462, 640)
+        quote(-1)
+        click(*composer())
         enter("r3-single-quote")
         xd("key", "Return")
         wait_for(lambda: len(quote_rows2) == 4 and quote_rows2[-1].get("replyStatus") == "completed")

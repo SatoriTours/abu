@@ -44,6 +44,12 @@ internal sealed interface GeneratedRoute {
     data class View(val appId: String, val title: String, val previewJob: String? = null, val cached: Boolean = false) : GeneratedRoute
 }
 
+internal data class GeneratedRepairReview(
+    val source: GeneratedJob,
+    val reason: DraftRepairReason,
+    val retryId: String?,
+)
+
 internal class GeneratedUiState(
     private val client: GeneratedAppsClient?,
     val token: String,
@@ -51,6 +57,7 @@ internal class GeneratedUiState(
     private val offlineEntries: GeneratedOfflineEntries,
     private val onUnauthorized: (String) -> Unit = {},
     val offlineOnly: Boolean = false,
+    private val repairStore: PendingSendStore = PendingSendStore(root.resolve("repair-receipts"), "", "", token),
 ) {
     init {
         require(offlineOnly || client != null) { "GeneratedAppsClient is required unless offlineOnly=true" }
@@ -95,6 +102,8 @@ internal class GeneratedUiState(
         private set
     var pendingFormReplace by mutableStateOf<PendingFormReplace?>(null)
         private set
+    var repairReview by mutableStateOf<GeneratedRepairReview?>(null)
+        private set
     var draftProgress by mutableStateOf<DraftProgressState?>(null)
         private set
     private var progressWatchJob: Job? = null
@@ -138,6 +147,7 @@ internal class GeneratedUiState(
 
     fun retire() {
         alive = false
+        repairReview = null
         stopDraftProgress()
         pendingFormReplace = null
         themeRemount.cancel()
@@ -496,6 +506,7 @@ internal class GeneratedUiState(
         if (offlineOnly) return
         operation {
             stopDraftProgress(keepJobId = id)
+            repairReview = null
             leavePage()
             route = GeneratedRoute.Job(id)
             if (job?.summary?.id != id) job = null
@@ -503,6 +514,89 @@ internal class GeneratedUiState(
             if (job?.summary?.id == id && job?.summary?.status in TERMINAL_JOB_STATUSES) {
                 stopDraftProgress(onlyJobId = id)
             }
+        }
+    }
+
+    suspend fun inspectRepair(id: String) {
+        if (offlineOnly) return
+        val shown = route as? GeneratedRoute.Job ?: return
+        val source = job?.takeIf { it.summary.id == id && it.summary.kind == "draft" && it.summary.status == "failed" }
+            ?: return
+        if (shown.id != id) return
+        operation {
+            repairReview = null
+            val reason = networkClient.draftRepairReason(token, id)
+            current()
+            if (route === shown && job == source) {
+                val pending = storedRepair(source)
+                repairReview = GeneratedRepairReview(source, reason, pending?.id)
+            }
+        }
+    }
+
+    fun dismissRepair(expected: GeneratedRepairReview) {
+        if (repairReview === expected) repairReview = null
+    }
+
+    suspend fun confirmRepair(expected: GeneratedRepairReview) {
+        if (offlineOnly) return
+        val shown = route as? GeneratedRoute.Job ?: return
+        val source = expected.source
+        val original = source.summary
+        fun isCurrentReview() = route === shown && shown.id == original.id && job == source && repairReview === expected
+        operation {
+            if (!isCurrentReview()) return@operation
+            val stored = storedRepair(source)
+            if (stored?.id != expected.retryId) {
+                repairReview = null
+                throw GeneratedAppsException("repair_review_changed")
+            }
+            if (stored == null) checkVersionChange(original.appId)
+            current()
+            if (!isCurrentReview()) return@operation
+            val ticket = stored ?: PendingSend(uuid(), original.id).also {
+                replaceRepair(source, null, it)
+            }
+            val repaired = try {
+                networkClient.repairDraft(token, source, ticket.id)
+            } catch (e: CancellationException) {
+                if (alive && isCurrentReview()) repairReview = expected.copy(retryId = ticket.id)
+                throw e
+            } catch (e: Exception) {
+                current()
+                if (!isCurrentReview()) return@operation
+                val api = e as? GeneratedAppsException
+                if (api?.statusCode?.let { it in 400..499 } == true && api.code !in setOf("http_error", "response_too_large")) {
+                    repairReview = null
+                    replaceRepair(source, ticket, null)
+                    throw e
+                }
+                repairReview = expected.copy(retryId = ticket.id)
+                throw GeneratedAppsException("repair_unconfirmed")
+            }
+            current()
+            if (!isCurrentReview()) return@operation
+            replaceRepair(source, ticket, null)
+            repairReview = null
+            stopDraftProgress()
+            route = GeneratedRoute.Job(repaired.summary.id)
+            updateJob(repaired)
+        }
+    }
+
+    private fun storedRepair(source: GeneratedJob): PendingSend? = try {
+        repairStore.read(source.summary.botId, source.summary.id)?.also {
+            require(it.text == source.summary.id && it.id != source.summary.id)
+        }
+    } catch (_: Exception) {
+        throw GeneratedAppsException("repair_receipt_unavailable")
+    }
+
+    private fun replaceRepair(source: GeneratedJob, before: PendingSend?, after: PendingSend?) {
+        try {
+            repairStore.replace(source.summary.botId, source.summary.id, before, after)
+        } catch (_: Exception) {
+            throw GeneratedAppsException("repair_receipt_unavailable")
         }
     }
 
@@ -951,6 +1045,7 @@ internal class GeneratedUiState(
     }
 
     private fun leavePage() {
+        repairReview = null
         themeRemount.cancel()
         runtime.close()
         retryGate.lock()

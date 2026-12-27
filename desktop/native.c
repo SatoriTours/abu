@@ -227,10 +227,12 @@ static void documentResponse(GtkNativeDialog *dialog,int answer,gpointer unused)
     g_object_unref(dialog);
     post(DOCUMENT_FILE);
 }
-int abuChooseDocument(uint64_t serial){
+int abuChooseDocument(uint64_t serial,int save){
     if(!root)return 0;
-    GtkFileChooserNative *d=gtk_file_chooser_native_new("选择要导入的本地文档",GTK_WINDOW(root),
-        GTK_FILE_CHOOSER_ACTION_OPEN,"核对文件","取消");
+    GtkFileChooserNative *d=gtk_file_chooser_native_new(
+        save?"选择会话导出位置":"选择要导入的本地文档",GTK_WINDOW(root),
+        save?GTK_FILE_CHOOSER_ACTION_SAVE:GTK_FILE_CHOOSER_ACTION_OPEN,"核对文件","取消");
+    if(save)gtk_file_chooser_set_current_name(GTK_FILE_CHOOSER(d),"abu-chat.jsonl");
     uint64_t *saved=g_new(uint64_t,1);
     *saved=serial;
     g_object_set_data_full(G_OBJECT(d),"abu-document-serial",saved,g_free);
@@ -308,76 +310,21 @@ static void palette(GtkWidget *w){
     styled=1;
     GtkCssProvider *skin=gtk_css_provider_new();
     gtk_css_provider_load_from_data(skin,
-      "window.abu{background:#f5f2ec;color:#292622;}"
-      ".abu .leaf-panel{background:#f0ede7;}"
-      ".abu .leaf-surface{background:#fbfaf7;}"
-      ".abu label,.abu entry,.abu textview,.abu textview text,.abu button{color:#292622;font-size:14px;}"
-      ".abu label.title-3{font-size:15px;font-weight:600;}"
-      ".abu .dim-label,.abu entry placeholder{font-size:12px;color:#77716b;}"
-      ".abu button{border-radius:8px;background-image:none;border:1px solid #ddd8cf;box-shadow:none;background:#fbfaf7;color:#5d5751;}"
-      ".abu button label{font-size:13px;color:inherit;}"
-      ".abu button.flat{border-color:transparent;background:transparent;}"
-      ".abu button.leaf-secondary,.abu .leaf-selected{background:#ece8f2;border-radius:10px;color:#5a3fb1;}"
-      ".abu .leaf-selected button.flat{color:#5a3fb1;font-weight:600;}"
-      ".abu .leaf-surface label:not(.dim-label),.abu .leaf-surface textview text{font-size:15px;}"
-      ".abu .leaf-surface button.flat label{font-size:12px;}"
-      ".abu .leaf-surface button.flat{color:#636274;}"
-      ".abu button:hover:not(:disabled){background:#eee9e3;border-color:transparent;color:#5a3fb1;}"
-      ".abu button:disabled{background:transparent;border-color:transparent;color:#888296;opacity:1;}"
-      ".abu button.suggested-action:disabled{background:#eeebf8;color:#746790;}"
-      ".abu button.suggested-action:not(:disabled){background:#654acb;border-color:#654acb;color:white;}"
-      ".abu button.suggested-action:hover:not(:disabled){background:#5b41c4;}"
-      ".abu button.destructive-action:not(:disabled){background:#ce394e;border-color:#ce394e;color:white;}"
-      ".abu .leaf-bubble{background:#eeeae4;border-radius:14px;border:0;box-shadow:none;}"
-      ".abu .leaf-surface .leaf-panel{border-radius:14px;background:#fbfaf7;box-shadow:inset 0 0 0 1px #ddd8cf,0 2px 6px alpha(#5d5144,.05);}"
-      ".abu .leaf-surface .leaf-panel:focus-within{box-shadow:inset 0 0 0 1px #654acb,0 0 0 3px alpha(#654acb,.13);}"
-      ".abu entry{background:#fbfaf7;border:1px solid #ddd8cf;border-radius:8px;}"
-      ".abu entry:focus-within,.abu button:focus-visible{outline:2px solid #826ce6;outline-offset:-2px;}"
-      ".abu .leaf-avatar{background:transparent;}"
-      ".abu textview,.abu textview text{background:transparent;border:0;}"
-      ".abu .leaf-panel textview{border-top:1px solid #e7e1d8;padding-top:5px;}"
-      ".abu .leaf-panel textview:focus-within{outline:none;}"
-      ".abu separator{background:#e2ddd5;}"
-      "window.abu.night{background:#1b1918;color:#f3eee8;}"
-      ".abu.night .leaf-panel{background:#211f1e;}"
-      ".abu.night .leaf-surface{background:#252321;}"
-      ".abu.night label,.abu.night entry,.abu.night textview,.abu.night textview text{color:#f3eee8;}"
+      /* Leaf supplies Neutral controls and focus for entries and buttons. GTK
+         TextView needs an explicit perimeter for editable multiline fields. */
+      ".abu entry:not(.leaf-invalid):not(:disabled):not(:focus-within){border-color:#8a8a8a;}"
+      ".abu.night entry:not(.leaf-invalid):not(:disabled):not(:focus-within){border-color:#737373;}"
+      ".abu textview.abu-editor{border:1px solid #8a8a8a;border-radius:8px;padding:4px;}"
+      ".abu textview.abu-editor:focus-within{border-color:#525252;outline:2px solid #737373;outline-offset:-2px;}"
+      ".abu.night textview.abu-editor{border-color:#737373;}"
+      ".abu.night textview.abu-editor:focus-within{border-color:#d4d4d4;outline-color:#a3a3a3;}"
+      ".abu textview.abu-editor:disabled{opacity:.65;}"
       ".abu tooltip label,.abu.night tooltip label{color:inherit;}"
-      ".abu.night .dim-label,.abu.night entry placeholder{color:#b7ada4;}"
-      ".abu.night entry,.abu.night button{background:#2b2927;border-color:#48423d;color:#e0d8d0;}"
-      ".abu.night button.flat{background:transparent;border-color:transparent;}"
-      ".abu.night button label{color:inherit;}"
-      ".abu.night button.leaf-secondary,.abu.night .leaf-selected{background:#322d3f;color:#d1c3fa;}"
-      ".abu.night .leaf-selected button.flat{color:#d1c3fa;}"
-      ".abu.night .leaf-surface button.flat{color:#b9afa7;}"
-      ".abu.night button:hover:not(:disabled){background:#3a3531;color:#f7f1eb;}"
-      ".abu.night button:disabled{color:#938ca8;}"
-      ".abu.night button.suggested-action:disabled{background:#39364b;color:#b7b5c6;}"
-      ".abu.night button.suggested-action:not(:disabled){background:#7155d5;color:white;}"
-      ".abu.night .leaf-bubble{background:#35312e;}"
-      ".abu.night .leaf-surface .leaf-panel{background:#2b2927;box-shadow:inset 0 0 0 1px #48423d;}"
-      ".abu.night .leaf-surface .leaf-panel:focus-within{box-shadow:inset 0 0 0 1px #907cf0,0 0 0 3px alpha(#826ce6,.26);}"
-      ".abu.night separator{background:#3b3734;}"
-      ".abu.night .leaf-panel textview{border-top-color:#48423d;}"
-      ".abu .leaf-scrim{background:rgba(25,24,34,.10);}"
-      ".abu.night .leaf-scrim{background:rgba(0,0,0,.38);}"
-      "window.abu.leaf-modal-window{background:#fff;}"
-      "window.abu.night.leaf-modal-window{background:#202024;}"
-      ".abu .abu-contact{border-radius:11px;}"
-      ".abu .abu-contact:hover{background:#eee9e3;}"
-      ".abu.night .abu-contact:hover{background:#342f2c;}"
-      ".abu .abu-contact.leaf-selected{background:#ece8f1;box-shadow:none;}"
-      ".abu.night .abu-contact.leaf-selected{background:#322e39;box-shadow:none;}"
-      ".abu .abu-contact button.flat{padding:0;border:0;background:transparent;color:#332e2a;}"
-      ".abu.night .abu-contact button.flat{color:#f1e9e2;}"
-      ".abu .abu-contact button.flat label{font-size:14px;font-weight:500;}"
-      ".abu .abu-contact.leaf-selected button.flat{color:#5139ac;}"
-      ".abu.night .abu-contact.leaf-selected button.flat{color:#d2c8ff;}"
-      ".abu .abu-contact.leaf-selected button.flat label{font-weight:600;}"
-      ".abu .leaf-surface .leaf-panel button.suggested-action{border-radius:50%;}"
-      ".abu .leaf-surface .leaf-panel button.flat label{font-size:13px;}"
-      ".abu .abu-contact .dim-label{color:#7b746e;}"
-      ".abu.night .abu-contact .dim-label{color:#b8aca4;}",-1);
+      ".abu .abu-contact{border-radius:8px;}"
+      ".abu .abu-contact:hover{background:#ededed;}"
+      ".abu.night .abu-contact:hover{background:#303030;}"
+      ".abu .abu-contact button.flat{padding:0;}"
+      ".abu .abu-contact.leaf-selected button.flat label{font-weight:600;}",-1);
     gtk_style_context_add_provider_for_display(gtk_widget_get_display(w),GTK_STYLE_PROVIDER(skin),
         GTK_STYLE_PROVIDER_PRIORITY_APPLICATION+1);
     g_object_unref(skin);
@@ -472,6 +419,8 @@ void abuMap(GtkWidget *w){
     }
     if((GTK_IS_TEXT_VIEW(w)||GTK_IS_TEXT(w)) && !g_object_get_data(G_OBJECT(w),"abu-ime")){
         g_object_set_data(G_OBJECT(w),"abu-ime",GINT_TO_POINTER(1));
+        if(GTK_IS_TEXT_VIEW(w) && gtk_text_view_get_editable(GTK_TEXT_VIEW(w)))
+            gtk_widget_add_css_class(w,"abu-editor");
         g_signal_connect(w,"preedit-changed",G_CALLBACK(preedit),NULL);
     }
     if(root || !GTK_IS_WINDOW(w))return;
@@ -567,8 +516,6 @@ int abuChatTail(void){
     return seen;
 }
 #define ABU_FIND_FOCUS (WM_APP+452)
-static int dark;
-void abuAppearance(int night){dark=night;}
 static COLORREF paper;
 void abuPaper(uint32_t rgb){paper=RGB(rgb>>16,rgb>>8,rgb);}
 
@@ -613,57 +560,6 @@ static LRESULT CALLBACK readingProc(HWND w,UINT msg,WPARAM wp,LPARAM lp,UINT_PTR
 }
 
 
-/* The pinned Leaf neutral family has no accent override. Keep the real
-   BUTTON and its keyboard/accessibility semantics. Only paint Login/Send,
-   leaving disabled, high contrast, and every other state to Leaf. */
-static int primaryKind(HWND button){
-    wchar_t label[16],cls[16];
-    if(!GetClassNameW(button,cls,16) || _wcsicmp(cls,L"Button") ||
-       !GetWindowTextW(button,label,16))return 0;
-    if(!wcscmp(label,L"\u767b\u5f55"))return 1;
-    if(!wcscmp(label,L"\u53d1\u9001"))return 2;
-    return 0;
-}
-static LRESULT CALLBACK primaryDraw(HWND w,UINT msg,WPARAM wp,LPARAM lp,UINT_PTR id,DWORD_PTR child){
-    if(msg==WM_NCDESTROY)RemoveWindowSubclass(w,primaryDraw,id);
-    if(msg!=WM_NOTIFY || !lp)return DefSubclassProc(w,msg,wp,lp);
-    NMCUSTOMDRAW *d=(NMCUSTOMDRAW*)lp;
-    HWND b=d->hdr.hwndFrom;
-    if(d->hdr.code!=NM_CUSTOMDRAW || b!=(HWND)child || d->dwDrawStage!=CDDS_PREPAINT ||
-       !IsWindowEnabled(b))return DefSubclassProc(w,msg,wp,lp);
-    int kind=primaryKind(b);
-    RECT r;
-    if(!kind || !GetClientRect(b,&r) || (kind==2 && r.right!=r.bottom) ||
-       contrast())return DefSubclassProc(w,msg,wp,lp);
-    /* Let Leaf paint the surround and its keyboard focus adornment. */
-    LRESULT result=DefSubclassProc(w,msg,wp,lp);
-    if(!(result&CDRF_SKIPDEFAULT))return result;
-    HDC dc=d->hdc;
-    int saved=SaveDC(dc);
-    if(!saved)return result;
-    int u=MulDiv(8,GetDpiForWindow(b),96);
-    COLORREF accent=d->uItemState&CDIS_SELECTED?RGB(78,54,176):
-        d->uItemState&CDIS_HOT?RGB(91,65,196):dark?RGB(113,85,213):RGB(106,80,212);
-    HPEN arrow=kind==2?CreatePen(PS_SOLID,u<4?1:u/4,RGB(255,255,255)):NULL;
-    if(kind==2 && !arrow){RestoreDC(dc,saved);return result;}
-    SelectObject(dc,GetStockObject(DC_BRUSH));SetDCBrushColor(dc,accent);
-    SelectObject(dc,GetStockObject(NULL_PEN));
-    /* Cover Leaf's 6 DIP rounded face, including its dark border. */
-    RoundRect(dc,0,0,r.right+1,r.bottom+1,u+2,u+2);
-    if(kind==1){
-        SelectObject(dc,(HFONT)SendMessageW(b,WM_GETFONT,0,0));
-        SetBkMode(dc,TRANSPARENT);SetTextColor(dc,RGB(255,255,255));
-        DrawTextW(dc,L"\u767b\u5f55",-1,&r,DT_CENTER|DT_VCENTER|DT_SINGLELINE);
-    }else{
-        int x=r.right/2,y=r.bottom/2;
-        SelectObject(dc,arrow);
-        MoveToEx(dc,x,y+3*u/4,NULL);LineTo(dc,x,y-3*u/4);
-        MoveToEx(dc,x-3*u/4,y,NULL);LineTo(dc,x,y-3*u/4);LineTo(dc,x+3*u/4,y);
-    }
-    RestoreDC(dc,saved);
-    if(arrow)DeleteObject(arrow);
-    return result;
-}
 static HHOOK keys;
 
 static BOOL CALLBACK locate(HWND w,LPARAM ctx){
@@ -705,15 +601,20 @@ void abuChoose(void){
     of.Flags=OFN_FILEMUSTEXIST|OFN_PATHMUSTEXIST|OFN_NOCHANGEDIR|OFN_EXPLORER|OFN_DONTADDTORECENT;
     if(GetOpenFileNameW(&of))file(name);
 }
-int abuChooseDocument(uint64_t serial){
+int abuChooseDocument(uint64_t serial,int save){
     if(!root)return 0;
     wchar_t name[8192]={0};OPENFILENAMEW of={0};
+    if(save){wcscpy(name,L"abu-chat.jsonl");of.lpstrDefExt=L"jsonl";of.lpstrTitle=L"选择会话导出位置";}
     of.lStructSize=sizeof of;of.hwndOwner=root;of.lpstrFile=name;of.nMaxFile=8192;
     of.lpstrFilter=L"Abu documents\0*.txt;*.md;*.markdown;*.csv;*.docx;*.pdf\0\0";
     of.Flags=OFN_FILEMUSTEXIST|OFN_PATHMUSTEXIST|OFN_NOCHANGEDIR|OFN_EXPLORER|OFN_DONTADDTORECENT|OFN_NODEREFERENCELINKS;
+    if(save){
+        of.Flags&=~OFN_FILEMUSTEXIST;
+        of.lpstrFilter=L"JSON Lines\0*.jsonl\0\0";
+    }
     char bytes[32768];
     const char *path=NULL;
-    if(GetOpenFileNameW(&of)){
+    if(save?GetSaveFileNameW(&of):GetOpenFileNameW(&of)){
         int n=WideCharToMultiByte(CP_UTF8,WC_ERR_INVALID_CHARS,name,-1,bytes,sizeof bytes,NULL,NULL);
         path=n>1?bytes:" ";
     }else if(CommDlgExtendedError())path=" ";
@@ -899,15 +800,6 @@ void abuWindow(const CWPSTRUCT *msg){
     }
     if(root && msg->message==WM_SHOWWINDOW && msg->wParam &&
        GetAncestor(w,GA_ROOTOWNER)==root)contactButton(w);
-    if(root && msg->message==WM_SHOWWINDOW && msg->wParam && IsChild(root,w)){
-        int kind=primaryKind(w);
-        HWND parent=GetParent(w);
-        /* Login shares its column with the password Edit. The compact
-           send button sits below the composer; never style a session name. */
-        if((kind==1 && !composer && FindWindowExW(parent,NULL,L"Edit",NULL)) ||
-           (kind==2 && composer && FindWindowExW(GetParent(parent),NULL,L"Edit",NULL)))
-            SetWindowSubclass(parent,primaryDraw,2,(DWORD_PTR)w);
-    }
     if(msg->message==WM_IME_STARTCOMPOSITION && root && GetFocus()==w && IsChild(root,w)){
         wchar_t cls[32];
         if(GetClassNameW(w,cls,32) && !_wcsicmp(cls,L"Edit"))ime=w;

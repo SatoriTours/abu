@@ -98,23 +98,84 @@ func (s *chatStore) summary(w http.ResponseWriter, r *http.Request) {
 		apiError(w, status, code)
 		return
 	}
+	var recall chatRecall
+	ready := false
 	s.scoped(w, bot, session, func(Bot) {
-		rows, e := scopedPage[Message](s.rowStore, "message", bot, session, "", chatRecentTurnLimit)
-		summary := ""
-		if e == nil && len(rows) > 0 {
-			var plan chatContextPlan
-			plan, e = s.chatContextPlan(bot, session, rows)
-			if e == nil {
-				summary = plan.summary
-			}
+		if s.closing {
+			apiError(w, 503, "shutting_down")
+			return
 		}
-		if e != nil {
+		rows, err := scopedPage[Message](s.rowStore, "message", bot, session, "", chatRecentTurnLimit)
+		if err != nil {
 			apiError(w, 503, "storage_unavailable")
 			return
 		}
-		writeJSON(w, 200, map[string]string{"botId": bot, "sessionId": session, "summary": summary})
+		if boundary := planChatContext(rows).boundary; boundary != "" {
+			rev, err := s.revision(s, bot, session)
+			if err != nil {
+				apiError(w, 503, "storage_unavailable")
+				return
+			}
+			recall = chatRecall{bot, session, rev.Version, boundary, rows[len(rows)-1].Content}
+		}
+		ready = true
 	})
+	if !ready {
+		return
+	}
+	var summary string
+	if recall.boundary != "" {
+		ctx, finish := recallContext(r)
+		defer finish()
+		var scanErr error
+		summary, scanErr = s.earlySummary(ctx, recall)
+		if syncLogin(r).Err() != nil {
+			apiError(w, 401, "unauthorized")
+			return
+		}
+		if r.Context().Err() != nil {
+			return
+		}
+		ready = false
+		s.scoped(w, bot, session, func(Bot) {
+			if syncLogin(r).Err() != nil {
+				apiError(w, 401, "unauthorized")
+				return
+			}
+			if r.Context().Err() != nil {
+				return
+			}
+			if s.closing {
+				apiError(w, 503, "shutting_down")
+				return
+			}
+			if scanErr != nil {
+				apiError(w, 503, "storage_unavailable")
+				return
+			}
+			rev, err := s.revision(s, bot, session)
+			if err != nil {
+				apiError(w, 503, "storage_unavailable")
+				return
+			}
+			ready = true
+			if rev.Version != recall.version {
+				summary = ""
+			}
+		})
+		if !ready {
+			return
+		}
+	}
+	if syncLogin(r).Err() != nil {
+		apiError(w, 401, "unauthorized")
+		return
+	}
+	if r.Context().Err() == nil {
+		writeJSON(w, 200, map[string]string{"botId": bot, "sessionId": session, "summary": summary})
+	}
 }
+
 func missingRoleModel(w http.ResponseWriter, b Bot) {
 	if b.ModelID != "" {
 		apiError(w, 409, "model_unavailable")

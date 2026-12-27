@@ -43,7 +43,16 @@ try:
   doAssert m.documents.area == temporaryDocs and m.documents.list.len == 0
 
   pick(pdf)
+  doAssert m.documents.write.kind==docUpload and m.documents.write.raw.startsWith("%PDF")
+  m.confirmDocumentWrite(m.epoch)
+  settle()
   doAssert "501" in m.note and m.documents.view == documentList
+  for (name,feedback) in [("locked.pdf","PDF 已加密"),("scan.pdf","没有可提取的文字"),
+      ("timeout.pdf","整本 PDF 提取超时")]:
+    pick(pdf.parentDir / name)
+    m.confirmDocumentWrite(m.epoch)
+    settle()
+    doAssert feedback in m.note and m.documents.view==documentList,m.note
   pick(tooLarge)
   doAssert "超出" in m.note and m.documents.view == documentList
   pick(sample)
@@ -165,7 +174,82 @@ try:
   m.confirmDocumentWrite(m.epoch)
   settle()
   doAssert m.documents.area == libraryDocs and m.documents.list.len == 1 and m.documents.list[0].id != id
-  m.documentRange(temporaryDocs)
+  pick(paramStr(5))
+  doAssert m.documents.write.kind==docUpload
+  m.confirmDocumentWrite(m.epoch)
+  settle()
+  let pdfInfo=m.documents.list[^1]
+  doAssert pdfInfo.format=="pdf" and pdfInfo.count==30
+  m.readListedDocument(pdfInfo.id,m.epoch)
+  settle()
+  m.startDocumentQuestion(m.epoch,"ask",2)
+  m.setDocumentQuestion("关于第 2 页，其他页",m.epoch)
+  m.previewDocument()
+  settle()
+  doAssert "其他页" in m.note and not m.documentAuthorized(m.epoch)
+  m.setDocumentQuestion("关于第 2 页，测试页码正文",m.epoch)
+  m.previewDocument()
+  settle()
+  doAssert m.documentAuthorized(m.epoch) and m.documents.grant.preview.parts[0].page==2
+  m.confirmDocument(m.epoch)
+  settle()
+  doAssert m.page.rows[^1].documentSources[0].page==2
+  m.openDocuments()
+  settle()
+  m.toggleDocumentPick(m.documents.list[0],m.epoch)
+  m.documentRange(libraryDocs)
+  settle()
+  m.toggleDocumentPick(pdfInfo,m.epoch)
+  m.orderDocumentPick(1,-1,m.epoch)
+  m.startSelectedQuestion(m.epoch,"summarize")
+  m.setDocumentQuestion("总结全部原文",m.epoch)
+  m.previewDocument()
+  settle()
+  doAssert m.documents.grant.preview.groups[0].parts.len==30 and
+    m.documents.grant.preview.groups[0].info.bytes>16000
+  m.documentListView()
+  settle()
+  m.startSelectedQuestion(m.epoch,"compare")
+  m.setDocumentQuestion("来源顺序变动",m.epoch)
+  m.previewDocument()
+  settle()
+  doAssert not m.documentAuthorized(m.epoch)
+  m.setDocumentQuestion("比较全部原文",m.epoch)
+  m.previewDocument()
+  settle()
+  doAssert m.documents.grant.preview.groups.len==2 and m.documents.grant.preview.groups[0].info==pdfInfo
+  doAssert not m.documentAuthorized(m.epoch)
+  let review=m.epoch
+  let batches=m.documents.grant.preview.reviewCount
+  doAssert batches>2
+  m.confirmDocument(review)
+  doAssert m.phase==idle and m.panel==documentsPanel
+  # Failed confirmation invalidates the reviewed grant.
+  m.previewDocument()
+  settle()
+  for batch in 0..<batches:
+    m.confirmDocumentPage(m.epoch,batch)
+  doAssert m.documentAuthorized(m.epoch)
+  m.confirmDocument(m.epoch)
+  settle()
+  let multi=m.page.rows[^1]
+  doAssert multi.documentIds == @[pdfInfo.id,id] and multi.documentSources.len==51
+  doAssert multi.documentSources[0].page==2 and multi.documentSources[^1].id==id
+  m.selected=multi.id
+  m.panel=reading
+  m.openDocumentSource(multi,multi.documentSources[0],m.epoch)
+  settle()
+  doAssert m.documents.page.info.id==pdfInfo.id and m.documents.page.parts[0].page==2
+  m.leaveDocuments()
+  m.panel=confirmRetry
+  m.retryReply(multi.id)
+  settle()
+  doAssert m.page.rows[^1].run=="other-device-run" and "未自动重试" in m.note
+  m.panel=confirmRetry
+  m.retryReply(multi.id)
+  settle()
+  doAssert m.page.rows[^1].run!="other-device-run" and m.page.rows[^1].documentSources==multi.documentSources
+  m.openDocuments()
   settle()
   doAssert m.documents.list.len == 1
   m.readListedDocument(id,m.epoch)

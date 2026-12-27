@@ -7,7 +7,9 @@ import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.runTest
+import local.abu.ui.components.updateStatus
 import kotlin.test.AfterTest
+import kotlin.test.assertContains
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -35,6 +37,7 @@ class UpdateControllerTest {
     private class FakeGateway(
         var permission: Boolean = true,
         private val launchOk: Boolean = true,
+        private val permissionSettingsAvailable: Boolean = true,
     ) : UpdateInstallGateway {
         var permissionRequests = 0
         val launches = mutableListOf<File>()
@@ -43,6 +46,7 @@ class UpdateControllerTest {
 
         override fun requestInstallPermission() {
             permissionRequests += 1
+            check(permissionSettingsAvailable)
         }
 
         override fun launchInstaller(apk: File): Boolean {
@@ -104,6 +108,24 @@ class UpdateControllerTest {
 
     private fun FakeTransport.serveApk(release: UpdateRelease, body: String = APK_TEXT) {
         responses[ReleaseLocator.apkUrl(release)] = body.toByteArray()
+    }
+
+    @Test
+    fun foregroundUiCancelsOnlyTheAutomaticCheckOnBackground() = runTest {
+        val transport = FakeTransport()
+        transport.serveRelease(UpdateChannel.COMMIT, 2400)
+        val controller = newController(transport = transport, channel = UpdateChannel.COMMIT)
+        controller.onAppForeground()
+        assertEquals(UpdatePhase.Checking, controller.state.value.phase)
+        controller.onAppBackground()
+        advanceUntilIdle()
+        assertEquals(UpdatePhase.Idle, controller.state.value.phase)
+        assertTrue(transport.opened.isEmpty())
+
+        controller.checkNow()
+        controller.onAppBackground()
+        advanceUntilIdle()
+        assertIs<UpdatePhase.Available>(controller.state.value.phase)
     }
 
     @Test
@@ -276,6 +298,33 @@ class UpdateControllerTest {
         controller.install()
         assertIs<UpdatePhase.ReadyToInstall>(controller.state.value.phase)
         assertEquals(1, gateway.launches.size)
+    }
+
+    @Test
+    fun settingsReportsUnavailableSystemPermissionAndInstallerWithoutFalseSuccess() = runTest {
+        for (gateway in listOf(FakeGateway(permission = false, permissionSettingsAvailable = false),
+            FakeGateway(launchOk = false))) {
+            val transport = FakeTransport()
+            transport.serveRelease(UpdateChannel.COMMIT, 2400)
+            transport.serveApk(release())
+            val controller = newController(transport = transport, gateway = gateway, channel = UpdateChannel.COMMIT)
+            controller.checkNow()
+            advanceUntilIdle()
+            assertContains(updateStatus(controller.state.value.phase), "可更新")
+            controller.download()
+            advanceUntilIdle()
+            assertContains(updateStatus(controller.state.value.phase), "系统安装器")
+            controller.install()
+            val failed = assertIs<UpdatePhase.Failed>(controller.state.value.phase)
+            if (gateway.permission) {
+                assertEquals(UpdateFailure.INSTALL_START_FAILED, failed.failure)
+                assertContains(updateStatus(failed), "无法启动")
+            } else {
+                assertEquals(UpdateFailure.INSTALL_PERMISSION, failed.failure)
+                assertContains(updateStatus(failed), "系统权限设置")
+                assertTrue(gateway.launches.isEmpty())
+            }
+        }
     }
 
     @Test

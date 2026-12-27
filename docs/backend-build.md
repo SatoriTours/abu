@@ -22,6 +22,38 @@
 - 上传前用 runner 自带的 `file` 断言产物是 `ELF 64-bit LSB executable, x86-64 … statically linked`，
   不符合就直接失败（不做 `|| true` 式容错），CI 日志会打印断言结果。
 
+## PDF 提取引擎与随包许可
+
+静态服务内嵌 `go-pdfium v1.20.0` 提供的 PDFium 8044 WebAssembly，
+由 `wazero v1.12.0` 在进程内隔离运行。随依赖固定的 WASM 大小为
+5,752,581 字节，SHA-256 为
+`f651270c675cac90702b762f4b95d2b34e365cdb374065e40af016f4f0f304ea`。
+构建沿用 Go 1.26 与上述 `CGO_ENABLED=0` 参数，运行时无需 `pdftotext`、动态库或额外侧车。
+Go 模块版本和校验由 `backend/go.mod` 与 `backend/go.sum` 固定。
+
+逐页文本由 PDFium 提取，独立的 WASI 页树校验由 Go 1.26.0 和
+`giraffesyo/pdf v0.7.0` 构建。校验器压缩后为 1,386,545 字节，SHA-256 为
+`4fbe93c821c2fd40ff98bab69a380d0d94e3c638e25fbb1a080491899ca05f47`。
+两个模块顺序运行，共用本次提取的超时和并发名额。
+更新校验器后可从 `backend/` 重建内嵌文件，再按原命令构建服务。
+
+```sh
+pdf_tree_tmp=$(mktemp -d)
+GOTOOLCHAIN=go1.26.0 CGO_ENABLED=0 GOOS=wasip1 GOARCH=wasm \
+  go build -mod=readonly -buildvcs=false -trimpath -ldflags="-s -w -buildid=" \
+  -o "$pdf_tree_tmp/pdf-page-tree.wasm" ./cmd/pdf-page-tree
+gzip -9n "$pdf_tree_tmp/pdf-page-tree.wasm"
+cp "$pdf_tree_tmp/pdf-page-tree.wasm.gz" internal/httpapi/pdf_page_tree.wasm.gz
+sha256sum internal/httpapi/pdf_page_tree.wasm.gz
+```
+
+
+用 `./abu-linux-amd64 -pdf-licenses` 查看二进制内的 PDF 依赖来源、版权与许可证全文。
+该参数打印后退出，归档仍只需服务二进制和摘要文件。
+来源详见 [go-pdfium v1.20.0](https://github.com/klippa-app/go-pdfium/releases/tag/v1.20.0)、
+[PDFium 8044 WASM 授权包](https://github.com/bblanchon/pdfium-binaries/releases/tag/chromium%2F8044)
+和 [wazero v1.12.0](https://github.com/tetratelabs/wazero/tree/v1.12.0)。
+
 ## 原始 Artifact 的下载与校验
 ```sh
 # 任选其一

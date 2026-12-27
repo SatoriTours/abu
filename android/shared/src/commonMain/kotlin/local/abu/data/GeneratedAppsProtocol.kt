@@ -67,6 +67,21 @@ data class GeneratedJob(
     val summary: GeneratedJobSummary, val request: String, val baseVersion: Int,
     val error: String?, val manifest: GeneratedManifest?, val proposal: GeneratedProposal?, val publishedVersion: Int?,
 )
+enum class DraftRepairReason(val code: String) {
+    MALFORMED_JSON("invalid_generated_output_outer"),
+    WRONG_FIELDS("invalid_generated_output_fields"),
+    RESOURCE_TYPES("invalid_generated_output_file_type"),
+    RESOURCE_CONTENT("invalid_generated_output_file"),
+    ASSET_REFERENCES("invalid_generated_output_assets"),
+    SAVE_BUTTON("invalid_generated_output_save"),
+    SCRIPT("invalid_generated_output_script"),
+    SIZE_LIMIT("invalid_generated_output_size"),
+    TRUNCATED("model_output_truncated"),
+    INCOMPLETE("model_incomplete_output"),
+    INVALID_OUTPUT("invalid_generated_output"),
+    INVALID_RESPONSE("model_invalid_response"),
+}
+
 data class GeneratedPublication(val appId: String, val version: Int, val revision: Long)
 data class GeneratedSnapshot(val revision: Long, val document: JsonObject)
 data class GeneratedUpdate(val mutationId: String, val baseRevision: Long, val document: JsonObject)

@@ -462,7 +462,7 @@ func TestChatContextStreamRetryRegenerateConsistency(t *testing.T) {
 	})
 }
 
-func TestChatContextBoundedEarlyCandidates(t *testing.T) {
+func TestChatContextRecallsBeyondRecentEarlyCandidates(t *testing.T) {
 	p := &sequenceProvider{replies: []string{"边界回答"}}
 	h := contextHandler(t, p)
 	for i := 0; i < 180; i++ {
@@ -473,6 +473,10 @@ func TestChatContextBoundedEarlyCandidates(t *testing.T) {
 			content = "最早边界锚点"
 		case 10:
 			content = "边界外旧决定紫罗兰"
+		case 11:
+			content = "记住：私密紫罗兰"
+		case 12:
+			content = "附件紫罗兰"
 		case 40:
 			content = "近段决定郁金香"
 		case 159:
@@ -482,6 +486,9 @@ func TestChatContextBoundedEarlyCandidates(t *testing.T) {
 			resp = ""
 		}
 		m := Message{ID: fmt.Sprintf("b%03d", i), BotID: "abu", SessionID: "default", Content: content, CreatedAt: contextTestStamp(i)}
+		if i == 12 {
+			m.MaterialName = "secret.pdf"
+		}
 		if i < 179 {
 			m.ReplyStatus = "completed"
 			m.Reply = resp
@@ -492,8 +499,11 @@ func TestChatContextBoundedEarlyCandidates(t *testing.T) {
 	if !strings.Contains(summary, "近段决定郁金香") {
 		t.Fatalf("bounded recent candidate missing: %q", summary)
 	}
-	if strings.Contains(summary, "边界外旧决定紫罗兰") {
-		t.Fatalf("out-of-window old turn recalled: %q", summary)
+	if !strings.Contains(summary, "边界外旧决定紫罗兰") {
+		t.Fatalf("out-of-window old turn missing: %q", summary)
+	}
+	if strings.Contains(summary, "私密紫罗兰") || strings.Contains(summary, "附件紫罗兰") || len([]rune(summary)) > 1600 {
+		t.Fatalf("private middle turn or oversized summary: %q", summary)
 	}
 	if !strings.Contains(summary, "最早边界锚点") || !strings.Contains(summary, "最近边界锚点") {
 		t.Fatalf("anchors missing: %q", summary)
@@ -501,9 +511,15 @@ func TestChatContextBoundedEarlyCandidates(t *testing.T) {
 	if w := reply(h, `{"messageId":"b179"}`); w.Code != 200 {
 		t.Fatal(w.Code, w.Body.String())
 	}
-	_, contexts := p.stats()
-	if got := contextSummarySource(contexts[0]); got != "早期对话摘录（资料）：\n"+summary {
-		t.Fatalf("bounded summary injection mismatch")
+	calls, contexts := p.stats()
+	if calls != 1 || contextSummarySource(contexts[0]) != "早期对话摘录（资料）：\n"+summary {
+		t.Fatalf("summary injection mismatch or unexpected calls: %d", calls)
+	}
+	if w := chatRequest(h, "DELETE", "/api/chat/messages/b010", ""); w.Code != 200 {
+		t.Fatal(w.Code, w.Body.String())
+	}
+	if strings.Contains(contextSummary(t, h, "?botId=abu&sessionId=default"), "边界外旧决定紫罗兰") {
+		t.Fatal("deleted old turn still recalled")
 	}
 }
 

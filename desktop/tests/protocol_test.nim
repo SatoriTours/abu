@@ -1,4 +1,4 @@
-import std/[json, strutils, unicode, unittest]
+import std/[base64, json, strutils, unicode, unittest]
 import ../protocol
 
 suite "Abu desktop protocol":
@@ -237,12 +237,12 @@ suite "Abu desktop protocol":
 suite "desktop document contract":
   let id = "doc-12345678901234567890123456789012"
   let talk = Scope(bot:"leaf",session:"work")
-  let meta = %*{"id":id,"name":"报告.md","format":"md","scope":"temporary",
-    "createdAt":"2026-12-15","segmentCount":2,"textBytes":21}
+  let meta = %*{"id":id,"name":"报告.md","format":"pdf","scope":"temporary",
+    "createdAt":"2026-12-15","segmentCount":2,"textBytes":22}
   let receipt = %*{"id":id,"mode":"summarize","modelId":"","destinationId":"target",
     "selectionId":"AAEAAgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"}
   let segments = %*[
-    {"segment":1,"text":"<b>原文</b>"},
+    {"segment":1,"page":2,"text":"<b>原文</b>"},
     {"segment":2,"page":3,"text":"第二段"}
   ]
 
@@ -364,3 +364,34 @@ suite "desktop document contract":
     check msg.documentId == id
     check msg.documentSources[0].area == libraryDocs
     check msg.documentSources[0].session == ""
+
+
+  test "ordered mixed previews reject duplicate choices, forged positions and oversized material":
+    let library=meta.copy
+    let second="doc-98765432109876543210987654321098"
+    library["id"] = %second
+    library["scope"] = %"library"
+    let target=Choice(label:"实际模型",destination:"target")
+    var call=DocumentRequest(kind:docPreview,mode:"compare",question:"全文比较",
+      selected: @[meta.documentInfo,library.documentInfo])
+    var multi= %*{"mode":"compare","documentIds":[id,second],"modelId":"","destinationId":"target",
+      "selectionId":encode("\0\2\0\1\0\2\0\2\0\1\0\2" & repeat('\0',32),safe=true).strip(chars={'='})}
+    let reply= %*{"selection":multi,"documents":[{"document":meta,"segments":segments.copy},
+      {"document":library,"segments":segments.copy}]}
+    let preview=reply.documentPreview(call,target)
+    check preview.groups.len==2 and preview.groups[1].info.area==libraryDocs
+    check parseJson(preview.selection)==multi
+    check call.documentPath(talk)=="chat/documents/preview"
+    swap(call.selected[0],call.selected[1])
+    expect ValueError: discard reply.documentPreview(call,target)
+    swap(call.selected[0],call.selected[1])
+    call.selected.add call.selected[0]
+    expect ValueError: discard call.documentPreviewBody(talk,target)
+    call.selected.setLen(2)
+    reply["documents"][0]["segments"][0]["text"] = %repeat("长",1001)
+    expect ValueError: discard reply.documentPreview(call,target)
+    reply["documents"][0]["segments"][0]["text"] = %repeat("长",15)
+    expect ValueError: discard reply.documentPreview(call,target)
+    reply["documents"][0]["segments"][0]["text"] = segments[0]["text"]
+    multi["selectionId"] = %encode("\0\2\0\1\0\3\0\2\0\1\0\2" & repeat('\0',32),safe=true).strip(chars={'='})
+    expect ValueError: discard reply.documentPreview(call,target)

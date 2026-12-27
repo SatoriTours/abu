@@ -26,9 +26,23 @@ internal class TasksState(
     private val cancelTask: suspend (String, String, String) -> TaskDetail,
     private val newId: () -> String = { UUID.randomUUID().toString() },
     private val onUnauthorized: (String) -> Unit = {},
+    private val findTask: (suspend (String, String, String, String?) -> TaskDetail)? = null,
 ) {
-    data class Submission(val id: String, val content: String, val botId: String, val fromDraft: Boolean)
-    enum class Operation { REFRESH, LOAD_OLDER, SUBMIT, CANCEL }
+    data class Submission(
+        val id: String, val content: String, val botId: String, val fromDraft: Boolean, val sessionId: String = "",
+    ) {
+        fun stored() = PendingSend(id, content)
+    }
+    enum class Operation { REFRESH, LOAD_OLDER, SUBMIT, VERIFY, CANCEL }
+    private var pendingStore: PendingSendStore? = null
+    private val memoryPending = mutableStateMapOf<Pair<String, String>, Submission>()
+    var pendingStorageUnavailable by mutableStateOf(false)
+        private set
+    private val submissionSession get() = sessionFilter.takeUnless { legacyOnly }.orEmpty()
+    private val unscopedPending get() = if (sessionFilter == null && !legacyOnly) {
+        memoryPending.values.firstOrNull { it.sessionId.isEmpty() }
+    } else null
+    val hasOtherUnscopedPending get() = pending == null && unscopedPending != null
 
     private var activeToken by mutableStateOf("")
     private var generation = 0
@@ -54,8 +68,8 @@ internal class TasksState(
     val visibleTasks get() = tasks.filter { task ->
         (selectedBotId == null || task.botId == selectedBotId) &&
             when {
-                sessionFilter != null -> task.sessionId == sessionFilter
                 legacyOnly -> task.sessionId.isEmpty()
+                sessionFilter != null -> task.sessionId == sessionFilter
                 else -> true
             }
     }
@@ -75,6 +89,7 @@ internal class TasksState(
         operation = null
         error = null
         loadOlderError = null
+        reloadPending()
     }
 
     fun applySessionFilter(sessionId: String?, legacy: Boolean = false) {
@@ -90,6 +105,7 @@ internal class TasksState(
         operation = null
         error = null
         loadOlderError = null
+        reloadPending()
     }
     var pending by mutableStateOf<Submission?>(null)
         private set
@@ -113,8 +129,9 @@ internal class TasksState(
     private val canCreate get() = canWrite && modelConfigured == true
     val canSubmit get() = selectedBotId?.let(::canSubmitFor) == true
     fun canSubmitFor(botId: String): Boolean {
+        if (pendingStorageUnavailable) return false
+        (pending ?: unscopedPending)?.let { return hasToken && !busy && storageAvailable != false && it.botId == botId }
         if (!canCreate) return false
-        pending?.let { return it.botId == botId }
         if (selectedBotId != botId) return false
         val value = drafts[botId].orEmpty()
         return value.isNotBlank() && value.codePointCount(0, value.length) <= TaskTextLimit
@@ -131,19 +148,18 @@ internal class TasksState(
         loaded = false
         error = null
         loadOlderError = null
-        if (operation == Operation.REFRESH || operation == Operation.LOAD_OLDER) {
-            operation = null
-        }
+        operation = null
+        reloadPending()
         return true
     }
 
     fun setToken(value: String) {
         if (activeToken == value) return
-        activeToken = value
-        resetSessionState()
+        resetSession(value)
     }
 
-    fun resetSession(nextToken: String = "") {
+    fun resetSession(nextToken: String = "", store: PendingSendStore? = null) {
+        pendingStore = store
         activeToken = nextToken
         resetSessionState()
     }
@@ -159,6 +175,10 @@ internal class TasksState(
         loaded = false
         drafts.clear()
         selectedBotId = null
+        sessionFilter = null
+        legacyOnly = false
+        memoryPending.clear()
+        pendingStorageUnavailable = false
         pending = null
         operation = null
         modelConfigured = null
@@ -172,17 +192,54 @@ internal class TasksState(
         if (!busy && (pending == null || pending?.botId != botId)) drafts[botId] = value
     }
 
+    private fun readPending(botId: String, sessionId: String): Submission? {
+        val saved = pendingStore
+        if (saved == null) return memoryPending[botId to sessionId]
+        val record = saved.read(botId, sessionId) ?: return null
+        val known = memoryPending[botId to sessionId]
+        return known?.takeIf { it.stored() == record }
+            ?: Submission(record.id, record.text, botId, fromDraft = false, sessionId = sessionId)
+    }
+
+    private fun reloadPending() {
+        pendingStorageUnavailable = false
+        pending = try {
+            selectedBotId?.let { readPending(it, submissionSession) }
+        } catch (_: Exception) {
+            pendingStorageUnavailable = true
+            null
+        }
+    }
+
+    private fun replacePending(expected: Submission?, next: Submission?): Boolean {
+        val target = checkNotNull(next ?: expected)
+        val key = target.botId to target.sessionId
+        return try {
+            val disk = pendingStore
+            if (disk != null) disk.replace(target.botId, target.sessionId, expected?.stored(), next?.stored())
+            else check(memoryPending[key] == expected)
+            if (next == null) memoryPending.remove(key) else memoryPending[key] = next
+            pendingStorageUnavailable = false
+            pending = next
+            true
+        } catch (_: Exception) {
+            pendingStorageUnavailable = true
+            error = "本机待确认记录无法读写。请重新打开任务页后核对。"
+            false
+        }
+    }
+
     fun abandon() {
-        if (busy || pending == null) return
-        pending = null
-        error = null
+        if (busy) return
+        val submission = pending ?: return
+        if (replacePending(submission, null)) error = null
     }
 
     fun canCancel(task: TaskRecord) =
         !task.webMonitor && canWrite && (task.status == TaskStatus.QUEUED || task.status == TaskStatus.RUNNING)
 
     fun canRerun(task: TaskRecord) =
-        !task.webMonitor && canCreate && pending == null && when (task.status) {
+        !task.webMonitor && canCreate && pending == null && !hasOtherUnscopedPending && !pendingStorageUnavailable && when (task.status) {
             TaskStatus.FAILED, TaskStatus.INTERRUPTED, TaskStatus.CANCELLED -> true
             else -> false
         }
@@ -193,8 +250,8 @@ internal class TasksState(
     private fun matchesScope(task: TaskRecord, botId: String?): Boolean {
         if (!matchesBot(task, botId)) return false
         return when {
-            sessionFilter != null -> task.sessionId == sessionFilter
             legacyOnly -> task.sessionId.isEmpty()
+            sessionFilter != null -> task.sessionId == sessionFilter
             else -> true
         }
     }
@@ -211,7 +268,7 @@ internal class TasksState(
         perform(Operation.REFRESH, scoped = true, request = { token ->
             if ((sessionFilter != null || legacyOnly) && loadScopedTasks != null) {
                 serverFiltered = true
-                loadScopedTasks(token, scopeBot, sessionFilter, legacyOnly, null)
+                loadScopedTasks(token, scopeBot, submissionSession.ifEmpty { null }, legacyOnly, null)
             } else {
                 loadTasks(token, scopeBot, null)
             }
@@ -236,7 +293,7 @@ internal class TasksState(
         perform(Operation.LOAD_OLDER, scoped = true, request = { token ->
             if ((sessionFilter != null || legacyOnly) && loadScopedTasks != null) {
                 serverFiltered = true
-                loadScopedTasks(token, scopeBot, sessionFilter, legacyOnly, cursor)
+                loadScopedTasks(token, scopeBot, submissionSession.ifEmpty { null }, legacyOnly, cursor)
             } else {
                 loadTasks(token, scopeBot, cursor)
             }
@@ -265,34 +322,57 @@ internal class TasksState(
 
     suspend fun submit(botId: String) {
         if (!canSubmitFor(botId)) return
-        submit(pending ?: Submission(newId(), drafts[botId].orEmpty(), botId, fromDraft = true))
+        submit(pending ?: unscopedPending ?:
+            Submission(newId(), drafts[botId].orEmpty(), botId, fromDraft = true, sessionId = submissionSession))
     }
 
     suspend fun rerun(key: TaskKey) {
         val task = tasks.firstOrNull { it.key == key } ?: return
         if (!canRerun(task)) return
-        submit(Submission(newId(), task.content, task.botId, fromDraft = false))
+        submit(Submission(newId(), task.content, task.botId, fromDraft = false, sessionId = task.sessionId))
     }
 
     private suspend fun submit(submission: Submission) {
-        pending = submission
-        val session = sessionFilter.takeUnless { legacyOnly }
+        val existing = try {
+            readPending(submission.botId, submission.sessionId)
+        } catch (_: Exception) {
+            pendingStorageUnavailable = true
+            error = "本机待确认记录无法读取，暂不能提交。"
+            return
+        }
+        if (existing != null && existing != submission) {
+            error = "此任务所属会话已有待确认的提交，请先核对原任务。"
+            return
+        }
+        if (existing == null && !replacePending(null, submission)) return
+        val sessionId = submission.sessionId.ifEmpty { null }
         perform(Operation.SUBMIT, scoped = true, request = {
-            if (session != null && createTaskScoped != null) {
-                createTaskScoped(it, submission.id, submission.content, submission.botId, session)
+            if (sessionId != null && createTaskScoped != null) {
+                createTaskScoped(it, submission.id, submission.content, submission.botId, sessionId)
             } else {
                 createTask(it, submission.id, submission.content, submission.botId)
             }
-        }) { response ->
-            if (response.task.key != TaskKey(submission.botId, submission.id) || response.task.content != submission.content ||
-                !matchesScope(response.task, submission.botId)
-            ) {
-                throw TaskException("invalid_response")
-            }
-            update(response)
-            if (submission.fromDraft) drafts.remove(submission.botId)
-            pending = null
-        }
+        }) { response -> confirmSubmission(submission, response) }
+    }
+
+    suspend fun verifyPending() {
+        val submission = pending ?: return
+        val verify = findTask ?: return
+        if (!hasToken || busy) return
+        perform(Operation.VERIFY, scoped = true, request = {
+            verify(it, submission.id, submission.botId, submission.sessionId.ifEmpty { null })
+        }) { response -> confirmSubmission(submission, response) }
+    }
+
+    private fun confirmSubmission(submission: Submission, response: TaskDetail) {
+        val task = response.task
+        if (task.key != TaskKey(submission.botId, submission.id) || task.content != submission.content ||
+            task.sessionId != submission.sessionId || task.webMonitor
+        ) throw TaskException("invalid_response")
+        update(response)
+        if (replacePending(submission, null) && submission.fromDraft &&
+            drafts[submission.botId] == submission.content
+        ) drafts.remove(submission.botId)
     }
 
     suspend fun cancel(key: TaskKey) {
@@ -352,7 +432,9 @@ internal class TasksState(
                     "model_not_configured" -> modelConfigured = false
                     "storage_unavailable" -> storageAvailable = false
                 }
-                val message = failure.userMessage()
+                val message = if (kind == Operation.VERIFY && failure.code == "task_not_found") {
+                    "尚未查到原任务，提交仍待确认。可再次核对或手动用原编号重试。"
+                } else failure.userMessage()
                 error = message
                 if (kind == Operation.LOAD_OLDER) loadOlderError = message
             }

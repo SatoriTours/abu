@@ -92,11 +92,21 @@ func (s *chatStore) planReply(w http.ResponseWriter, r *http.Request) (*replyPla
 	// a concurrent DELETE refused as bot_busy instead of racing this run. The model call itself
 	// happens after the lock is released, so no network wait blocks a role deletion.
 	var plan *replyPlan
-	if status, code := s.bots.withBotReadLock(bodyBotID(fields), func(bot Bot) {
+	var recall *chatRecall
+	var recalledTurn Message
+	var recalledModel, recalledDestination, summary string
+	prepare := func(bot Bot) {
 		p := &replyPlan{bot: bot, messageID: input.MessageID, sessionID: sessionID,
 			key: [2]string{bot.ID, sessionID}}
 		s.mu.Lock()
 		defer s.mu.Unlock()
+		if syncLogin(r).Err() != nil {
+			apiError(w, 401, "unauthorized")
+			return
+		}
+		if r.Context().Err() != nil {
+			return
+		}
 		if s.closing {
 			apiError(w, 503, "shutting_down")
 			return
@@ -114,6 +124,10 @@ func (s *chatStore) planReply(w http.ResponseWriter, r *http.Request) (*replyPla
 		sessionModelID := s.sessionModelIDLocked(bot, sessionID)
 		message, ok := s.message(w, bot.ID, sessionID, input.MessageID)
 		if !ok {
+			return
+		}
+		if recall != nil && (message.Content != recall.question || message.CreatedAt != recalledTurn.CreatedAt) {
+			apiError(w, 409, "reply_context_changed")
 			return
 		}
 		if message.Document != nil && (input.AutoLookup || fields["resumeLookup"] != nil) {
@@ -141,6 +155,11 @@ func (s *chatStore) planReply(w http.ResponseWriter, r *http.Request) (*replyPla
 			p.alreadyDone = true
 			p.message = message
 			plan = p
+			return
+		}
+		if recall != nil && (message.RunID != recalledTurn.RunID || message.ReplyStatus != recalledTurn.ReplyStatus ||
+			sessionModelID != recalledModel || dest != recalledDestination) {
+			apiError(w, 409, "reply_context_changed")
 			return
 		}
 		// Keep spent round IDs even when the latest round is superseded.
@@ -178,32 +197,45 @@ func (s *chatStore) planReply(w http.ResponseWriter, r *http.Request) (*replyPla
 		var contextMessages []model.Message
 		p.autoLookup = input.AutoLookup
 		if message.Document != nil {
-			doc, parts, ok := s.resolveDocumentSelection(w, message, sessionModelID, dest, true)
+			groups, ok := s.resolveDocumentSelection(w, message, sessionModelID, dest, model.PreviewID(provider, dest), true)
 			if !ok {
 				return
 			}
-			contextMessages, ok = documentPrompt(doc, parts, message.Document.Mode, message.Content)
+			contextMessages, ok = documentPrompt(groups, message.Document.Mode, message.Content)
 			if !ok {
 				apiError(w, 422, "document_summary_limit")
 				return
 			}
 			message.UsesSource = true
-			message.DocumentSources = make([]documentCitation, 0, len(parts))
-			for _, part := range parts {
-				message.DocumentSources = append(message.DocumentSources, doc.cite(part))
+			message.DocumentSources = nil
+			for _, group := range groups {
+				for _, part := range group.Segments {
+					message.DocumentSources = append(message.DocumentSources, group.Document.cite(part))
+				}
 			}
 		} else {
+			chatPlan := planChatContext(history)
+			if chatPlan.boundary != "" || recall != nil {
+				rev, e := s.revision(s, bot.ID, sessionID)
+				if e != nil {
+					apiError(w, 503, "storage_unavailable")
+					return
+				}
+				if recall == nil {
+					recall = &chatRecall{bot.ID, sessionID, rev.Version, chatPlan.boundary, message.Content}
+					recalledTurn, recalledModel, recalledDestination = message, sessionModelID, dest
+					return
+				}
+				if rev.Version != recall.version || chatPlan.boundary != recall.boundary {
+					summary = ""
+				}
+			}
 			memory, e := s.memoryContext(bot.ID)
 			if e != nil {
 				apiError(w, 500, "storage_failed")
 				return
 			}
-			chatPlan, e := s.chatContextPlan(bot.ID, sessionID, history)
-			if e != nil {
-				apiError(w, 503, "storage_unavailable")
-				return
-			}
-			sources, sensitive, ok := s.replySources(w, bot, history, chatPlan.summary, sessionModelID, dest, vision)
+			sources, sensitive, ok := s.replySources(w, bot, history, summary, sessionModelID, dest, vision)
 			if !ok {
 				return
 			}
@@ -220,6 +252,13 @@ func (s *chatStore) planReply(w http.ResponseWriter, r *http.Request) (*replyPla
 				}
 			}
 			contextMessages = append(contextMessages, model.Message{Role: "user", Content: message.Content})
+		}
+		if syncLogin(r).Err() != nil {
+			apiError(w, 401, "unauthorized")
+			return
+		}
+		if r.Context().Err() != nil {
+			return
 		}
 		next := message
 		next.ReplyStatus = "running"
@@ -258,10 +297,18 @@ func (s *chatStore) planReply(w http.ResponseWriter, r *http.Request) (*replyPla
 				p.autoRevision = 0
 			}
 		}
-		ctx, cancel := context.WithTimeout(parent, timeout)
+		ctx, stopModel := context.WithTimeout(parent, timeout)
+		cancel := stopModel
+		if login, ok := r.Context().Value(replyLoginKey{}).(context.Context); ok && r.URL.Path != "/api/chat/replies/stream" {
+			stopLogin := context.AfterFunc(login, stopModel)
+			cancel = func() {
+				stopLogin()
+				stopModel()
+			}
+		}
 		active := &activeReply{messageID: input.MessageID, runID: input.RunID, cancel: cancel}
 		if next.Document != nil {
-			active.documentID = next.Document.ID
+			active.documentIDs = next.Document.ids()
 			p.autoRevision = 0
 		}
 		s.workersDone.Add(1)
@@ -269,9 +316,30 @@ func (s *chatStore) planReply(w http.ResponseWriter, r *http.Request) (*replyPla
 		p.message, p.context = next, contextMessages
 		p.ctx, p.cancel, p.active = ctx, cancel, active
 		plan = p
-	}); code != "" {
-		apiError(w, status, code)
-		return nil, false
+	}
+	scopedPrepare := func() {
+		if status, code := s.bots.withBotReadLock(bodyBotID(fields), prepare); code != "" {
+			apiError(w, status, code)
+		}
+	}
+	scopedPrepare()
+	if recall != nil && plan == nil {
+		ctx, finish := recallContext(r)
+		var err error
+		summary, err = s.earlySummary(ctx, *recall)
+		finish()
+		if syncLogin(r).Err() != nil {
+			apiError(w, 401, "unauthorized")
+			return nil, false
+		}
+		if r.Context().Err() != nil {
+			return nil, false
+		}
+		if err != nil {
+			apiError(w, 503, "storage_unavailable")
+			return nil, false
+		}
+		scopedPrepare()
 	}
 	// Every failure inside the scoped callback already wrote its response and left no plan.
 	if plan == nil {
@@ -337,7 +405,16 @@ func (s *chatStore) reply(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 200, plan.message)
 		return
 	}
-	result, callErr := plan.provider.Complete(plan.ctx, plan.context)
+	var result string
+	callErr := plan.ctx.Err()
+	if callErr == nil {
+		callErr = syncLogin(r).Err()
+	}
+	if callErr == nil {
+		result, callErr = plan.provider.Complete(plan.ctx, plan.context)
+	} else {
+		plan.cancel()
+	}
 	message, outcome := s.settleReply(plan, result, "", callErr)
 	switch outcome {
 	case "storage_failed":

@@ -10,7 +10,7 @@ type
     mailStatus, mailStart, mailConfirm, mailCancel, mailInbox, mailRead, mailDisconnect,
     webStatus, webEnsure, webGrant, webOpen, webClaim, webRelease, webClose, webInput,
     webScreen, webTasks, webStart, webCancel, webResume
-  Form* = enum overview, roleForm, memoryForm, teamForm, taskForm, planForm, todoForm, confirmForm
+  Form* = enum overview, roleForm, memoryForm, teamForm, taskForm, planForm, todoForm, confirmForm, taskDiscardForm
   Desk* = object
     view*, op*, confirm*: Operation
     form*, prior*: Form
@@ -19,8 +19,8 @@ type
     kind*, zone*, frequency*, clock*, day*, planId*, messageId*: string
     identity*, control*, image*, url*, code*, address*, oauth*: string
     generation*: int
-    failed*, shared*, scoped*: bool
-    taskSession*:string
+    failed*, shared*, scoped*, receiptCheck*, confirmReceiptRetry*: bool
+    taskSession*, planSession*:string
   Scope* = object
     bot*, session*, message*, run*: string
   Choice* = object
@@ -38,7 +38,11 @@ type
   Hit* = object
     epoch*: uint64
     bot*, role*, title*: string
-    session*, before*, id*, snippet*: string
+    session*, before*, id*, snippet*, created*, match*: string
+    remote*: bool
+  HistorySearch* = object
+    bot*, fromTime*, toTime*, body*, cursor*: string
+    local*, filtersOpen*: bool
   DocumentArea* = enum temporaryDocs, libraryDocs
   DocumentOp* = enum noDocumentOp, docList, docRead, docSearch, docLoadFile,
     docUpload, docCopy, docDelete, docPreview
@@ -63,11 +67,13 @@ type
     area*: DocumentArea
     id*, name*, key*, raw*, query*, mode*, question*: string
     offset*, limit*, page*: int
+    selected*: seq[DocumentInfo]
   DocumentPage* = object
     info*: DocumentInfo
     parts*: seq[DocumentPart]
     next*: int
   DocumentPreview* = object
+    groups*: seq[DocumentPage]
     info*: DocumentInfo
     parts*: seq[DocumentPart]
     target*: Choice
@@ -81,9 +87,22 @@ type
     preview*: DocumentPreview
     name*, raw*: string
   Panel* = enum home, servicesPanel, serviceMenu, navigation, historyPanel, management, rename, catalog, search, reading, settings, editForm,
-    attachment, confirmDelete, confirmClear, confirmRemove, confirmRetry, confirmSend, confirmLink, documentsPanel
+    attachment, confirmDelete, confirmClear, confirmRemove, confirmRetry, confirmSend, confirmLink, documentsPanel, exportPanel, summaryPanel, handoffPanel
+  LookupTicket* = object
+    id*, url*: string
+    revision*, expires*: int64
+    opened*: bool
+  LookupStep* = object
+    tool*, status*, route*: string
+    sources*: seq[string]
+    ticket*: LookupTicket
   Message* = object
+    lookup*: seq[LookupStep]
+    usesSource*: bool
+    taskDelivery*: string
     id*, content*, reply*, status*, created*, run*, quote*, quoteCreated*, material*, reminder*, documentId*: string
+    documentSelection*: string
+    documentIds*: seq[string]
     documentSources*: seq[DocumentSource]
   Page* = object
     rows*: seq[Message]
@@ -97,7 +116,7 @@ type
     sessions*:seq[ChatRevision]
   Phase* = enum idle, signingIn, loadingRoles, creatingRole, loadingSessions, creating, loadingPage,
     posting, streaming, stopping, checking, signingOut, loadingModels, renaming, deleting,
-    clearing, removing, changingModel, editing, searching, locating, rendering, restoring, recovering, business, observing, following, documentWork
+    clearing, removing, changingModel, editing, searching, locating, rendering, restoring, recovering, business, observing, following, documentWork, exporting, loadingSummary, handoffWork
   Binding* = object
     server, username, token:string
   DocumentGrant* = object
@@ -112,6 +131,8 @@ type
     area*: DocumentArea
     view*: DocumentViewMode
     id*, query*, mode*, question*: string
+    selected*: seq[DocumentInfo]
+    reviewPage*, questionPage*: int
     list*: seq[DocumentInfo]
     page*: DocumentPage
     hits*: seq[DocumentHit]
@@ -121,7 +142,8 @@ type
     work*, write*: DocumentRequest
     grant*: DocumentGrant
   DocumentPost* = object
-    content*, id*: string
+    content*, id*, selection*: string
+    ids*: seq[string]
   Alerts* = object
     enabled*, initialized*, due*, failed*:bool
     seen*:seq[string]
@@ -137,10 +159,16 @@ type
     epoch*, reset*, tail*: uint64
     server*, username*, password*, token*, draft*, note*: string
     scope*: Scope
+    exportPath*, earlySummary*: string
+    exportChooser*: uint64
+    sourceListPage*: int
+    autoLookup*, lookupPost*: bool
+    handoffTarget*: LookupTicket
     roles*, sessions*, catalogItems*: seq[Choice]
     drafts*: seq[Draft]
     recents*: seq[Recent]
     hits*: seq[Hit]
+    historySearch*: HistorySearch
     panel*: Panel
     servers*: seq[string]
     initialBot*, initialSession*: string
@@ -161,6 +189,10 @@ type
     data*: JsonNode
   Events* = object
     pending, kind, payload: string
+
+proc label*(list: seq[Choice], id: string): string =
+  for item in list:
+    if item.id == id: return item.label
 
 proc require*(ok: bool) =
   if not ok: raise newException(ValueError, "invalid Abu response or input")
@@ -342,6 +374,41 @@ proc historyId(j: JsonNode, key: string): string =
   result = j{key}.getStr
   require(result.len in 1..128 and validateUtf8(result) == -1)
 
+proc lookupUrl*(value:string):bool =
+  if value.len notin 9..4096 or not value.startsWith("https://") or
+      not value.allCharsInSet({'!'..'~'} - {'\\','<','>','"' }):return false
+  try:
+    let u=parseUri(value)
+    result=u.hostname!="" and u.username=="" and u.password=="" and
+      u.port in ["","443"] and '@' notin value[8..^1].split({'/','?','#'},1)[0]
+  except ValueError:discard
+
+proc lookupSteps*(rows:JsonNode):seq[LookupStep] =
+  require(rows!=nil and rows.kind==JArray and rows.len<=8)
+  for item in rows:
+    var row=LookupStep(tool:item.field("tool"),status:item.field("status"),route:item.field("route",optional=true))
+    require(row.tool in ["search","read","history","browse","open","back"] and
+      row.status in ["ok","empty","unavailable","manual","verification"] and
+      row.route in ["","http","render","google","chromium"])
+    if item.hasKey("sources"):
+      let links=item{"sources"}
+      require(links.kind==JArray and links.len<=4)
+      for link in links:
+        require(link.kind==JString and lookupUrl(link.getStr))
+        row.sources.add link.getStr
+    if item.hasKey("handoff"):
+      let h=item{"handoff"}
+      let ticket=LookupTicket(id:h.field("id"),url:h.field("url"),
+        revision:h{"revision"}.getBiggestInt,expires:h{"expires"}.getBiggestInt,
+        opened:(if h.hasKey("opened"): h.flag("opened") else: false))
+      require(result.len==rows.len-1 and row.status in ["manual","verification"] and validId(ticket.id) and
+        lookupUrl(ticket.url) and ticket.revision>0 and ticket.expires>0)
+      row.ticket=ticket
+    result.add row
+
+proc ticket*(m:Message):LookupTicket =
+  if m.lookup.len>0: result=m.lookup[^1].ticket
+
 proc parseMessage*(j: JsonNode, scope: Scope): Message =
   require(j.field("botId") == scope.bot and j.field("sessionId", "default", true) == scope.session)
   result.id = j.historyId("id")
@@ -354,6 +421,9 @@ proc parseMessage*(j: JsonNode, scope: Scope): Message =
   result.quote = j.field("quoteId",optional=true)
   result.quoteCreated = j.field("quoteCreated",optional=true)
   result.material = j.field("materialName",optional=true)
+  result.usesSource = if j.hasKey("usesSource"):j.flag("usesSource") else:false
+  result.taskDelivery=j.field("taskDeliveryId",optional=true)
+  require(result.taskDelivery=="" or validId(result.taskDelivery))
   require(result.quote.len <= 128 and result.quoteCreated.len <= 96 and
     result.material.runeLen <= 120)
   result.content = j.field("content")
@@ -363,24 +433,35 @@ proc parseMessage*(j: JsonNode, scope: Scope): Message =
   require(result.content.runeLen in 1..4000 and result.reply.runeLen <= 16000 and
     result.created.len in 1..96)
 
+  if j.hasKey("lookup"): result.lookup=j{"lookup"}.lookupSteps()
   let selection = j{"document"}
   if selection != nil:
-    result.documentId = selection.selectionDocumentId()
+    result.documentIds = selection.selectionDocumentIds()
+    result.documentSelection = $selection
+    result.documentId = result.documentIds[0]
     require(j.flag("usesSource") and result.material == "" and result.quote == "" and result.reminder == "")
   let sources = j{"documentSources"}
   if sources != nil:
-    require(sources.kind == JArray and sources.len <= maxDocumentParts)
+    require(sources.kind == JArray and sources.len <= maxDocumentParts*maxSelectedDocuments)
+    var groups:seq[string]
+    var first:DocumentSource
     var previous = 0
     for row in sources:
       let cite = row.documentSource(scope)
-      if result.documentId == "":
-        require(j.flag("usesSource") and result.material == "" and result.quote == "" and result.reminder == "")
-        result.documentId = cite.id
-      require(cite.id == result.documentId and cite.segment > previous)
-      if result.documentSources.len > 0:
-        require(cite.name == result.documentSources[0].name and cite.area == result.documentSources[0].area)
+      if first.id != cite.id:
+        require(cite.id notin groups and groups.len < maxSelectedDocuments)
+        groups.add cite.id
+        first = cite
+        previous = 0
+      require(cite.segment > previous and cite.name == first.name and cite.area == first.area)
       result.documentSources.add cite
       previous = cite.segment
+    if groups.len>0:
+      require(j.flag("usesSource") and result.material == "" and result.quote == "" and result.reminder == "")
+      if result.documentIds.len==0:
+        result.documentIds=groups
+        result.documentId=groups[0]
+      else: require(groups==result.documentIds)
 
 
 const
@@ -465,7 +546,7 @@ proc feed*(s: var Events, chunk: string, frameLimit=512*1024): seq[Frame] =
     if line.endsWith("\r"): line.setLen(line.len - 1)
     if line.len == 0:
       if s.payload != "":
-        require(s.kind in ["delta","done","error"] and validateUtf8(s.payload) == -1)
+        require(s.kind in ["delta","done","error","lookup"] and validateUtf8(s.payload) == -1)
         result.add Frame(kind:s.kind, data:parseJson(s.payload))
       s.payload = ""
       s.kind = ""
@@ -501,7 +582,7 @@ proc reminderIntent*(m:Model):bool =
       if ("提醒我" & verb) in t:return true
 
 proc navigationLocked*(m:Model):bool =
-  m.phase in {signingIn,restoring,signingOut,posting,editing,checking,stopping} or
+  m.phase in {signingIn,restoring,signingOut,posting,editing,checking,stopping,exporting} or
     (m.phase == documentWork and m.documents.work.kind in {docUpload,docCopy,docDelete}) or
     m.checkFrom in {posting,editing,streaming}
 
@@ -563,6 +644,12 @@ proc selectChat*(m: var Model, bot, session: string) =
   m.documents = DocumentDesk()
   m.documentPost = DocumentPost()
   m.documentReceiptHold = false
+  m.exportPath = ""
+  m.exportChooser = 0
+  m.earlySummary = ""
+  m.autoLookup = false
+  m.lookupPost = false
+  m.handoffTarget = LookupTicket()
   m.asChat=false
   m.pdfPath = ""
   m.editText = ""
@@ -589,7 +676,9 @@ proc selectChat*(m: var Model, bot, session: string) =
   m.query = ""
   m.partial = false
   m.hits = @[]
+  m.historySearch = HistorySearch()
   m.selected = ""
+  m.sourceListPage = 0
   m.locate = ""
   m.editingRole = false
   m.roleName = ""

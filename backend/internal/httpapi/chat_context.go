@@ -1,10 +1,15 @@
 package httpapi
 
 import (
+	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
+	"net/http"
+	"slices"
 	"sort"
 	"strings"
+	"time"
 	"unicode"
 	"unicode/utf8"
 )
@@ -16,24 +21,25 @@ const (
 	chatSummaryItemRunes  = 160
 	chatSummaryFirstTurns = 4
 	chatSummaryNearTurns  = 128
+	chatSummaryMatchItems = 4
+	chatSummaryScanTime   = 4 * time.Second
+	chatSummaryBatchSize  = 16
 )
 
 // chatContextPlan is the bounded model context of one reply request. previous holds whole
 // recent turns in chronological order; summary is derived from earlier ordinary user text only.
 type chatContextPlan struct {
 	previous []Message
-	summary  string
 	boundary string
 }
 
 // chatContextPlan picks the newest whole turns that fit the historical text budget, always
 // keeping the immediately preceding turn whole. Untouched older turns plus turns evicted by the
 // budget remain eligible for the live early summary.
-func (s *chatStore) chatContextPlan(bot, session string, history []Message) (chatContextPlan, error) {
+func planChatContext(history []Message) chatContextPlan {
 	if len(history) == 0 {
-		return chatContextPlan{}, nil
+		return chatContextPlan{}
 	}
-	current := history[len(history)-1]
 	boundary := len(history) - 1
 	total := 0
 	for i := len(history) - 2; i >= 0; i-- {
@@ -52,43 +58,274 @@ func (s *chatStore) chatContextPlan(bot, session string, history []Message) (cha
 		total += cost
 		boundary = i
 	}
-	plan := chatContextPlan{previous: history[boundary : len(history)-1], boundary: history[boundary].ID}
-	if len(history) < chatRecentTurnLimit && boundary == 0 {
-		return plan, nil
+	plan := chatContextPlan{previous: history[boundary : len(history)-1]}
+	if len(history) >= chatRecentTurnLimit || boundary > 0 {
+		plan.boundary = history[boundary].ID
 	}
-	summary, err := s.earlySummary(bot, session, plan.boundary, current.Content)
-	if err != nil {
-		return chatContextPlan{}, err
-	}
-	plan.summary = summary
-	return plan, nil
+	return plan
 }
 
-// earlySummary queries only the earliest four and most recent 128 turns before the boundary
-// through the existing scoped sequence index. It never scans the whole conversation.
-func (s *chatStore) earlySummary(bot, session, boundaryID, question string) (string, error) {
-	var boundarySeq int64
-	err := s.QueryRow("SELECT seq FROM records WHERE kind='message' AND bot=? AND session=? AND id=?", bot, session, boundaryID).Scan(&boundarySeq)
-	if errors.Is(err, sql.ErrNoRows) {
+type chatRecall struct {
+	bot, session, version, boundary, question string
+}
+
+func recallContext(r *http.Request) (context.Context, func()) {
+	ctx, cancel := context.WithCancel(r.Context())
+	stop := context.AfterFunc(syncLogin(r), cancel)
+	return ctx, func() {
+		stop()
+		cancel()
+	}
+}
+
+// Only consume recall after rechecking the session version under the normal
+// account and role locks. Each batch returns the SQLite connection before scoring.
+func (s *chatStore) earlySummary(parent context.Context, recall chatRecall) (string, error) {
+	ctx, cancel := context.WithTimeout(parent, chatSummaryScanTime)
+	defer cancel()
+
+	var before int64
+	err := s.QueryRowContext(ctx, "SELECT seq FROM records WHERE kind='message' AND bot=? AND session=? AND id=?",
+		recall.bot, recall.session, recall.boundary).Scan(&before)
+	if errors.Is(err, sql.ErrNoRows) || ctx.Err() != nil {
 		return "", nil
 	}
 	if err != nil {
 		return "", err
 	}
-	rows, err := queryRows[Message](s, `WITH early AS NOT MATERIALIZED (
-		SELECT seq,data FROM records INDEXED BY scope_page
-		WHERE kind='message' AND bot=? AND session=? AND seq<?
-	), first AS (
-		SELECT seq,data FROM early ORDER BY seq LIMIT ?
-	), last AS (
-		SELECT seq,data FROM early ORDER BY seq DESC LIMIT ?
-	)
-	SELECT data FROM (SELECT seq,data FROM first UNION SELECT seq,data FROM last) ORDER BY seq`,
-		bot, session, boundarySeq, chatSummaryFirstTurns, chatSummaryNearTurns)
+	ascending, err := s.prepareChatRecallBatch(ctx, false)
 	if err != nil {
+		if ctx.Err() != nil {
+			return "", nil
+		}
 		return "", err
 	}
-	return summarizeChatCandidates(rows, question), nil
+	defer ascending.Close()
+	first, err := chatRecallBatch(ctx, ascending, recall, 0, before, chatSummaryFirstTurns)
+	if err != nil {
+		if ctx.Err() != nil {
+			return "", nil
+		}
+		return "", err
+	}
+	if len(first) == 0 {
+		return "", nil
+	}
+	after := first[len(first)-1].seq
+	var last []chatRecallRow
+	descending, err := s.prepareChatRecallBatch(ctx, true)
+	if err != nil && ctx.Err() == nil {
+		return "", err
+	}
+	if descending != nil {
+		defer descending.Close()
+	}
+	for len(last) < chatSummaryNearTurns && ctx.Err() == nil {
+		limit := min(chatSummaryBatchSize, chatSummaryNearTurns-len(last))
+		batch, err := chatRecallBatch(ctx, descending, recall, after, before, limit)
+		if err != nil {
+			if ctx.Err() != nil {
+				break
+			}
+			return "", err
+		}
+		last = append(last, batch...)
+		if len(batch) < limit {
+			break
+		}
+		before = batch[len(batch)-1].seq
+	}
+	if len(last) > 0 {
+		before = last[len(last)-1].seq
+	}
+	slices.Reverse(last)
+	candidates := make([]Message, 0, len(first)+len(last)+chatSummaryMatchItems)
+	appendEdges := func(rows []chatRecallRow) error {
+		for _, row := range rows {
+			if parent.Err() != nil {
+				break
+			}
+			message, err := row.eligibleMessage()
+			if err != nil {
+				return err
+			}
+			if message.Content != "" {
+				candidates = append(candidates, message)
+			}
+		}
+		return nil
+	}
+	if err := appendEdges(first); err != nil {
+		return "", err
+	}
+	middleAt := len(candidates)
+	if err := appendEdges(last); err != nil {
+		return "", err
+	}
+	if len(last) == chatSummaryNearTurns && ctx.Err() == nil {
+		middle, err := earlyMiddleMatches(ctx, ascending, recall, after, before, candidates)
+		if err != nil {
+			return "", err
+		}
+		candidates = slices.Insert(candidates, middleAt, middle...)
+	}
+	if parent.Err() != nil {
+		return "", nil
+	}
+	return summarizeChatCandidates(candidates, recall.question), nil
+}
+
+type chatRecallRow struct {
+	seq int64
+	raw string
+}
+
+func (row chatRecallRow) eligibleMessage() (Message, error) {
+	var message Message
+	if err := json.Unmarshal([]byte(row.raw), &message); err != nil {
+		return Message{}, err
+	}
+	if message.UsesSource || !message.lookupTextAllowed() {
+		return Message{}, nil
+	}
+	return message, nil
+}
+
+func (s *chatStore) prepareChatRecallBatch(ctx context.Context, newest bool) (*sql.Stmt, error) {
+	order := " ASC"
+	if newest {
+		order = " DESC"
+	}
+	// A prepared statement can borrow the sole connection on each page without
+	// recompiling the SQL or reserving the connection between pages.
+	return s.PrepareContext(ctx, `SELECT seq,data FROM records INDEXED BY scope_page
+		WHERE kind='message' AND bot=? AND session=? AND seq>? AND seq<?
+		ORDER BY seq`+order+` LIMIT ?`)
+}
+
+func chatRecallBatch(ctx context.Context, stmt *sql.Stmt, recall chatRecall, after, before int64, limit int) ([]chatRecallRow, error) {
+	rows, err := stmt.QueryContext(ctx, recall.bot, recall.session, after, before, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	batch := make([]chatRecallRow, 0, limit)
+	for rows.Next() {
+		var row chatRecallRow
+		if err := rows.Scan(&row.seq, &row.raw); err != nil {
+			return nil, err
+		}
+		batch = append(batch, row)
+	}
+	return batch, rows.Err()
+}
+
+func earlyMiddleMatches(ctx context.Context, ascending *sql.Stmt, recall chatRecall, after, before int64, edges []Message) ([]Message, error) {
+	table := newChatTermTable(recall.question)
+	if len(table.terms) == 0 {
+		return nil, nil
+	}
+	duplicates := make(map[string]bool, len(edges))
+	for _, edge := range edges {
+		if edge.lookupTextAllowed() {
+			duplicates[edge.Content] = true
+		}
+	}
+	type match struct {
+		text  string
+		score int
+		seq   int64
+	}
+	var best []match
+	sink := chatCandidateSink{table: &table, seen: make([]uint32, table.count)}
+	for ctx.Err() == nil && after < before {
+		batch, err := chatRecallBatch(ctx, ascending, recall, after, before, chatSummaryBatchSize)
+		if err != nil {
+			if ctx.Err() != nil {
+				break
+			}
+			return nil, err
+		}
+		for _, row := range batch {
+			if ctx.Err() != nil {
+				break
+			}
+			if !recallContainsTerm(table, row.raw) {
+				continue
+			}
+			message, err := row.eligibleMessage()
+			if err != nil {
+				return nil, err
+			}
+			text := message.Content
+			if text == "" || duplicates[text] || slices.ContainsFunc(best, func(m match) bool { return m.text == text }) {
+				continue
+			}
+			hit := sink.match(text)
+			if hit.score == 0 {
+				continue
+			}
+			insert := len(best)
+			for i, m := range best {
+				if hit.score > m.score {
+					insert = i
+					break
+				}
+			}
+			if insert < chatSummaryMatchItems {
+				best = slices.Insert(best, insert, match{text, hit.score, row.seq})
+				best = best[:min(len(best), chatSummaryMatchItems)]
+			}
+		}
+		if len(batch) < chatSummaryBatchSize {
+			break
+		}
+		after = batch[len(batch)-1].seq
+	}
+	sort.Slice(best, func(i, j int) bool { return best[i].seq < best[j].seq })
+	out := make([]Message, 0, len(best))
+	for _, m := range best {
+		out = append(out, Message{Content: m.text})
+	}
+	return out, nil
+}
+
+// Search raw rows before decoding. Escaped Unicode can hide a term in raw
+// JSON, so those rows always go through normal decoding and scoring.
+func recallContainsTerm(table chatTermTable, raw string) bool {
+	if len(table.terms) > 16 || strings.Contains(raw, `\u`) {
+		return true
+	}
+	for term := range table.terms {
+		if strings.Contains(raw, term) || isASCIIAlphaNumByte(term[0]) && recallContainsFoldedASCII(raw, term) {
+			return true
+		}
+	}
+	return false
+}
+
+func recallContainsFoldedASCII(raw, term string) bool {
+	for pivot := 0; pivot < len(term); pivot++ {
+		lower := term[pivot]
+		if lower < 'a' || lower > 'z' {
+			continue
+		}
+		for _, letter := range [2]byte{lower, lower - ('a' - 'A')} {
+			for next := pivot; next < len(raw); {
+				index := strings.IndexByte(raw[next:], letter)
+				if index < 0 {
+					break
+				}
+				at := next + index - pivot
+				if at+len(term) <= len(raw) && strings.EqualFold(raw[at:at+len(term)], term) {
+					return true
+				}
+				next += index + 1
+			}
+		}
+		break
+	}
+	return false
 }
 
 func summarizeChatCandidates(rows []Message, question string) string {
@@ -110,12 +347,7 @@ func summarizeChatCandidates(rows []Message, question string) string {
 		seenTerms := make([]uint32, table.count)
 		sink := chatCandidateSink{table: &table, seen: seenTerms}
 		for i, m := range list {
-			sink.epoch++
-			sink.text = m.Content
-			sink.score, sink.bestWeight, sink.hitAt, sink.hitLen = 0, 0, 0, 0
-			sink.bestTerm = ""
-			scanChatUnits(m.Content, &sink)
-			hits[i] = chatMatch{score: sink.score, at: sink.hitAt, length: sink.hitLen}
+			hits[i] = sink.match(m.Content)
 		}
 	}
 	chosen := make([]bool, len(list))
@@ -142,7 +374,7 @@ func summarizeChatCandidates(rows []Message, question string) string {
 			}
 			return matches[a].index < matches[b].index
 		})
-		for i := 0; i < len(matches) && i < 4; i++ {
+		for i := 0; i < len(matches) && i < chatSummaryMatchItems; i++ {
 			chosen[matches[i].index] = true
 		}
 		count := 0
@@ -319,6 +551,15 @@ type chatCandidateSink struct {
 	bestTerm   string
 	hitAt      int
 	hitLen     int
+}
+
+func (s *chatCandidateSink) match(text string) chatMatch {
+	s.epoch++
+	s.text = text
+	s.score, s.bestWeight, s.hitAt, s.hitLen = 0, 0, 0, 0
+	s.bestTerm = ""
+	scanChatUnits(text, s)
+	return chatMatch{score: s.score, at: s.hitAt, length: s.hitLen}
 }
 
 func (s *chatCandidateSink) record(info chatTerm, startRune, termLen int) {

@@ -1,11 +1,13 @@
 """Run in a private Xvfb. Check interaction, not just the SSE response."""
+import os
 import subprocess as sp
+import tempfile
 import sys
 import threading
 import time
 
 import fixture
-from gtk_window import wait_for_window
+from gtk_window import Viewport, wait_for_window
 
 
 def xd(*args):
@@ -54,10 +56,20 @@ rows = fixture.pages["daily", "abu", "default"] = [
     dict(id=str(i), botId="abu", sessionId="default", content="历史",
          reply="第一行普通文本。\n"*6, replyStatus="completed", createdAt=fixture.now)
     for i in range(2)]
-with fixture.serve() as server:
+def target(label):
+    return probe.find(app, "button", label)
+
+
+def draft(value):
+    editor, = probe.controls(app, "edit")
+    type_at(*probe.point(editor), value)
+
+
+with tempfile.TemporaryDirectory(prefix="abu-gtk-image-") as directory, fixture.serve() as server:
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
-    app = sp.Popen([sys.argv[1]])
+    probe = Viewport(directory)
+    app = sp.Popen([sys.argv[1]], env=dict(os.environ, **probe.env))
     try:
         window = wait_for_window(app)
         xd("windowfocus", window)
@@ -68,29 +80,30 @@ with fixture.serve() as server:
         time.sleep(.8)
         xd("windowsize", window, 420, 610)
         time.sleep(.55)
-        type_at(135, 505, "material-test")
+        draft("material-test")
         drag()
-        click(208, 312)
-        click(378, 569)
+        click(*target("附加到草稿"))
+        click(*target("发送"))
         sent(0)
         xd("key", "Escape")
         sent(0)
-        click(378, 569)
+        click(*target("发送"))
         sent(0)
-        click(221, 366)
+        click(*target("确认发送材料与消息"))
         sent(1)
         assert rows[-1]["materialName"] == "face0.png"
-        click(116, 428)  # Quote now aligns with the answer, without an avatar gutter.
-        type_at(135, 505, "next")
+        click(*probe.point(probe.controls(app, "button", "引用")[-1]))
+        draft("next")
         xd("key", "Return")
         sent(2)
         assert rows[-1].get("quoteId") == rows[-2]["id"], "new reply actions not visible"
         print("GTK: confirmed image tail and quote OK", flush=True)
-        type_at(135, 505, "drawer-probe")
+        draft("drawer-probe")
+        send = target("发送")
         click(29, 26)
-        click(375, 564)  # Real send position: modal scrim consumes this click.
+        click(*send)  # Real send position: modal scrim consumes this click.
         sent(2)
-        click(375, 564)
+        click(*send)
         sent(3)
         assert rows[-1]["content"] == "drawer-probe"
         print("GTK: narrow overlay consumes the first click, preserves draft OK", flush=True)

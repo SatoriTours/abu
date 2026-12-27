@@ -65,6 +65,27 @@ class GeneratedAppsClient(
     suspend fun job(dev: String, id: String): GeneratedJob =
         json(dev, HttpMethod.Get, draftPath(id)) { parseJob(it, id) }
 
+    suspend fun draftRepairReason(dev: String, sourceId: String): DraftRepairReason =
+        json(dev, HttpMethod.Get, "${draftPath(sourceId)}/repair", max = 4096) {
+            it.exact("code", "hint")
+            require(it.string("hint").length in 1..512)
+            DraftRepairReason.entries.single { reason -> reason.code == it.string("code") }
+        }
+
+    suspend fun repairDraft(dev: String, source: GeneratedJob, newId: String): GeneratedJob {
+        val original = source.summary
+        require(original.kind == "draft" && original.status == "failed" && original.id != newId)
+        validateBotId(newId)
+        return json(dev, HttpMethod.Post, "${draftPath(original.id)}/repair", buildJsonObject {
+            put("id", newId)
+        }) { payload ->
+            parseJob(payload, newId).also {
+                require(it.summary.copy(id = original.id, status = original.status) == original &&
+                    it.request == source.request && it.baseVersion == source.baseVersion)
+            }
+        }
+    }
+
     /**
      * Subscribes once to the read-only SSE progress stream for one draft job.
      * Never reconnects automatically, never mutates generation state, and propagates 401 and
@@ -307,7 +328,9 @@ class GeneratedAppsClient(
                 val payload = bytes.readByteArray()
                 if (!success) {
                     val code = runCatching { generatedJson(payload).string("error") }.getOrNull()
-                    throw GeneratedAppsException(code?.takeIf { it in errors } ?: "http_error", status)
+                    val error = code?.takeIf { it in errors }
+                        ?: if (path.endsWith("/repair") && status in setOf(404, 405, 501)) "repair_unavailable" else "http_error"
+                    throw GeneratedAppsException(error, status)
                 }
                 parse(payload, response.headers[HttpHeaders.ContentType])
             }
@@ -347,7 +370,7 @@ class GeneratedAppsClient(
         val statuses = setOf("queued", "running", "ready", "failed", "interrupted", "cancelled")
         val errors = setOf("unauthorized", "invalid_app_token", "app_scope_mismatch", "invalid_generated_request", "generated_not_found",
             "invalid_bot_id", "bot_not_found", "id_conflict", "generation_unavailable", "body_too_large", "storage_unavailable",
-            "generated_storage_limit", "generated_job_limit", "draft_not_ready", "publication_conflict", "draft_hash_conflict",
+            "generated_storage_limit", "generated_job_limit", "draft_not_ready", "draft_not_repairable", "publication_conflict", "draft_hash_conflict",
             "version_conflict", "revision_conflict", "mutation_conflict", "version_limit", "generated_app_limit")
     }
 }

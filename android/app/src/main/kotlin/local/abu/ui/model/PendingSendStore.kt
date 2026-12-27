@@ -109,7 +109,7 @@ internal fun purgeAccountPendingStores(
     token: String,
 ) {
     if (serverUrl.isBlank() || (username.isBlank() && token.isBlank())) return
-    listOf("chat-pending", "memory-pending", "collaboration-pending").forEach { dirName ->
+    listOf("chat-pending", "memory-pending", "collaboration-pending", "task-pending", "generated-repair-pending").forEach { dirName ->
         runCatching {
             PendingSendStore(noBackupFilesDir.resolve(dirName), serverUrl, username, token).clearAll()
         }

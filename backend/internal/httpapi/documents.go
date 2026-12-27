@@ -72,6 +72,7 @@ func (s *chatStore) registerDocuments(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/chat/documents/{id}", s.readDocument)
 	mux.HandleFunc("DELETE /api/chat/documents/{id}", s.deleteDocument)
 	mux.HandleFunc("POST /api/chat/documents/{id}/library", s.copyDocumentToLibrary)
+	mux.HandleFunc("POST /api/chat/documents/preview", s.previewDocument)
 	mux.HandleFunc("POST /api/chat/documents/{id}/preview", s.previewDocument)
 }
 
@@ -322,11 +323,11 @@ func (s *chatStore) importDocument(w http.ResponseWriter, r *http.Request) {
 			reason = invalidDocument
 		}
 		status := 422
-		if reason == documentLimit {
+		switch reason {
+		case documentLimit:
 			status = 413
-		}
-		if reason == pdfUnavailable {
-			status = 501
+		case documentBusy:
+			status = 429
 		}
 		apiError(w, status, string(reason))
 		return
@@ -432,7 +433,7 @@ func (s *chatStore) deleteDocument(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		for _, a := range s.active {
-			if a.documentID == id {
+			if slices.Contains(a.documentIDs, id) {
 				apiError(w, 409, "document_in_use")
 				return
 			}

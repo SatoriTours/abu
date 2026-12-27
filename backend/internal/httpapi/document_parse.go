@@ -31,20 +31,16 @@ const (
 	unsafeDocument  documentError = "unsafe_document"
 	emptyDocument   documentError = "empty_document"
 	documentLimit   documentError = "document_limit"
-	pdfUnavailable  documentError = "pdf_extraction_unavailable"
+	documentBusy    documentError = "document_busy"
+	pdfEncrypted    documentError = "pdf_encrypted"
+	pdfNoText       documentError = "pdf_no_text"
+	pdfTimeout      documentError = "pdf_extraction_timeout"
 )
 
 type documentPart struct {
 	Segment int    `json:"segment"`
 	Page    int    `json:"page,omitempty"`
 	Text    string `json:"text"`
-}
-
-// extractPDFTextPages is the sole PDF engine seam. A future offline engine must
-// return all pages (including blank pages to preserve numbering), or an error,
-// with bounded CPU/memory and no file/resource access triggered by PDF content.
-func extractPDFTextPages(_ context.Context, _ []byte) ([]string, error) {
-	return nil, pdfUnavailable
 }
 
 func documentNameValid(name string) bool {
@@ -166,18 +162,7 @@ func parseDocument(ctx context.Context, format string, raw []byte) (documentPart
 		if err != nil {
 			return p, err
 		}
-		if len(pages) > maxDocumentParts {
-			return p, documentLimit
-		}
-		n := 0
 		for i, text := range pages {
-			n += len(text)
-			if n > maxDocumentText {
-				return p, documentLimit
-			}
-			if !documentTextValid(text) {
-				return p, invalidDocument
-			}
 			if err := p.paragraphs(text, i+1); err != nil {
 				return p, err
 			}

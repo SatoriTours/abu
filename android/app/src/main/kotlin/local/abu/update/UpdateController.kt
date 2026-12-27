@@ -95,6 +95,7 @@ class UpdateController(
     private val lock = Any()
     private val generation = java.util.concurrent.atomic.AtomicInteger(0)
     private var job: Job? = null
+    private var automaticCheck = false
 
     private val _state: MutableStateFlow<UpdateState> = MutableStateFlow(initialState())
     val state: StateFlow<UpdateState> = _state.asStateFlow()
@@ -129,10 +130,16 @@ class UpdateController(
                 else -> Unit
             }
             if (!AutoCheckGate.due(clock(), preferences)) return
-            startCheckLocked()
+            startCheckLocked(automatic = true)
         }
         // 任务在锁内登记、锁外启动：旧 job 不可能在锁外覆盖新 job 的登记。
         pending?.start()
+    }
+
+    fun onAppBackground() {
+        synchronized(lock) {
+            if (automaticCheck) cancelCheck()
+        }
     }
 
     /** 切换渠道：取消在途检查/下载，丢弃迟到结果，并立即生效。 */
@@ -147,6 +154,7 @@ class UpdateController(
 
     fun setAutoCheck(enabled: Boolean) {
         synchronized(lock) {
+            if (!enabled && automaticCheck) cancelCheck()
             settings.saveAutoCheck(enabled)
             _state.update { it.copy(autoCheckEnabled = enabled) }
         }
@@ -158,13 +166,14 @@ class UpdateController(
         pending?.start()
     }
 
-    private fun startCheckLocked(): Job? {
+    private fun startCheckLocked(automatic: Boolean = false): Job? {
         if (!_state.value.supported) {
             _state.update { it.copy(phase = UpdatePhase.Failed(UpdateFailure.INSTALL_UNSUPPORTED, "当前安装不支持应用内更新")) }
             return null
         }
         val channel = _state.value.selectedChannel
         val token = beginWorkLocked()
+        automaticCheck = automatic
         _state.update { it.copy(phase = UpdatePhase.Checking) }
         return scope.launch(start = CoroutineStart.LAZY) { runCheck(channel, token) }.also { job = it }
     }
@@ -291,9 +300,16 @@ class UpdateController(
         when (val decision = UpdateInstallPolicy.evaluate(installed(), release, apk)) {
             is InstallDecision.Refused -> setPhase(UpdatePhase.Failed(decision.failure, decision.detail))
             InstallDecision.Installable -> {
-                if (!gateway.canRequestPackageInstalls()) {
+                val permission = runCatching { gateway.canRequestPackageInstalls() }
+                if (permission.isFailure) {
+                    setPhase(UpdatePhase.Failed(UpdateFailure.INSTALL_PERMISSION, "无法读取系统安装权限"))
+                    return
+                }
+                if (permission.getOrThrow() == false) {
                     setPhase(UpdatePhase.AwaitingInstallPermission(release, path))
-                    gateway.requestInstallPermission()
+                    if (runCatching { gateway.requestInstallPermission() }.isFailure) {
+                        setPhase(UpdatePhase.Failed(UpdateFailure.INSTALL_PERMISSION, "无法打开此应用的系统权限设置"))
+                    }
                     return
                 }
                 if (!gateway.launchInstaller(file)) {
@@ -388,6 +404,7 @@ class UpdateController(
     private fun commitCheckResult(token: Int, phase: UpdatePhase, startedAt: Long, succeeded: Boolean): Boolean =
         synchronized(lock) {
             if (generation.get() != token) return false
+            automaticCheck = false
             settings.recordCheck(startedAt, succeeded)
             _state.update { it.copy(phase = phase, lastCheckedAtMillis = startedAt) }
             true
@@ -396,6 +413,7 @@ class UpdateController(
     private fun beginWorkLocked(): Int {
         job?.cancel()
         job = null
+        automaticCheck = false
         return generation.incrementAndGet()
     }
 

@@ -324,7 +324,7 @@ internal class ChatState(
     }
 
     private fun acknowledge(rows: List<ChatMessage>, notify: Boolean = true) {
-        if (rows.any { it.id == unconfirmedDocumentTurn && it.isDocumentTurn }) unconfirmedDocumentTurn = null
+        if (rows.any(::matchesDocumentReceipt)) pendingDocumentTurn = null
         val ticket = pending ?: return
         if (rows.any { it.id == ticket.id && it.content == ticket.text && it.botId == botId && it.sessionId == sessionId }) {
             if (draft == ticket.text && draftState.revision == ticket.draftRevision) {
@@ -433,8 +433,16 @@ internal class ChatState(
     }
 
     // This receipt slot never shares the ordinary composer's pending send or draft lifecycle.
-    var unconfirmedDocumentTurn by mutableStateOf<String?>(null)
-        private set
+    private data class PendingDocumentTurn(val id: String, val content: String, val documentIds: List<String>?)
+    private var pendingDocumentTurn by mutableStateOf<PendingDocumentTurn?>(null)
+    val unconfirmedDocumentTurn get() = pendingDocumentTurn?.id
+
+    private fun matchesDocumentReceipt(message: ChatMessage): Boolean {
+        val expected = pendingDocumentTurn ?: return false
+        return message.id == expected.id && message.content == expected.content && message.isDocumentTurn &&
+            message.botId == botId && message.sessionId == sessionId &&
+            (expected.documentIds == null || message.selectedDocumentIds == expected.documentIds)
+    }
 
     val canSendDocumentTurn get() = syncIdle && remoteReply == null && pending == null &&
         !pendingStorageUnavailable && unconfirmedDocumentTurn == null
@@ -446,25 +454,26 @@ internal class ChatState(
         startReply: suspend () -> Unit,
         isStillCurrent: () -> Boolean,
         canGenerate: () -> Boolean = isStillCurrent,
+        documentIds: List<String>? = null,
     ) {
         if (!canSendDocumentTurn || !isStillCurrent()) return
         busy = true
         error = null
-        unconfirmedDocumentTurn = id
+        pendingDocumentTurn = PendingDocumentTurn(id, content, documentIds?.toList())
         try {
             val receipt = try {
                 post()
             } catch (e: ChatException) {
                 // An uncertain POST is only checked by ID; never automatically recreate or run it.
                 if (e.statusCode in listOf(400, 401, 403, 404, 409, 413, 415, 422, 429) &&
-                    e.code !in setOf("invalid_response", "response_too_large")) unconfirmedDocumentTurn = null
+                    e.code !in setOf("invalid_response", "response_too_large")) pendingDocumentTurn = null
                 throw e
             }
             currentCoroutineContext().ensureActive()
             if (retired || !isStillCurrent()) return
-            require(receipt.id == id && receipt.content == content && receipt.isDocumentTurn)
+            require(matchesDocumentReceipt(receipt))
             update(receipt)
-            unconfirmedDocumentTurn = null
+            pendingDocumentTurn = null
             if (messages.lastOrNull()?.id == id && receipt.replyStatus.isEmpty()) {
                 if (canGenerate()) startReply()
                 else receiptNotice = "文档消息已保存；界面或目标已变化，未启动回复。"
@@ -485,10 +494,10 @@ internal class ChatState(
             val receipt = load(id)
             currentCoroutineContext().ensureActive()
             if (retired || !isStillCurrent() || unconfirmedDocumentTurn != id) return
-            require(receipt.id == id && receipt.isDocumentTurn && receipt.botId == botId && receipt.sessionId == sessionId)
+            require(matchesDocumentReceipt(receipt))
             // Do not append a by-ID read at the tail of a potentially newer transcript.
             if (messages.any { it.id == id }) update(receipt)
-            unconfirmedDocumentTurn = null
+            pendingDocumentTurn = null
         } finally {
             busy = false
         }
@@ -499,7 +508,7 @@ internal class ChatState(
     }
 
     fun dismissMissingDocumentTurn(id: String) {
-        if (!busy && unconfirmedDocumentTurn == id) unconfirmedDocumentTurn = null
+        if (!busy && unconfirmedDocumentTurn == id) pendingDocumentTurn = null
     }
 
     var messages by mutableStateOf(emptyList<ChatMessage>())
@@ -558,8 +567,10 @@ internal class ChatState(
         resumeLookup: String? = null,
     ) {
         val turn = messages.firstOrNull { it.id == id }
-        val documentId = turn?.documentId ?: turn?.documentSources?.firstOrNull()?.documentId
-        if (documentId != null && (lookup || resumeLookup != null)) {
+        val documentIds = turn?.let { message ->
+            message.selectedDocumentIds.ifEmpty { message.documentSources.map { it.documentId }.distinct() }
+        }.orEmpty()
+        if (documentIds.isNotEmpty() && (lookup || resumeLookup != null)) {
             throw ChatException("文档回复不使用联网或自动查询", "document_source_conflict")
         }
         val runId = startStreaming(id)
@@ -568,7 +579,7 @@ internal class ChatState(
             val reply = client.replyStream(
                 token, id, retry, botId, runId, regenerate, sessionId, autoLookup = lookup, resumeLookup = resumeLookup,
                 onLookup = { if (activeReplyRunId == runId) streamingLookup = it },
-                expectedDocumentId = documentId,
+                expectedDocumentIds = documentIds,
             ) { delta -> appendDelta(id, delta, runId) }
             currentCoroutineContext().ensureActive()
             if (activeReplyRunId == runId) acceptReply(reply)
@@ -640,7 +651,7 @@ internal class ChatState(
         nextBefore = null
         error = null
         quotedMessage = null
-        unconfirmedDocumentTurn = null
+        pendingDocumentTurn = null
         receiptNotice = null
     }
 
@@ -689,7 +700,7 @@ internal class ChatState(
             before = page.nextBefore
             if (page.hasMore) require(before != null && page.messages.isNotEmpty())
         } while (page.hasMore && rows.size < window)
-        if (rows.any { it.id == unconfirmedDocumentTurn && it.isDocumentTurn }) unconfirmedDocumentTurn = null
+        if (rows.any(::matchesDocumentReceipt)) pendingDocumentTurn = null
         val trimmed = rows.size > window
         while (rows.size > window) rows.removeFirst()
         if (messages != rows) {

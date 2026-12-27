@@ -7,7 +7,8 @@ from http.server import ThreadingHTTPServer
 from urllib.parse import parse_qs, urlsplit
 
 import fixture
-from gtk_tooltip import at, base_env, click, close, login, open_app, type_text
+from gtk_window import Viewport
+from gtk_tooltip import base_env, click, close, login, open_app, type_text
 
 ids = tuple("doc-" + digit * 32 for digit in "123")
 names = ("First.txt", "Middle.txt", "Last.txt")
@@ -53,7 +54,8 @@ def main(binary):
     with tempfile.TemporaryDirectory(prefix="abu-doc-ui-") as tmp,             ThreadingHTTPServer(("127.0.0.1", 0), Documents) as server:
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
-        app, win = open_app(binary, base_env(tmp))
+        probe = Viewport(tmp)
+        app, win = open_app(binary, dict(base_env(tmp), **probe.env))
 
         def wait(predicate, expected):
             until = time.monotonic() + 5
@@ -62,41 +64,42 @@ def main(binary):
                 time.sleep(.05)
             time.sleep(.3)
 
-        def choose(y, expected):
+        def choose(caption, expected):
             count = len(requests)
-            click(win, at(600), at(y))
+            click(win, *probe.find(app, "button", caption))
             wait(lambda: len(requests) > count, expected)
             assert requests[count:] == [expected], (expected, requests[count:])
             print("GTK clicked row ->", expected, flush=True)
 
         def back_to_list():
             count = len(requests)
-            click(win, at(335), at(124))
+            click(win, *probe.find(app, "button", "返回文档清单"))
             wait(lambda: len(requests) > count, "return to document list")
             assert requests[count:] == [("list",)], requests[count:]
 
         def search():
             count = len(requests)
-            click(win, at(450), at(207))
+            entry, = probe.controls(app, "entry")
+            click(win, *probe.point(entry))
             type_text("Passage")
-            click(win, at(318), at(252))
+            click(win, *probe.find(app, "button", "搜索原文"))
             wait(lambda: len(requests) > count, "search documents")
             assert requests[count:] == [("search", "Passage")], requests[count:]
 
         try:
             login(win, f"http://127.0.0.1:{server.server_port}", "docui")
             wait(lambda: ("docui", "abu", "default") in fixture.pages, "initial chat")
-            click(win, at(573), at(706))
+            click(win, *probe.find(app, "button", "文档"))
             wait(lambda: requests == [("list",)], "open documents")
-            choose(296, ("read", ids[0], 0, 20))
+            choose("First.txt · 3 段", ("read", ids[0], 0, 20))
             back_to_list()
-            choose(342, ("read", ids[1], 0, 20))
-            back_to_list()
-            search()
-            choose(296, ("read", hits[0][0], hits[0][1]-1, 1))
+            choose("Middle.txt · 3 段", ("read", ids[1], 0, 20))
             back_to_list()
             search()
-            choose(438, ("read", hits[1][0], hits[1][1]-1, 1))
+            choose("Last.txt · 第 3 段", ("read", hits[0][0], hits[0][1]-1, 1))
+            back_to_list()
+            search()
+            choose("First.txt · 第 2 段", ("read", hits[1][0], hits[1][1]-1, 1))
             assert not [call for call in fixture.calls
                         if call[0] != "GET" and call[1] != "/api/auth/login"], fixture.calls
         finally:

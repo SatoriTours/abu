@@ -1,11 +1,13 @@
 """Real GTK regression for split origins and an acknowledged-but-delayed POST."""
 from http.server import ThreadingHTTPServer
+import os
+import tempfile
 import subprocess
 import sys
 import threading
 import time
 import fixture
-from gtk_window import wait_for_window
+from gtk_window import Viewport, wait_for_window
 
 
 wrong = threading.Event()
@@ -63,21 +65,22 @@ def until(predicate):
     time.sleep(.35)
 
 
-with ThreadingHTTPServer(("127.0.0.1",0),Origin) as a, ThreadingHTTPServer(("127.0.0.1",0),Origin) as b:
+with tempfile.TemporaryDirectory(prefix="abu-gtk-security-") as directory, ThreadingHTTPServer(("127.0.0.1",0),Origin) as a, ThreadingHTTPServer(("127.0.0.1",0),Origin) as b:
     threads=[]
     for server,owner in [(a,"family"),(b,"second")]:
         server.owner=owner
         t=threading.Thread(target=server.serve_forever,daemon=True)
         t.start()
         threads.append(t)
-    app=subprocess.Popen([sys.argv[1]])
+    probe=Viewport(directory)
+    app=subprocess.Popen([sys.argv[1]],env=dict(os.environ,**probe.env))
     try:
         xd("windowfocus", wait_for_window(app))
         login(a)
         until(lambda:("family","abu","default") in fixture.pages)
-        click(237,660)
+        click(*probe.find(app,"button","设置"))
         time.sleep(.35)
-        click(410,213)
+        click(*probe.find(app,"button","注销后切换服务器"))
         time.sleep(.55)
         login(b)
         assert verifying.wait(3)
@@ -96,13 +99,13 @@ with ThreadingHTTPServer(("127.0.0.1",0),Origin) as a, ThreadingHTTPServer(("127
         click(995,26)
         click(36,248)
         click(1086,26)
-        click(237,660)
+        click(*probe.find(app,"button","设置"))
         xd("key","ctrl+k","ctrl+n","ctrl+f","Escape")
         time.sleep(.5)
         assert len(last)==n
         until(lambda: ("POST","/api/chat/replies/stream") in last)
         time.sleep(.5)
-        click(1047,706)
+        click(*probe.find(app,"button","发送"))
         time.sleep(.6)
         assert last.count(("POST","/api/chat/messages"))==1
         assert last.count(("POST","/api/chat/replies/stream"))==1

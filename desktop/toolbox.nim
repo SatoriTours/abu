@@ -201,6 +201,11 @@ proc openTask(s:Store,id,session:string):Callback =
     model.desk.taskSession=session
     model.perform(taskRead,id)
 
+proc openPlan(s:Store,id,origin:string):Callback =
+  action(s):
+    model.desk.planSession=origin
+    model.perform(planRead,id,planOrigin=origin)
+
 proc taskCreate(s:Store,content:string):Callback =
   action(s):
     model.desk.text=content
@@ -217,14 +222,23 @@ proc toggleFrequency(s:Store):Callback =
 
 proc previewPlan(s:Store):Callback =
   action(s):
-    try:
-      let body=model.planBody()
-      let v=model.desk
-      let info=if v.frequency=="once":v.clock else:"每周 " & v.day & " · " & v.clock
-      model.prepareAction(planAdd,v.planId,body,
-        (if v.kind=="reminder":"确认创建提醒？" else:"确认定时调用模型？可能产生费用。") &
-        "\n" & info & " · " & v.zone & "\n" & v.text)
-    except CatchableError:model.note="请核对正文、时区和未来执行时间"
+    if model.desk.kind=="web_monitor" and
+        (model.desk.text.isSpace or model.desk.text.runeLen>webMonitorContentLimit):
+      model.note="请输入 1–" & $webMonitorContentLimit & " 字的监控范围"
+    else:
+      try:
+        let body=model.planBody()
+        let v=model.desk
+        let info=case v.frequency
+          of "once":v.clock
+          of "daily":"每日 " & v.clock
+          else:"每周 " & v.day & " · " & v.clock
+        let note=case v.kind
+          of "reminder":"确认创建提醒？"
+          of "web_monitor":"确认每日匿名检查此网址？公开正文变化时可调用服务默认模型并产生费用。\n" & v.target
+          else:"确认定时调用模型？可能产生费用。"
+        model.prepareAction(planAdd,v.planId,body,note & "\n" & info & " · " & v.zone & "\n" & v.text)
+      except CatchableError:model.note="请核对正文、时区和未来执行时间"
 
 proc scheduleCards(c:var Cards,m:Model,s:Store) =
   let d=m.desk
@@ -233,7 +247,7 @@ proc scheduleCards(c:var Cards,m:Model,s:Store) =
   let bot=m.scope.bot
   let sid=m.scope.session
   if d.form==taskForm:
-    c.hint("新任务在后台运行，结果返回当前会话。重试也会创建新的任务。")
+    c.hint("新任务在后台运行，结果返回当前会话。")
     c.editor(m,s,4000)
     let preview=action(s):
       let t=model.desk.text
@@ -245,15 +259,27 @@ proc scheduleCards(c:var Cards,m:Model,s:Store) =
     c.button("核对新任务",preview)
     return
   if d.form==planForm:
-    c.hint(if d.kind=="reminder":"提醒内容 · 不调用模型" else:"定时任务 · 每次执行可能产生模型费用")
-    c.editor(m,s,4000,88)
-    c.button((if d.frequency=="once":"一次 · 切换为每周" else:"每周 · 切换为一次"),toggleFrequency(s))
+    let monitor=d.kind=="web_monitor"
+    let heading=case d.kind
+      of "reminder":"提醒内容 · 不调用模型"
+      of "web_monitor":"监控范围 · 仅检测到变化时调用模型"
+      else:"定时任务 · 每次执行可能产生模型费用"
+    c.hint(heading)
+    c.editor(m,s,(if monitor:webMonitorContentLimit else:4000),88)
+    if monitor:
+      c.hint("每日检查一个固定公开 HTTPS 目标，连续三次失败后暂停。")
+      c.add ui.input(d.target,key="monitor-target",placeholder="监控网址",onChange=action(s,(model.desk.target=e.value)))
+      c.hint("当地执行时间 HH:mm")
+    else:
+      c.button((if d.frequency=="once":"一次 · 切换为每周" else:"每周 · 切换为一次"),toggleFrequency(s))
     if d.frequency=="weekly":
       c.hint("星期几（1–7，周一为 1）和当地时间 HH:mm")
       c.add ui.input(d.day,key="weekday",placeholder="星期几",onChange=action(s,(model.desk.day=e.value)))
-    else:c.hint("含时差的具体时刻，例如 2030-01-01T09:00:00+08:00，Z 表示 UTC")
+    elif d.frequency=="once":c.hint("含时差的具体时刻，例如 2030-01-01T09:00:00+08:00，Z 表示 UTC")
     c.add ui.input(d.clock,key="clock-" & d.frequency,placeholder="执行时刻",onChange=action(s,(model.desk.clock=e.value)))
-    c.hint("时区名称（每周按当地时间执行）")
+    c.hint(if monitor:"时区名称（每日按所选时区的当地时间检查）"
+      elif d.frequency=="weekly":"时区名称（每周按当地时间执行）"
+      else:"时区名称")
     c.add ui.input(d.zone,key="zone",placeholder="Asia/Shanghai",onChange=action(s,(model.desk.zone=e.value)))
     c.button("预览并核对",previewPlan(s))
     return
@@ -272,12 +298,13 @@ proc scheduleCards(c:var Cards,m:Model,s:Store) =
       elif status in ["failed","cancelled","interrupted"] and not item{"webMonitor"}.getBool:
         c.button("在当前会话重新创建…",taskCreate(s,item.field("content")))
     else:
+      if item.opt("kind")=="web_monitor":c.hint("监控目标 · " & item.field("targetUrl"))
       let whenText=if item.field("frequency")=="once":item.opt("runAt")
         elif item.field("frequency")=="weekly":"每周 " & $item{"weekday"}.getInt & " · " & item.opt("localTime")
         else:"每日 " & item.opt("localTime")
       c.hint(whenText & " · " & item.opt("timeZone") & "\n下次：" & item.opt("nextAt") &
         "  最近：" & item.opt("lastAt") & " " & item.opt("lastStatus"))
-      if item.opt("lastTaskId")!="":c.button("查看最近任务结果",linkTo(s,taskRead,item.field("lastTaskId")))
+      if item.opt("lastTaskId")!="":c.button("查看最近任务结果",openTask(s,item.field("lastTaskId"),origin))
       if status!="finished":
         let paused=status=="active"
         let caption=if paused:"暂停" else:"恢复"
@@ -295,6 +322,7 @@ proc scheduleCards(c:var Cards,m:Model,s:Store) =
   elif op==planList:
     c.options(@[tool("新建提醒","reminder",action(s,model.draftPlan("reminder"))),
       tool("新建定时任务","plan",action(s,model.draftPlan("ai_task")))])
+    c.button("新建每日网页监控…",action(s,model.draftPlan("web_monitor")))
   let rows=j[if op==taskList:"tasks" else:"plans"]
   if rows.len==0:c.hint("当前范围暂无记录")
   for item in rows:
@@ -307,7 +335,7 @@ proc scheduleCards(c:var Cards,m:Model,s:Store) =
     let origin=item.opt("sessionId")
     let prefix=if d.scoped:"" elif origin=="":"旧任务 · " else:m.sessions.label(origin).short(12) & " · "
     c.button(prefix & kind & describe(item.field("status")) & "  " & item.field("content").short(27),
-      (if op==taskList:openTask(s,id,origin) else:linkTo(s,planRead,id)))
+      (if op==taskList:openTask(s,id,origin) else:openPlan(s,id,origin)))
   if j.opt("nextBefore")!="":c.button("更早",linkTo(s,op,cursor=j.field("nextBefore")))
 
 proc todoEdit(s:Store,item:JsonNode=nil):Callback =
@@ -492,6 +520,25 @@ proc servicePage(m:Model,s:Store):Node =
   if not menu:top.add tool("上一级","previous",action(s,model.previous()))
   top.add tool("回到聊天","chat",backTo(s,m.scope.session))
   c.hint(m.roles.label(m.scope.bot).short(14) & " / " & m.sessions.label(m.scope.session).short(18) & " · " & m.username)
+  if not menu and m.phase==idle and d.form==overview and op in {taskRead,taskList}:
+    try:
+      let pending=m.readReceipt()
+      if pending.id!="":
+        c.hint("本会话有待确认任务 · " & pending.id)
+        c.show(s,pending.content,100)
+        c.button("查证原任务",action(s,model.recoverTask(pending)))
+        let retry=action(s):
+          model.prepareAction(taskAdd,pending.id,%*{"id":pending.id,"content":pending.content,
+            "botId":model.scope.bot,"sessionId":model.scope.session},
+            "按原 ID 重试提交。如果服务端已保存，直接返回原任务；否则可能开始计费。",receiptRetry=true)
+        c.button("重试原任务…",retry)
+        let discardLocal=action(s):
+          model.desk.form=taskDiscardForm
+          model.desk.key=pending.id
+          model.desk.text=pending.content
+        c.button("移除本机待确认记录…",discardLocal)
+    except CatchableError:
+      c.hint("无法读取本机会话的待确认记录。")
   if menu:
     let ops=[roleRead,memoryList,teamRead,taskList,planList,mailStatus,webStatus,todoRead]
     let symbols=[ButtonIcon.person,ButtonIcon.bookmark,ButtonIcon.share,ButtonIcon.checkCircle,
@@ -502,21 +549,34 @@ proc servicePage(m:Model,s:Store):Node =
     for i,item in ops:
       let open=leaf.button(caption(item),linkTo(s,item),"open",leading=true,
         variant="ghost",icon=symbols[i],styles=wide)
-      pair.add column(@[open,text(hints[i],key="info",variant="secondary",styles=style({"width":"full"}))],
-        key="module-" & $item,variant="secondary",styles=style({"width":"0","flex_grow":"1","padding":"12","gap":"4"}))
+      pair.add formCard(@[open,text(hints[i],key="info",variant="secondary",styles=bodyStyle())],
+        "module-" & $item,style({"width":"0","flex_grow":"1","padding":"12","gap":"4"}))
       if pair.len==2 or (m.width>0 and m.width<500):
         c.add row(pair,key="group-" & $i,styles=line)
         pair= @[]
   elif m.phase!=idle: c.hint("正在核对服务状态…")
+  elif d.form==taskDiscardForm:
+    c.hint("确认移除此会话的本机待确认记录？服务端的任务仍可继续运行，原 ID 不再保留在本机。")
+    let clear=action(s):
+      try:
+        model.discardReceipt(TaskReceipt(id:model.desk.key,content:model.desk.text))
+        model.desk.form=overview
+        model.desk.text=""
+        model.note="已移除本机待确认记录"
+      except CatchableError:model.note="本机记录已变化或无法移除，请刷新"
+    c.button("确认移除本机记录",clear)
+    c.button("取消",action(s,model.previous()))
   elif d.form==confirmForm:
     c.hint("确认操作 · " & m.server)
     c.show(s,d.prompt,220)
     let yes=action(s):
       let v=model.desk
       if v.form!=confirmForm or model.phase!=idle:return
-      if v.confirm==noOp:model.authorizeMail()
+      if v.confirm==taskAdd and v.confirmReceiptRetry:
+        model.recoverTask(TaskReceipt(id:v.key,content:v.payload.field("content")),true)
+      elif v.confirm==noOp:model.authorizeMail()
       else:model.perform(v.confirm,v.key,v.payload)
-    c.button("确认并继续",yes)
+    c.add primaryButton("确认并继续","confirm-action",yes)
     c.button("取消",action(s,model.previous()))
   elif d.failed or d.data==nil:
     c.hint("未取得可验证的结果。请刷新或返回上一级核对。")
@@ -531,7 +591,7 @@ proc servicePage(m:Model,s:Store):Node =
     of webStatus,webTasks: c.webCards(m,s)
     else:discard
   let key="tools-" & $op & "-" & $d.form
-  column(@[row(top,key="header",styles=line),
+  column(@[row(top,key="header",styles=line),divider("heading-rule"),
     ui.scrollArea(ui.scrollAreaContent(c,"content"),m.space(144),key),
     text(m.status,key="status",variant="secondary")],key="service-page",variant="primary",
     styles=style({"width":"0","flex_grow":"1","padding":"14","gap":"10"}))

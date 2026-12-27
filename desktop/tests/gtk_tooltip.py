@@ -28,7 +28,7 @@ import tempfile
 import threading
 import time
 
-from gtk_window import wait_for_window
+from gtk_window import Viewport, wait_for_window
 
 x = c.CDLL("libX11.so.6")
 x.XOpenDisplay.restype = c.c_void_p
@@ -402,7 +402,15 @@ def dynamic_text(root):
         url = "http://127.0.0.1:%d" % server.server_port
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
-        app, win = open_app(sys.argv[1], light_theme_env(root))
+        probe = Viewport(root)
+        app, win = open_app(sys.argv[1], dict(light_theme_env(root), **probe.env))
+
+        def button(label):
+            return probe.find(app, "button", label)
+
+        def editor():
+            row, = probe.controls(app, "edit")
+            return probe.point(row)
         try:
             # A visible label is text, not an icon: it must never gain a tooltip.
             expect_no_popup(win, at(600), at(505), "login button")
@@ -414,14 +422,14 @@ def dynamic_text(root):
                 time.sleep(.05)
             time.sleep(.6)
             # Same button and key: a text chip when wide, an icon when narrow.
-            expect_no_popup(win, at(995), at(26), "history chip")
+            expect_no_popup(win, *button("历史"), "history chip")
             resize(win, 420, 740)
-            narrow = open_popup(win, at(312), at(26))
+            narrow = open_popup(win, *button("历史记录"))
             popup_closed(win, narrow[4])
             resize(win, 1120, 740)
-            expect_no_popup(win, at(995), at(26), "history chip after widening")
+            expect_no_popup(win, *button("历史"), "history chip after widening")
             resize(win, 420, 740)
-            narrow_again = open_popup(win, at(312), at(26), expect=narrow[3])
+            narrow_again = open_popup(win, *button("历史记录"), expect=narrow[3])
             popup_closed(win, narrow_again[4])
             assert same_text(narrow_again[3], narrow[3]), (
                 "history tooltip did not follow the visibility change", narrow[2], narrow_again[2])
@@ -429,40 +437,42 @@ def dynamic_text(root):
                   flush=True)
             resize(win, 1120, 740)
             # Sidebar theme button, icon only: 深色外观 -> 浅色外观 -> 深色外观
-            light = open_popup(win, at(194), at(660))
-            toggle_theme(win, at(194), at(660), light[5], True)
-            dark = open_popup(win, at(194), at(660))
+            light = open_popup(win, *button("深色外观"))
+            toggle_theme(win, *button("深色外观"), light[5], True)
+            dark = open_popup(win, *button("浅色外观"))
             assert dark[5] < light[5] - .2, ("theme toggle did not apply", light[5], dark[5])
-            toggle_theme(win, at(194), at(660), dark[5], False)
-            light_again = open_popup(win, at(194), at(660), expect=light[3])
+            toggle_theme(win, *button("浅色外观"), dark[5], False)
+            light_again = open_popup(win, *button("深色外观"), expect=light[3])
             assert light_again[5] > dark[5] + .2, ("theme toggle did not return", light_again[5], dark[5])
             assert not same_text(light[3], dark[3]), ("theme tooltip did not follow the label", light[2], dark[2])
             assert same_text(light[3], light_again[3]), ("theme tooltip did not return", light[2], light[3], light_again[2], light_again[3])
             print("GTK theme tooltip follows 深色外观/浅色外观/深色外观 box %s OK" % (light[2],),
                   flush=True)
             # Send button: 发送 -> 提醒草案 -> 普通消息 back to 发送
-            click(win, at(462), at(633))
+            click(win, *editor())
             type_text("hello")
-            normal = open_popup(win, at(1047), at(706))
+            expect_no_popup(win, *button("发送"), "wide labeled send")
+            resize(win, 420, 740)
+            normal = open_popup(win, *button("发送"))
             assert fixture.calls.count(("POST", "/api/chat/messages")) == 0
-            click(win, at(462), at(633))
+            click(win, *editor())
             xd("key", "ctrl+a", "BackSpace")
             type_chinese("提醒我明天下午三点开会")
             time.sleep(.5)
-            reminder = open_popup(win, at(1047), at(706))
+            reminder = open_popup(win, *button("提醒草案"))
             assert reminder[2][2] > normal[2][2] + 8, (
                 "send tooltip did not follow the reminder label", normal[2], reminder[2])
             assert not same_text(reminder[3], normal[3]), ("send tooltip text unchanged", normal[2], reminder[2])
-            click(win, at(520), at(706))   # the visible 普通消息 chip
+            click(win, *button("普通消息"))
             time.sleep(.4)
-            ordinary = open_popup(win, at(1047), at(706), expect=normal[3])
+            ordinary = open_popup(win, *button("发送"), expect=normal[3])
             assert same_text(ordinary[3], normal[3]), (
                 "send tooltip did not return after 普通消息", normal[2], ordinary[2])
             assert fixture.calls.count(("POST", "/api/chat/messages")) == 0, fixture.calls
             print("GTK send tooltip follows 发送/提醒草案/普通消息 box %s/%s OK"
                   % (normal[2], reminder[2]), flush=True)
             # After 普通消息 the same draft is sent once, with one reply stream.
-            click(win, at(1047), at(706))
+            click(win, *button("发送"))
 
             def posted():
                 return (fixture.calls.count(("POST", "/api/chat/messages")),

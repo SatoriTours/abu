@@ -43,14 +43,64 @@ func validGenName(name string) bool {
 	return strings.TrimSpace(name) != "" && utf8.ValidString(name) && utf8.RuneCountInString(name) <= 80
 }
 
+func (g *Generated) repairSource(w http.ResponseWriter, id string) (genJob, bool) {
+	if !taskIDPattern.MatchString(id) {
+		genBad(w)
+		return genJob{}, false
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.broken {
+		genUnavailable(w)
+		return genJob{}, false
+	}
+	source, ok := g.jobByID(id)
+	if !ok {
+		g.missing(w)
+		return genJob{}, false
+	}
+	if source.Kind != "draft" || source.Status != "failed" || draftRepairHint(source.Error) == "" {
+		apiError(w, 409, "draft_not_repairable")
+		return genJob{}, false
+	}
+	return source, true
+}
+
+func (g *Generated) repairDetails(w http.ResponseWriter, r *http.Request) {
+	if source, ok := g.repairSource(w, r.PathValue("id")); ok {
+		writeJSON(w, 200, map[string]string{"code": source.Error, "hint": draftRepairHint(source.Error)})
+	}
+}
+
 func (g *Generated) createJob(w http.ResponseWriter, r *http.Request) {
 	var j genJob
-	if app := r.PathValue("app"); app != "" {
-		j.Kind, j.AppID = "proposal", app
+	switch {
+	case r.PathValue("id") != "":
+		sourceID := r.PathValue("id")
+		var in struct {
+			ID string `json:"id"`
+		}
+		if !genDecode(w, r, &in, "id") {
+			return
+		}
+		if !taskIDPattern.MatchString(in.ID) || sourceID == in.ID {
+			genBad(w)
+			return
+		}
+		// Terminal jobs are immutable. Release the store lock before acquiring the role lock.
+		source, ok := g.repairSource(w, sourceID)
+		if !ok {
+			return
+		}
+		j = genJob{ID: in.ID, Kind: "draft", AppID: source.AppID, BotID: source.BotID,
+			Name: source.Name, Request: source.Request, BaseVersion: source.BaseVersion,
+			RepairOf: source.ID, RepairReason: source.Error}
+	case r.PathValue("app") != "":
+		j.Kind, j.AppID = "proposal", r.PathValue("app")
 		if !genDecode(w, r, &j, "id", "botId", "request", "baseRevision") {
 			return
 		}
-	} else {
+	default:
 		j.Kind = "draft"
 		if !genDecode(w, r, &j, "id", "botId", "appId", "name", "request", "baseVersion") {
 			return
@@ -74,7 +124,8 @@ func (g *Generated) createJob(w http.ResponseWriter, r *http.Request) {
 		}
 		if old, ok := g.jobByID(j.ID); ok {
 			if old.Kind != j.Kind || old.BotID != j.BotID || old.AppID != j.AppID || old.Request != j.Request ||
-				old.Name != j.Name || old.BaseVersion != j.BaseVersion || old.BaseRevision != j.BaseRevision {
+				old.Name != j.Name || old.BaseVersion != j.BaseVersion || old.BaseRevision != j.BaseRevision ||
+				old.RepairOf != j.RepairOf {
 				apiError(w, 409, "id_conflict")
 				return
 			}

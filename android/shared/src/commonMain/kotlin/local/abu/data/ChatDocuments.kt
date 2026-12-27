@@ -22,7 +22,7 @@ enum class DocumentArea(internal val wire: String) {
         if (this == Library) DocumentScope.Library else DocumentScope.Temporary(botId, sessionId)
 }
 
-enum class DocumentMode(internal val wire: String) { Ask("ask"), Summarize("summarize") }
+enum class DocumentMode(internal val wire: String) { Ask("ask"), Summarize("summarize"), Compare("compare") }
 
 data class DocumentInfo(
     val id: String, val name: String, val format: String, val scope: DocumentArea,
@@ -37,12 +37,14 @@ data class DocumentSearch(val hits: List<DocumentHit>, val more: Boolean)
 
 /** Opaque server object, bound locally to the request that the user reviewed. Never printed or reconstructed. */
 class DocumentSelection internal constructor(
-    internal val id: String,
+    internal val ids: List<String>,
     private val target: DocumentScope.Temporary,
     private val content: String,
     private val receipt: JsonObject,
     private val isOwner: (ChatClient, String) -> Boolean,
 ) {
+    val documentIds: List<String> get() = ids.toList()
+
     internal fun wire(client: ChatClient, token: String, botId: String, sessionId: String, message: String): JsonObject {
         if (!isOwner(client, token) || target.botId != botId || target.sessionId != sessionId || content != message) {
             throw ChatException("账号、服务器、问题或目标会话已改变，请重新预览确认", "document_selection_changed")
@@ -52,10 +54,18 @@ class DocumentSelection internal constructor(
 }
 
 data class DocumentPreview(val selection: DocumentSelection, val document: DocumentInfo, val segments: List<DocumentSegment>)
+data class DocumentPreviewGroup(val document: DocumentInfo, val segments: List<DocumentSegment>)
+data class GroupedDocumentPreview(val selection: DocumentSelection, val documents: List<DocumentPreviewGroup>)
 
 private const val MAX_SEGMENTS = 512
+private const val MAX_DOCUMENT_TEXT_BYTES = 256 * 1024
+const val MAX_SELECTED_DOCUMENTS = 4
+private const val MAX_PREVIEW_BYTES = 4L * 1024 * 1024
+private const val MAX_PREVIEW_RUNES = 524_288
+private const val MATERIAL_CHUNK_RUNES = 3_800
+private const val MAX_MATERIAL_MESSAGES = 198
 private val documentKey = Regex("[A-Za-z0-9_-]{1,128}")
-private val selectionKey = Regex("[A-Za-z0-9_-]{46,1408}")
+private val selectionKey = Regex("[A-Za-z0-9_-]{46,5600}")
 private fun documentId(id: String) = id.also { require(it.length >= 30 && it.startsWith("doc-") && documentKey.matches(it)) }
 private fun uploadKey(id: String) = id.also { require(documentKey.matches(it)) }
 private fun DocumentScope.query(): List<Pair<String, String>> = when (this) {
@@ -81,7 +91,7 @@ private fun JsonObject.document(expected: DocumentArea? = null): DocumentInfo = 
     area().also { require(expected == null || it == expected) },
     string("createdAt").also { require(it.length in 1..64) },
     number("segmentCount").also { require(it in 1..MAX_SEGMENTS) },
-    number("textBytes").also { require(it in 1..(256 * 1024)) },
+    number("textBytes").also { require(it in 1..MAX_DOCUMENT_TEXT_BYTES) },
 )
 
 private fun JsonObject.segments() = getValue("segments").jsonArray.also { require(it.size <= MAX_SEGMENTS) }.map {
@@ -94,15 +104,33 @@ private fun JsonObject.source() = DocumentSource(
 )
 
 internal fun JsonObject.documentSources(): List<DocumentSource> =
-    this["documentSources"]?.jsonArray.orEmpty().also { require(it.size <= MAX_SEGMENTS) }.map { it.jsonObject.source() }
-        .also { rows ->
-            rows.firstOrNull()?.let { first ->
-                require(rows.all { it.documentId == first.documentId && it.scope == first.scope && it.name == first.name })
-                require(rows.zipWithNext().all { (a, b) -> a.segment < b.segment })
+    this["documentSources"]?.jsonArray.orEmpty().also { require(it.size <= MAX_SELECTED_DOCUMENTS * MAX_SEGMENTS) }
+        .map { it.jsonObject.source() }.also { rows ->
+            val groups = rows.groupBy { it.documentId }
+            require(groups.size <= MAX_SELECTED_DOCUMENTS)
+            require(groups.values.flatten() == rows)
+            groups.values.forEach { group ->
+                val first = group.first()
+                require(group.size <= MAX_SEGMENTS && group.all { it.scope == first.scope && it.name == first.name })
+                require(group.zipWithNext().all { (a, b) -> a.segment < b.segment })
             }
         }
 
-internal fun JsonObject.messageDocumentId(): String? = this["document"]?.jsonObject?.string("id")?.let(::documentId)
+internal fun JsonObject.messageDocumentIds(): List<String> =
+    this["document"]?.jsonObject?.let { receipt ->
+        if ("id" in receipt) {
+            require("documentIds" !in receipt)
+            listOf(documentId(receipt.string("id")))
+        } else receipt.documentIds()
+    }.orEmpty()
+
+private fun JsonObject.documentIds() = getValue("documentIds").jsonArray.also {
+    require(it.size in 1..MAX_SELECTED_DOCUMENTS)
+}.map { value ->
+    val id = value.jsonPrimitive
+    require(id.isString)
+    documentId(id.content)
+}.also { require(it.distinct() == it) }
 
 suspend fun ChatClient.importDocument(
     token: String, scope: DocumentScope, name: String, uploadId: String, bytes: ByteArray,
@@ -174,38 +202,95 @@ suspend fun ChatClient.previewDocument(
     token: String, target: DocumentScope.Temporary, id: String, mode: DocumentMode,
     content: String, modelId: String, destinationId: String,
 ): DocumentPreview {
+    require(mode != DocumentMode.Compare)
+    val grouped = previewSelection(token, target, listOf(id), mode, content, modelId, destinationId, legacy = true)
+    val group = grouped.documents.single()
+    return DocumentPreview(grouped.selection, group.document, group.segments)
+}
+
+suspend fun ChatClient.previewDocuments(
+    token: String, target: DocumentScope.Temporary, ids: List<String>, mode: DocumentMode,
+    content: String, modelId: String, destinationId: String,
+): GroupedDocumentPreview =
+    previewSelection(token, target, ids.toList(), mode, content, modelId, destinationId, legacy = false)
+
+private suspend fun ChatClient.previewSelection(
+    token: String, target: DocumentScope.Temporary, ids: List<String>, mode: DocumentMode,
+    content: String, modelId: String, destinationId: String, legacy: Boolean,
+): GroupedDocumentPreview {
+    require(ids.size in 1..MAX_SELECTED_DOCUMENTS && ids.distinct() == ids)
+    ids.forEach(::documentId)
+    require(mode != DocumentMode.Compare || ids.size >= 2)
     require(content.isNotBlank() && botCodePoints(content) in 1..4000)
     if (modelId.isNotEmpty()) validateBotId(modelId)
     requirePreviewDestination(destinationId)
     val body = buildJsonObject {
-        put("botId", target.botId); put("sessionId", target.sessionId)
-        put("mode", mode.wire); put("content", content)
-        put("modelId", modelId); put("destinationId", destinationId)
+        put("botId", target.botId)
+        put("sessionId", target.sessionId)
+        if (!legacy) put("documentIds", buildJsonArray { ids.forEach { add(it) } })
+        put("mode", mode.wire)
+        put("content", content)
+        put("modelId", modelId)
+        put("destinationId", destinationId)
     }
     val previewEndpoint = endpoint()
-    return request(token, HttpMethod.Post, "documents/${documentId(id)}/preview", body, limit = 256L * 1024) { root ->
-        val doc = root.getValue("document").jsonObject.document()
+    val path = if (legacy) "documents/${ids.single()}/preview" else "documents/preview"
+    return request(token, HttpMethod.Post, path, body, limit = MAX_PREVIEW_BYTES) { root ->
         val receipt = root.getValue("selection").jsonObject
-        require(receipt.keys == setOf("id", "mode", "modelId", "destinationId", "selectionId"))
-        require(doc.id == id && receipt.string("id") == id && receipt.string("mode") == mode.wire &&
+        val idField = if (legacy) "id" else "documentIds"
+        require(receipt.keys == setOf(idField, "mode", "modelId", "destinationId", "selectionId"))
+        val receivedIds = if (legacy) listOf(receipt.string("id")) else receipt.documentIds()
+        require(receivedIds == ids && receipt.string("mode") == mode.wire &&
             receipt.string("modelId") == modelId && receipt.string("destinationId") == destinationId &&
             selectionKey.matches(receipt.string("selectionId")))
-        val segments = root.segments()
-        require(segments.isNotEmpty() && segments.all { it.segment <= doc.segmentCount } &&
-            segments.zipWithNext().all { (a, b) -> a.segment < b.segment })
-        require(when (mode) {
-            DocumentMode.Ask -> segments.size <= 6
-            DocumentMode.Summarize -> segments.size == doc.segmentCount
-        })
-        val selection = DocumentSelection(id, target, content, receipt) { client, liveToken ->
+        val maxReceiptBytes = 32 + if (legacy) MAX_SEGMENTS * 2 else (MAX_SEGMENTS + 1) * 2 * ids.size
+        require(receipt.string("selectionId").length <= (maxReceiptBytes * 4 + 2) / 3)
+        val groups = if (legacy) listOf(root) else root.getValue("documents").jsonArray.also {
+            require(it.size == ids.size)
+        }.map { it.jsonObject }
+        val documents = groups.map { group ->
+            val doc = group.getValue("document").jsonObject.document()
+            val segments = group.segments()
+            require(segments.isNotEmpty() && segments.all {
+                it.segment <= doc.segmentCount && (it.page != null) == (doc.format == "pdf")
+            } && segments.zipWithNext().all { (a, b) ->
+                a.segment < b.segment && (a.page ?: 0) <= (b.page ?: 0)
+            })
+            require(segments.sumOf { it.text.encodeToByteArray().size } <= doc.textBytes)
+            require(if (mode == DocumentMode.Ask) segments.size <= 6 else segments.size == doc.segmentCount)
+            DocumentPreviewGroup(doc, segments)
+        }
+        require(documents.map { it.document.id } == ids)
+        validateMaterialBudget(documents)
+        val selection = DocumentSelection(ids, target, content, receipt) { client, liveToken ->
             client === this && token == liveToken && client.endpoint() == previewEndpoint
         }
-        DocumentPreview(selection, doc, segments)
+        GroupedDocumentPreview(selection, documents)
+    }
+}
+
+private fun validateMaterialBudget(documents: List<DocumentPreviewGroup>) {
+    var runes = 0
+    var chunkRunes = 0
+    var chunks = 1
+    documents.forEachIndexed { index, group ->
+        for (part in group.segments) {
+            val page = part.page?.let { "（第 $it 页）" }.orEmpty()
+            val header = "\n资料 ${index + 1}：${group.document.name}，第 ${part.segment} 段$page\n"
+            val length = botCodePoints(header) + botCodePoints(part.text)
+            runes += length
+            require(runes <= MAX_PREVIEW_RUNES && length <= MATERIAL_CHUNK_RUNES)
+            if (chunkRunes + length > MATERIAL_CHUNK_RUNES) {
+                require(++chunks <= MAX_MATERIAL_MESSAGES)
+                chunkRunes = 0
+            }
+            chunkRunes += length
+        }
     }
 }
 
 internal val documentErrors = setOf(
-    "invalid_document", "empty_document", "unsafe_document", "unsupported_document_format", "pdf_extraction_unavailable",
+    "invalid_document", "empty_document", "pdf_encrypted", "pdf_no_text", "pdf_extraction_timeout", "unsafe_document", "unsupported_document_format", "pdf_extraction_unavailable",
     "invalid_document_name", "invalid_document_upload_id", "invalid_document_query", "invalid_document_scope",
     "invalid_document_id", "invalid_document_page", "invalid_document_copy", "invalid_document_search", "invalid_document_preview",
     "document_limit", "document_quota", "document_busy", "document_no_match", "document_summary_limit",
@@ -217,15 +302,18 @@ internal fun documentErrorMessage(code: String): String? = when (code) {
     "pdf_extraction_unavailable" -> "服务器暂不支持整本 PDF 导入；可在旧附件入口选择单页发送"
     "documents_unavailable" -> "当前服务器不支持文档与知识库（请更新服务器）；旧附件功能不受影响"
     "invalid_document_name" -> "文件名不合法，请重命名后重新选择"
-    "unsupported_document_format" -> "只支持 TXT、Markdown、CSV 和 DOCX"
+    "unsupported_document_format" -> "只支持 TXT、Markdown、CSV、DOCX 和 PDF"
+    "pdf_encrypted" -> "PDF 已加密，无法提取正文。"
+    "pdf_no_text" -> "PDF 没有可提取正文，例如只有扫描图像。"
+    "pdf_extraction_timeout" -> "服务器未能完整提取 PDF 正文，请拆分后重试。"
     "document_limit" -> "文件或解析正文超过文档上限，未导入；请拆分后再试"
     "invalid_document" -> "文件损坏、格式不符或不是有效的 UTF-8 文本"
     "empty_document" -> "文件没有可读正文"
     "unsafe_document" -> "文档结构不安全或超出解压限制，未导入"
     "document_quota" -> "已达文档或操作额度；文档额度可通过删除腾出，操作回执额度不会随删除恢复"
     "document_busy" -> "文档服务繁忙；稍后可重试同一操作"
-    "document_no_match" -> "这篇文档没有实质命中；请换更明确的关键词（未调用模型）"
-    "document_summary_limit" -> "全文超出总结上限，未截断也未调用模型；可改用关键词提问"
+    "document_no_match" -> "至少一份所选文档没有实质命中；请换更明确的关键词（未调用模型）"
+    "document_summary_limit" -> "所选全文超出材料上限，未截断也未调用模型；可改用关键词提问"
     "document_upload_conflict" -> "原操作与当前内容或范围不一致，也可能已删除；请刷新核对，不会复活原文档"
     "document_not_found" -> "原文档已删除或在原范围不可用"
     "document_in_use" -> "该文档正在生成回复；请等待或取消该轮后再删除"

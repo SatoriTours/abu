@@ -108,7 +108,7 @@ class AndroidInstallGateway(private val context: Context) : UpdateInstallGateway
     override fun requestInstallPermission() {
         val intent = Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:" + context.packageName))
             .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-        runCatching { context.startActivity(intent) }
+        context.startActivity(intent)
     }
 
     override fun launchInstaller(apk: File): Boolean {
@@ -149,7 +149,7 @@ object AbuUpdater {
             installed = { installedApp.identity() },
             installedChannel = { channelFromBuild() },
             inspectApk = { apk -> AndroidApkInspector.identity(app, apk) },
-            settings = UpdateSettings(AndroidUpdatePreferences(app), defaultChannel = channelFromBuild() ?: UpdateChannel.STABLE),
+            settings = UpdateSettings(AndroidUpdatePreferences(app)),
             transport = transport,
             downloader = UpdateDownloader(transport, cacheDirectory(app)),
             gateway = AndroidInstallGateway(app),

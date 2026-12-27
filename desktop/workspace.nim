@@ -12,7 +12,8 @@ proc route(store:Store,p:Panel):Callback =
       model.query = ""
       model.hits = @[]
       model.partial=false
-      model.searchRange = allRoles
+      model.historySearch = HistorySearch(bot:model.scope.bot)
+      model.searchRange = thisRole
 
 proc modelRow(store:Store,item:Choice,canSet:bool):Node =
   let choose = action(store): model.setModel(item.id)
@@ -23,23 +24,40 @@ proc modelRow(store:Store,item:Choice,canSet:bool):Node =
     key="model-" & item.id,styles=line)
 
 proc hitRow(store:Store,hit:Hit,i:int,small:bool):Node =
-  let caption=hit.role.short(if small:4 else:7) & " / " & hit.title.short(if small:6 else:10)
+  let caption=hit.role.short(if small:8 else:18) & " / " & hit.title.short(if small:12 else:30)
   let hitButton=leaf.button(caption,key="open",leading=true,styles=wide,
-    variant="ghost",icon=ButtonIcon.search,onClick=action(store,model.jump(hit)))
-  column(@[hitButton,text(hit.snippet.short(if small:32 else:48),key="snippet",
-    variant="secondary",styles=style({"width":"full"})),divider("line")],key="hit-" & $i,
-    styles=style({"width":"full","gap":"4","px":"6"}))
+    variant="ghost",icon=ButtonIcon.arrowRight,onClick=action(store,model.jump(hit)))
+  let excerpt = if hit.remote: hit.created & " · " &
+    (if hit.match == "reply": "回复" else: "提问") & "\n" & hit.snippet
+    else: hit.snippet.short(if small:32 else:48)
+  formCard(@[hitButton,text(excerpt,key="snippet",styles=bodyStyle())],
+    "hit-" & $i,style({"width":"full","gap":"3","px":"10","py":"6"}))
 
-proc rangeButton(store:Store,scope:SearchRange,active:bool,busy:bool):Node =
+proc rangeButton(store:Store,scope:SearchRange,active:bool,busy:bool,local:bool):Node =
   let select=action(store):
     model.cancelSearch()
     model.hits= @[]
     model.partial=false
     model.note=""
     model.searchRange=scope
-  gallery.button(["本会话","当前角色","所有角色"][ord(scope)],select,key="scope-" & $scope,
+    if scope == thisChat: model.historySearch.bot = model.scope.bot
+  let label=if scope==thisRole and not local: "按角色" else: ["本会话","当前角色","所有角色"][ord(scope)]
+  gallery.button(label,select,key="scope-" & $scope,
     variant=(if active:UiVariant.secondary else:UiVariant.ghost),disabled=busy,size=UiSize.sm,
     icon=(if active:ButtonIcon.check else:ButtonIcon.none))
+
+proc searchRoleButton(store:Store,role:Choice,serial:uint64,selected,busy:bool):Node =
+  let id = role.id
+  let pick = action(store):
+    if model.phase != idle or model.panel != search or model.historySearch.local or
+        model.searchRange == thisChat or not model.bound or not model.accepts(serial): return
+    for current in model.roles:
+      if current.id == id:
+        model.cancelSearch()
+        model.historySearch.bot = id
+        model.note = ""
+        break
+  tool((if selected: "✓ " else: "") & role.label.short(24),"search-role-" & id,pick,busy)
 
 proc serverRow(store:Store,server:string,i:int):Node =
   let pick = action(store):
@@ -58,6 +76,9 @@ proc details(m:Model,store:Store):Node =
     of settings: "设置与服务器"
     of management: "管理对话"
     of search: "查找消息"
+    of exportPanel: "导出会话"
+    of summaryPanel: "早期对话摘录"
+    of handoffPanel: "人工接管"
     of catalog: "会话模型"
     of attachment,confirmSend: "本地材料"
     of Panel.reading: "阅读消息"
@@ -86,11 +107,47 @@ proc details(m:Model,store:Store):Node =
     items.add divider("manage-line")
     items.add tool("重命名会话","rename",route(store,rename),busy)
     items.add tool("查找消息","search",route(store,search),busy)
+    items.add tool((if m.autoLookup:"关闭本条联网查询" else:"仅下一条使用联网查询…"),"auto-lookup",
+      action(store,model.toggleLookup()),not m.canSend or (not m.autoLookup and not m.lookupEligible))
+    items.add tool("导出当前会话…","export",route(store,exportPanel),busy or not m.ready)
+    addButton("查看早期对话摘录","early-summary",model.loadSummary())
     items.add tool("清空消息…","clear",route(store,confirmClear),busy)
     if m.scope.session != "default":
       items.add tool("删除会话…","delete",route(store,confirmDelete),busy)
     items.add tool("设置与快捷键","settings",route(store,settings))
     items.add tool("工作区工具","services",action(store,model.newDesk()),busy)
+  of handoffPanel:
+    let ticket=m.latestTicket()
+    items.add text(name,key="handoff-scope",styles=bodyStyle())
+    if ticket.id=="":
+      items.add text("原消息的接管已变化。请返回并刷新。",key="handoff-absent",styles=bodyStyle())
+    else:
+      items.add text(ticket.url,key="handoff-url",styles=bodyStyle())
+      items.add text("仅用当前角色的专属受控浏览器。处理完可确认匿名复查一次。复查不读取人工标签页、Cookie 或登录状态，模型总结可能计费。",
+        key="handoff-explanation",styles=bodyStyle())
+      if not ticket.opened or m.handoffTarget!=ticket:
+        addButton("核对接管目标和角色授权","verify-handoff",model.lookupHandoff("open"))
+      else:
+        addButton("确认在专属浏览器打开该网址","open-handoff",model.lookupHandoff("browser"))
+      if ticket.opened:
+        addButton("已处理，确认一次匿名复查","resume-handoff",model.resumeLookup())
+      addButton("取消接管票据","cancel-handoff",model.lookupHandoff("cancel"))
+  of exportPanel:
+    items.add text(name,key="export-scope",styles=bodyStyle())
+    items.add text("保存完整历史到新建 JSONL 文件。文件含聊天正文和能读取的文档原文，请选择私密位置。",
+      key="export-info",styles=bodyStyle())
+    if m.exportPath!="":items.add text(m.exportPath,key="export-path",styles=bodyStyle())
+    if m.phase==exporting:
+      items.add tool("取消导出","cancel-export",action(store,model.cancelExport()))
+    else:
+      addButton("选择本地文件…","pick-export",model.chooseExport())
+      if m.exportPath!="":addButton("确认导出到此文件","confirm-export",model.startExport())
+  of summaryPanel:
+    items.add text(name,key="summary-scope",styles=bodyStyle())
+    items.add text("服务按当前历史实时提取，查看时不调用模型。",key="summary-info",styles=bodyStyle())
+    if m.earlySummary!="":
+      items.add docNode(Reading(view:DocumentView(text:newlineText(m.earlySummary))),store,"summary",260)
+    addButton("刷新摘录","refresh-summary",model.loadSummary())
   of rename:
     items.add ui.input(m.title,key="title",placeholder="1–60 字",onChange=action(store,(model.title=e.value)),
       onSubmit=action(store,model.renameChat(model.title)))
@@ -106,19 +163,51 @@ proc details(m:Model,store:Store):Node =
     for item in m.catalogItems: items.add modelRow(store,item,canSet and not busy)
     addButton("刷新模型","refresh-options",model.fetchModels())
   of search:
-    let start = action(store,model.searchHistory(model.query,model.searchRange))
+    let local = m.historySearch.local
+    let start = action(store):
+      if model.historySearch.local: model.searchHistory(model.query,model.searchRange)
+      else: model.searchServer()
+    # The native focus bridge recognizes this cue when Ctrl+F / Ctrl+K opens the field.
     items.add ui.input(m.query,key="search",placeholder="输入关键词并按回车",onSubmit=start,
       onChange=action(store,(model.cancelSearch();model.query=e.value;model.note="")))
-    let run = if m.phase in {searching,locating}:
-      tool("取消","cancel",action(store,(model.cancelSearch();model.note="已取消搜索")))
-    else: gallery.button("搜索",start,"go",size=UiSize.sm,icon=ButtonIcon.search,disabled=busy)
     var choices:seq[Node]
-    for scope in SearchRange:choices.add rangeButton(store,scope,m.searchRange==scope,busy)
-    choices.add column(@[],key="space",styles=fillWidth)
-    choices.add run
-    items.add row(choices,key="search-actions",styles=style({"width":"full","gap":"4","align":"center"}))
+    for scope in SearchRange:
+      if scope != allRoles or local: choices.add rangeButton(store,scope,m.searchRange==scope,busy,local)
+    choices.add column(@[],key="search-spacer",styles=fillWidth)
+    if m.phase in {searching,locating}:
+      choices.add tool("取消","cancel",action(store,(model.cancelSearch();model.note="已取消搜索")))
+    else:
+      choices.add gallery.button("搜索",start,"go",size=UiSize.sm,icon=ButtonIcon.search,disabled=busy)
+    items.add row(choices,key="search-actions",styles=style({"width":"full","align":"center","gap":"4"}))
+    if not local:
+      if m.searchRange != thisChat:
+        items.add text("搜索角色",key="role-caption")
+        for role in m.roles:
+          items.add searchRoleButton(store,role,m.epoch,role.id==m.historySearch.bot,busy)
+      let hasTime=m.historySearch.fromTime!="" or m.historySearch.toTime!=""
+      items.add chip((if m.historySearch.filtersOpen:"收起时间条件" elif hasTime:"时间范围 · 已设置" else:"时间范围"),
+        "time-filter",(if m.historySearch.filtersOpen:ButtonIcon.chevronUp else:ButtonIcon.chevronDown),
+        action(store,(model.historySearch.filtersOpen=not model.historySearch.filtersOpen)),busy)
+      if m.historySearch.filtersOpen:
+        items.add formCard(@[
+          ui.field(@[ui.label("起始时间（含）","from-caption"),
+            ui.input(m.historySearch.fromTime,key="from",placeholder="2026-12-27T09:00:00+08:00",
+              onChange=action(store,(model.cancelSearch();model.historySearch.fromTime=e.value)))],key="from-field"),
+          ui.field(@[ui.label("结束时间（不含）","to-caption"),
+            ui.input(m.historySearch.toTime,key="to",placeholder="RFC3339",
+              onChange=action(store,(model.cancelSearch();model.historySearch.toTime=e.value)))],key="to-field")],
+          "time-fields",style({"width":"full","padding":"10","gap":"8"}))
+    let switchMode = action(store):
+      model.cancelSearch()
+      model.historySearch.local = not model.historySearch.local
+      if model.searchRange == allRoles: model.searchRange = thisRole
+      model.note = ""
+    items.add tool((if local: "切换到全历史搜索" else: "切换到本地查找 · 含材料名"),
+      "search-mode",switchMode,busy)
     if m.partial: items.add text("已达搜索上限，结果不完整。请缩小范围。",key="limit")
     for i,item in m.hits: items.add hitRow(store,item,i,m.compact)
+    if m.historySearch.cursor != "":
+      addButton("下一页","search-more",model.searchServer(true))
   of settings:
     items.add titleText("账号与安全","security")
     items.add text((if m.remember and available():"系统保护 · 正常退出时保存当前登录和文字草稿"
@@ -145,7 +234,10 @@ proc details(m:Model,store:Store):Node =
       for i,server in m.servers: items.add serverRow(store,server,i)
       addButton("填写其他地址","other",model.otherServer())
     if m.compact or m.token == "": items.add themeButton(m,store)
-    items.add text("Abu Desktop " & version & " · " & (if ownsProfile:"主窗口" else:"独立窗口 · 不读取或保存登录"),key="about")
+    items.add divider("window-line")
+    items.add titleText("窗口与通知","window-heading")
+    items.add text("Abu Desktop " & version & " · " & (if ownsProfile:"主窗口" else:"独立窗口 · 不读取或保存登录"),
+      key="about",variant="secondary",styles=bodyStyle())
     addButton("新建独立窗口 · Ctrl+Shift+N","window",model.newWindow())
     if m.token!="":
       items.add text("本窗口开启后每 15 秒检查当前角色的任务；不显示任务内容。",key="privacy",variant="secondary")
@@ -179,7 +271,7 @@ proc details(m:Model,store:Store):Node =
       for msg in m.page.rows:
         if msg.id == m.selected: document = msg.documentId != ""
       if document:
-        items.add text("仅在原文和原模型仍可用时，才会将原先确认的文档段落再次发给原模型。",
+        items.add text("仅在原文和原模型仍可用时，才会将原先确认的全部原文再次发给原模型。大材料可能超限，重试可能计费。",
           key="document-retry",styles=bodyStyle())
       addButton("确认请求新的模型回复，可能产生费用","retry",model.retryReply(model.selected))
   of confirmLink:
@@ -226,6 +318,6 @@ proc details(m:Model,store:Store):Node =
     body = ui.scrollArea(ui.scrollAreaContent(items,"items"),m.space(148),"details-" & $m.panel)
   var top = @[titleText(heading,"panel-heading",true),back(store)]
   if m.compact or m.token == "": top.insert(menuButton(store),0)
-  column(@[row(top,key="heading",styles=line),
+  column(@[row(top,key="heading",styles=line),divider("heading-rule"),
     body,text(m.status,key="panel-status",variant="secondary")],
     key="panel",variant="primary",styles=style({"width":"0","flex_grow":"1","padding":"18","gap":"12"}))

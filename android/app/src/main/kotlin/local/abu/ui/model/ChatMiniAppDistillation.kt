@@ -229,7 +229,7 @@ internal fun classifyGeneratedJobFailure(job: GeneratedJob): GeneratedJobFailure
             category = GeneratedJobFailureCategory.CANCELLED,
             title = "任务已取消",
             detail = "本次任务已取消，没有生成可用清单，也不能发布。",
-            nextStepHint = "「刷新原任务」仅查询此记录，不会调用 AI；如需重试，请点击「用原需求新建任务（再次请求 AI）」。",
+            nextStepHint = "「刷新原任务」仅查询此记录，不会调用 AI；如需重试，请点击「编辑原需求并新建任务」。",
         )
     }
     if (job.summary.status == "interrupted" || job.error == "interrupted") {
@@ -237,7 +237,7 @@ internal fun classifyGeneratedJobFailure(job: GeneratedJob): GeneratedJobFailure
             category = GeneratedJobFailureCategory.INTERRUPTED,
             title = "任务已中断",
             detail = "后台重启或关闭中断了此任务，系统未自动重发模型请求，也没有可用清单。",
-            nextStepHint = "「刷新原任务」仅查看当前状态，不会调用 AI；如需继续，请点击「用原需求新建任务（再次请求 AI）」。",
+            nextStepHint = "「刷新原任务」仅查看当前状态，不会调用 AI；如需继续，请点击「编辑原需求并新建任务」。",
         )
     }
     return when (val code = job.error) {
@@ -245,7 +245,7 @@ internal fun classifyGeneratedJobFailure(job: GeneratedJob): GeneratedJobFailure
             category = GeneratedJobFailureCategory.TIMEOUT,
             title = "等待模型超时",
             detail = "模型在限定时间内未返回完整结果。本次任务没有可用清单、不可发布，也不会自动重发。",
-            nextStepHint = "「刷新原任务」仅查询当前状态，不会调用 AI；如需重试，请点击「用原需求新建任务（再次请求 AI）」。",
+            nextStepHint = "「刷新原任务」仅查询当前状态，不会调用 AI；如需重试，请点击「编辑原需求并新建任务」。",
         )
         "invalid_generated_output",
         "model_output_truncated",
@@ -255,7 +255,7 @@ internal fun classifyGeneratedJobFailure(job: GeneratedJob): GeneratedJobFailure
             category = GeneratedJobFailureCategory.INVALID_OUTPUT,
             title = "返回内容未通过校验",
             detail = "模型返回内容不完整或不符合安全与格式要求，已拒绝生成清单且不可发布。",
-            nextStepHint = "「刷新原任务」不会调用 AI；请点击「用原需求新建任务（再次请求 AI）」，可精简或修改需求后再提交。",
+            nextStepHint = "「刷新原任务」不会调用 AI；请点击「编辑原需求并新建任务」，可精简或修改需求后再提交。",
         )
         "generated_storage_limit" -> GeneratedJobFailureInfo(
             category = GeneratedJobFailureCategory.STORAGE_LIMIT,
@@ -280,7 +280,7 @@ private fun serviceUnavailableFailure() = GeneratedJobFailureInfo(
     category = GeneratedJobFailureCategory.SERVICE_UNAVAILABLE,
     title = "服务暂不可用",
     detail = "模型服务当前不可用或连接中断。本次任务没有可用清单、不可发布，也不会自动重发。",
-    nextStepHint = "「刷新原任务」仅查询此任务状态，不会调用 AI；稍后可点击「用原需求新建任务（再次请求 AI）」。",
+    nextStepHint = "「刷新原任务」仅查询此任务状态，不会调用 AI；稍后可点击「编辑原需求并新建任务」。",
 )
 
 internal sealed interface PendingFormReplace {

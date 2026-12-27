@@ -3,10 +3,13 @@ proc documentFeedback(status:int,code:string,op:DocumentOp):string =
   case code
   of "document_not_found": "文档已删除或不可用"
   of "bot_not_found","session_not_found": "原角色或会话已不可用，请回到聊天刷新"
+  of "pdf_encrypted": "PDF 已加密。请选用未加密的 PDF"
+  of "pdf_no_text": "PDF 没有可提取的文字。扫描件可先做文字识别，或在「材料」中选发单页"
+  of "pdf_extraction_timeout": "整本 PDF 提取超时。可稍后手动重试，或拆分文档后重新导入"
   of "pdf_extraction_unavailable": "整本 PDF 提取不可用（501）；请用原有「材料」入口预览并选发单页"
   of "document_limit": "超出文档限制（文件 4 MiB、解析文本 256 KiB、最多 512 段）"
   of "invalid_document_name": "文件名无效，请改用不含路径或控制字符的名称"
-  of "unsupported_document_format": "文档仅支持 TXT、Markdown、CSV、DOCX"
+  of "unsupported_document_format": "文档仅支持 TXT、Markdown、CSV、DOCX 和可完整提取文字的 PDF"
   of "local_document_unreadable": "无法读取本地普通文件，文件可能已改变或不可用"
   of "invalid_document","empty_document","unsafe_document": "没有可安全读取的正文：文件为空、损坏或格式无效"
   of "document_quota": "文档或导入回执额度已满（账号 32 份、会话 8 份、持久回执 4096）"
@@ -14,7 +17,7 @@ proc documentFeedback(status:int,code:string,op:DocumentOp):string =
   of "document_upload_conflict": "原操作键与文件、范围不符，或原文档已删除。不会重建原文档"
   of "document_in_use": "文档正在生成回复；请等回复结束，或回到聊天停止后再删除"
   of "document_no_match": "没有实质命中，未调用模型。请用原文中更明确的关键词"
-  of "document_summary_limit": "全文超出总结上限，未截断、未调用模型"
+  of "document_summary_limit": "全文超出总结或比较上限，未截断、未调用模型"
   of "document_scope_changed","document_selection_changed","material_model_changed",
       "session_model_unavailable","document_repreview_required":
     "文档、会话或模型目标已变化或不可用，请刷新后重新预览确认"
@@ -81,13 +84,17 @@ proc leaveDocuments*(m:var Model) =
 
 proc documentRange*(m:var Model,area:DocumentArea) =
   if not m.canUseDocuments or m.documents.source.id != "" or m.documents.area == area: return
+  let picked = m.documents.selected
   m.documents = m.newDocumentDesk(area)
+  m.documents.selected = picked
   m.listDocuments()
 
 proc documentListView*(m:var Model) =
   if not m.canUseDocuments or m.documents.source.id != "": return
   let area = m.documents.area
+  let picked = m.documents.selected
   m.documents = m.newDocumentDesk(area)
+  m.documents.selected = picked
   m.listDocuments()
 
 proc documentReadAt(m:var Model,id:string,offset,limit:int,page=0) =
@@ -188,7 +195,60 @@ proc confirmDocumentWrite*(m:var Model,epoch:uint64) =
   m.note = ""
   m.documentJob(d.write)
 
-proc startDocumentQuestion*(m:var Model,epoch:uint64,mode:string) =
+proc toggleDocumentPick*(m:var Model,info:DocumentInfo,epoch:uint64) =
+  let d=m.documents
+  if not m.canUseDocuments or m.epoch!=epoch or d.view notin {documentList,documentRead}:return
+  if info notin d.list and info!=d.page.info:return
+  for i,item in d.selected:
+    if item.id==info.id:
+      m.documents.selected.delete(i)
+      return
+  if d.selected.len==maxSelectedDocuments:
+    m.note="一次最多选择 4 份文档"
+    return
+  m.documents.selected.add info
+  m.note=""
+
+proc removeDocumentPick*(m:var Model,info:DocumentInfo,epoch:uint64) =
+  if not m.canUseDocuments or m.epoch!=epoch or m.documents.view notin {documentList,documentQuestion}:return
+  for i,item in m.documents.selected:
+    if item==info:
+      m.documents.selected.delete(i)
+      m.discardDocumentPreview()
+      if m.documents.view==documentQuestion and m.documents.selected.len==0:m.documentListView()
+      return
+
+proc orderDocumentPick*(m:var Model,index,step:int,epoch:uint64) =
+  if not m.canUseDocuments or m.epoch!=epoch or m.documents.view notin {documentList,documentQuestion}:return
+  let last=m.documents.selected.high
+  if index in 0..last and step in [-1,1] and index+step in 0..last:
+    swap(m.documents.selected[index],m.documents.selected[index+step])
+    m.discardDocumentPreview()
+
+proc startSelectedQuestion*(m:var Model,epoch:uint64,mode:string) =
+  let d=m.documents
+  if not m.canUseDocuments or m.epoch!=epoch or d.view!=documentList or d.selected.len==0 or
+      mode notin ["ask","summarize","compare"] or (mode=="compare" and d.selected.len<2) or
+      m.older or m.running or not m.page.configured:return
+  if not m.lookupEligible or m.pdfPath!="":
+    m.note="请先在聊天里移除引用或普通材料，并退出提醒模式"
+    return
+  m.documents.id=""
+  m.documents.questionPage=0
+  m.documents.view=documentQuestion
+  m.documents.mode=mode
+  m.documents.question=case mode
+    of "compare":"请比较这些文档的共同点、差异和依据。"
+    of "summarize":"请总结这些文档的全文。"
+    else:""
+
+proc confirmDocumentPage*(m:var Model,epoch:uint64,index:int) =
+  let d=m.documents
+  if m.canUseDocuments and d.view==documentReview and epoch==m.epoch and
+      d.grant.epoch==epoch and index==d.reviewPage and index<d.grant.preview.reviewCount:
+    inc m.documents.reviewPage
+
+proc startDocumentQuestion*(m:var Model,epoch:uint64,mode:string,page=0) =
   let d = m.documents
   if not m.canUseDocuments or m.epoch != epoch or m.older or not m.page.configured or m.running or
       d.view != documentRead or d.source.id != "" or d.id == "" or d.page.info.id != d.id or
@@ -196,9 +256,17 @@ proc startDocumentQuestion*(m:var Model,epoch:uint64,mode:string) =
   if m.quote != "" or m.material.name != "" or m.pdfPath != "":
     m.note = "文档不能与引用或普通材料一起发送。请返回聊天，明确移除后再试"
     return
+  if page!=0:
+    if mode!="ask" or d.page.info.format!="pdf":return
+    var visible=false
+    for part in d.page.parts:
+      if part.page==page:visible=true
+    if not visible:return
   m.documents.view = documentQuestion
+  m.documents.questionPage=page
   m.documents.mode = mode
-  m.documents.question = if mode == "summarize": "请总结这份文档的全文。" else: ""
+  m.documents.question = if mode == "summarize": "请总结这份文档的全文。"
+    elif page>0: "关于第 " & $page & " 页，" else: ""
   m.note = ""
 
 proc setDocumentQuestion*(m:var Model,value:string,epoch:uint64) =
@@ -214,7 +282,9 @@ proc previewDocument*(m:var Model) =
     m.note = "请输入 1–4000 字的问题或总结指令"
     return
   m.note = ""
-  m.documentJob(DocumentRequest(kind:docPreview,area:d.area,id:d.id,mode:d.mode,question:d.question))
+  let selection=if d.id=="": d.selected else: @[]
+  m.documentJob(DocumentRequest(kind:docPreview,area:d.area,id:d.id,mode:d.mode,question:d.question,
+    selected:selection,page:d.questionPage))
 
 proc confirmDocument*(m:var Model,epoch:uint64) =
   if not m.documentAuthorized(epoch):
@@ -228,7 +298,10 @@ proc confirmDocument*(m:var Model,epoch:uint64) =
   m.scope.run = newId()
   let body = %*{"id":m.scope.message,"botId":m.scope.bot,"sessionId":m.scope.session,
     "content":g.call.question,"document":selection}
-  m.documentPost = DocumentPost(content:g.call.question,id:g.call.id)
+  m.lookupPost=false
+  m.autoLookup=false
+  let ids=selection.selectionDocumentIds()
+  m.documentPost = DocumentPost(content:g.call.question,id:ids[0],ids:ids,selection:g.preview.selection)
   m.documents = DocumentDesk()
   m.note = ""
   m.panel = home
@@ -258,10 +331,14 @@ proc documentResult(m:var Model,u:Update) =
         m.documents.view = documentList
         m.listDocuments(keepNote=true)
     if call.kind == docDelete and u.status == 404 and u.code == "document_not_found":
-      m.documents = m.newDocumentDesk(call.area)
+      let picked=m.documents.selected
+      m.documents=m.newDocumentDesk(call.area)
+      m.documents.selected=picked
       m.note = "文档已删除或不可用，正在刷新清单"
       m.listDocuments(keepNote=true)
-    if call.kind == docPreview and u.status in [404,409]:
+    if call.kind == docPreview and u.status in [404,405,409,501]:
+      if call.selected.len>0 and u.code=="" and u.status in [404,405,501]:
+        m.note="服务未提供多选预览。可回清单从单篇发起，或升级服务"
       m.listDocuments(keepNote=true)
   else:
     case call.kind
@@ -270,7 +347,10 @@ proc documentResult(m:var Model,u:Update) =
       m.documents.view = documentWrite
     of docUpload,docCopy,docDelete:
       let area = if call.kind == docCopy: libraryDocs else: call.area
+      let picked = m.documents.selected
       m.documents = m.newDocumentDesk(area)
+      for item in picked:
+        if call.kind!=docDelete or item.id!=call.id: m.documents.selected.add item
       case call.kind
       of docUpload: m.note = "文档已导入"
       of docCopy: m.note = "已复制到个人知识库，原临时文档保留"
@@ -279,6 +359,11 @@ proc documentResult(m:var Model,u:Update) =
     of docList:
       m.documents.list = d.list
       m.documents.listReady = true
+      for i in countdown(m.documents.selected.high,0):
+        let item=m.documents.selected[i]
+        if item.area==call.area and item notin d.list:
+          m.documents.selected.delete(i)
+          m.note="所选文档已变化，请核对选单"
       m.documents.hits = @[]
       m.documents.searched = false
       if m.documents.id != "":
@@ -299,7 +384,12 @@ proc documentResult(m:var Model,u:Update) =
       m.documents.searched = true
       if d.hits.len == 0: m.note = "没有匹配的原文"
     of docPreview:
-      if not m.documents.refreshDue and m.documents.view == documentQuestion and
+      if call.page!=0:
+        for part in d.preview.parts:
+          if part.page!=call.page:
+            m.note="服务器返回了其他页的匹配段落。请使用本页特有的原文关键词重新预览"
+            return
+      if not m.documents.refreshDue and (call.id!="" or call.selected==m.documents.selected) and m.documents.view == documentQuestion and
           (call.id,call.mode,call.question) == (m.documents.id,m.documents.mode,m.documents.question):
         m.roles = u.roles
         m.sessions = u.list

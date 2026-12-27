@@ -19,8 +19,8 @@ const oldConfirmFormBusiness = `document.getElementById("form").addEventListener
 // one platform save button, no raw bridge and no page-side confirmation.
 func TestPagePromptContractForNewDraft(t *testing.T) {
 	system := draftPromptFor(t, nil)
-	for _, want := range []string{genPageMark, "function init()", "function render(state)", "function buildDocument(state)",
-		`id="abu-save"`, `type="button"`, "native", "in-page message"} {
+	for _, want := range []string{genPageMarkV2, "function init()", "function render(state)", "function buildDocument(state)",
+		`id='abu-save'`, `type="button"`, "native", "in-page message"} {
 		if !strings.Contains(system, want) {
 			t.Fatalf("prompt lost %q: %q", want, system)
 		}
@@ -48,16 +48,22 @@ func TestPagePromptKeepsOldVersionForRevision(t *testing.T) {
 	if !strings.Contains(prompt, oldConfirmFormBusiness) {
 		t.Fatal("prompt lost the existing app.js")
 	}
-	if !strings.Contains(prompt, genPageMark) || !strings.Contains(prompt, "buildDocument") {
+	if !strings.Contains(prompt, genPageMarkV2) || !strings.Contains(prompt, "buildDocument") {
 		t.Fatalf("revision prompt lost the authoring contract: %q", prompt)
 	}
 }
 
 func TestPagePromptStillKeepsStrictSchema(t *testing.T) {
-	system := draftPromptFor(t, nil)
-	for _, want := range []string{"index.html", "app.css", "app.js", genPageMark, "no Markdown"} {
-		if !strings.Contains(system, want) {
-			t.Fatalf("prompt lost %q", want)
+	for _, base := range []*generatedBundle{nil, oldConfirmBundle(t)} {
+		system := draftPromptFor(t, base)
+		for _, want := range []string{"index.html", "app.css", "app.js", genPageMarkV2, "No Markdown",
+			"one complete JSON object on one line", "double-quoted string values", "single quotes for HTML attributes and JS string literals",
+			"Escape embedded double quotes, backslashes and line breaks for JSON", `JSON escape \n after the app.js marker`,
+			"about 4,000 characters total", "keep all requested behavior", "the host supplies its own wrapper",
+			"INCLUDING all staged changes", "newer confirmed online document"} {
+			if !strings.Contains(system, want) {
+				t.Fatalf("prompt lost %q", want)
+			}
 		}
 	}
 }

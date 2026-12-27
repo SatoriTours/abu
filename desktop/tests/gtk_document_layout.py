@@ -23,6 +23,7 @@ QUESTION = "兰花是什么颜色？"
 TAIL_QUESTION = "请按原文回答。"
 FIRST_PAGE = "阅读第3段正文（READ-SEG-03）。"
 LAST_PICK = "兰花是靛蓝色的（来源校验码 UP-SEG-22）。"
+DISCLOSURE = "确认后，入选原文和指令会发给此模型，可能计费。大材料可能超过模型上下文限制。"
 LONG = ("LONG-START " + "兰花叶色观察记录与对照结果" * 6 + " LONG-WRAPPED\n" +
         "\n".join(f"第 {i} 行：独立的原文记录。" for i in range(1, 36)) +
         "\n这是原文末尾 LONG-END-24。")
@@ -235,19 +236,37 @@ def exercise(app,win,probe,width,scale,red):
         return all(row and int(row[8]) >= int(row[4])-1 for row in
                    (widget("button","修改问题 / 取消本次预览"),widget("button","确认发送给此模型")))
 
-    if not footer_visible():
+    if width <= 420 or not footer_visible():
         # Use the actual outer scrollbar, not a wheel event that may go
         # to GtkTextView's nested scroll area.
-        bars = [row for row in tree() if row[0]=="bar"]
-        outer = max(bars,key=lambda row:int(row[4]))
+        def outer_bar(rows):
+            return max((row for row in rows if row[0]=="bar" and int(row[1])>width//2),
+                       key=lambda row:int(row[4]))
+
+        outer = outer_bar(tree())
         x,y,w,h = map(int,outer[1:5])
         assert h>int(long_box[4]),outer
         print("GTK outer scrollbar",outer[1:9],flush=True)
         cx,cy = (x+w//2)*scale,(y+h//2)*scale
         xd("mousemove","--window",win,cx,cy)
         time.sleep(.2)
-        xd("mousedown",1,"mousemove","--window",win,cx,(y+h-3)*scale,"mouseup",1)
-        wait(footer_visible,"outer viewport reveals both actions")
+        xd("mousedown",1,"mousemove","--window",win,cx,(y+h-3)*scale)
+        try:
+            wait(footer_visible,"outer viewport reveals both actions")
+            rows = tree()
+            expanded = outer_bar(rows)
+            assert int(expanded[3]) > w and int(expanded[1]) < x, (outer,expanded)
+            bar_left = int(expanded[1])
+            shot(win,"long-controls-drag")
+            for kind, caption in (("label", DISCLOSURE), ("button","修改问题 / 取消本次预览"),
+                                  ("button","确认发送给此模型")):
+                control, = [row for row in rows if row[0]==kind and row[-1]==caption]
+                left, _, box_width, box_height, _, _, shown_width, shown_height = map(int,control[1:9])
+                assert shown_width==box_width and shown_height==box_height, control
+                assert left+box_width <= bar_left, ("expanded scrollbar overlaps control", control,expanded)
+                print("GTK drag",width,scale,caption,"right",left+box_width,"scrollbar left",bar_left,flush=True)
+        finally:
+            xd("mouseup",1)
     shot(win,"long-controls")
     tap("button","修改问题 / 取消本次预览")
     wait(lambda:widget("edit"),"cancel after real inner scroll")
@@ -268,7 +287,7 @@ def main(binary,preload,width,red):
         thread = threading.Thread(target=server.serve_forever,daemon=True)
         thread.start()
         probe = Path(tmp)/"viewport"
-        env = dict(base_env(tmp), LD_PRELOAD=preload, ABU_DOC_VIEWPORT=str(probe),
+        env = dict(base_env(tmp), GTK_OVERLAY_SCROLLING="1", LD_PRELOAD=preload, ABU_DOC_VIEWPORT=str(probe),
                    ABU_DOC_MARKERS="|".join(MARKERS))
         app,win = open_app(binary,env)
         try:

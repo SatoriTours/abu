@@ -17,8 +17,7 @@ when defined(windows):
 
 proc documentTextWidth(m:Model):int =
   let width = if m.width > 0: m.width else: 1120
-  # Use the content lane (not the capped timeline width). Reserve the native
-  # vertical scrollbar and text-view margins even if they are overlaid.
+  # Use the content lane with its scrollbar gutter and 4px text-view margins.
   max(32,width - columns(width).sidebar - 1 - 2*documentPadding - documentScrollGutter - 8)
 
 proc documentTextHeight(value:string,width:int,editing=false):int =
@@ -48,10 +47,11 @@ proc documentTextHeight(value:string,width:int,editing=false):int =
 
 proc addDocumentPane(items:var seq[Node],value,key:string,width:int) =
   let height = documentTextHeight(value,width)
-  if height > documentPaneLimit:
+  let paneLimit = if width < 440: 246 else: documentPaneLimit
+  if height > paneLimit:
     items.add text("内容较长，请在下方文本框内滚动查看剩余原文。",
       key=key & "-scroll-hint",variant="secondary",styles=bodyStyle())
-  items.add documentPlain(value,key,float(clamp(height,32,documentPaneLimit)))
+  items.add documentPlain(value,key,float(clamp(height,32,paneLimit)))
 
 proc documentPosition(segment,page:int):string =
   (if page > 0: "第 " & $page & " 页 · " else: "") & "第 " & $segment & " 段"
@@ -70,11 +70,35 @@ proc documentParts(parts:seq[DocumentPart],width:int):seq[Node] =
 proc documentAreaLabel(area:DocumentArea):string =
   if area == libraryDocs: "个人知识库" else: "当前会话 · 临时文档"
 
-proc listedDocumentRow(store:Store,item:DocumentInfo,serial:uint64,busy:bool):Node =
+proc listedDocumentRow(store:Store,item:DocumentInfo,serial:uint64,picked,busy:bool):Node =
   let id = item.id
-  leaf.button(item.name & " · " & $item.count & " 段",key="doc-" & id,
-    variant="ghost",leading=true,styles=wide,disabled=busy,
+  let readButton=leaf.button(item.name & " · " & $item.count & " 段",key="doc-" & id,
+    variant="ghost",leading=true,styles=fillWidth,disabled=busy,
     onClick=action(store,model.readListedDocument(id,serial)))
+  let pick=tool((if picked:"取消选择" else:"加入选单"),"pick",
+    action(store,model.toggleDocumentPick(item,serial)),busy)
+  row(@[readButton,pick],key="list-" & id,styles=line)
+
+proc movePickedDocument(store:Store,item:DocumentInfo,index,step:int,serial:uint64):Callback =
+  action(store):
+    if index in 0..model.documents.selected.high and model.documents.selected[index]==item:
+      model.orderDocumentPick(index,step,serial)
+
+proc addPickedDocument(items:var seq[Node],store:Store,item:DocumentInfo,index,last:int,
+    serial:uint64,busy:bool) =
+  items.add text($(index+1) & " · " & item.name & " · " & item.area.documentAreaLabel,
+    key="picked-" & $index,styles=bodyStyle())
+  items.add row(@[
+    tool("上移","up",movePickedDocument(store,item,index,-1,serial),busy or index==0),
+    tool("下移","down",movePickedDocument(store,item,index,1,serial),busy or index==last),
+    tool("移除","remove",action(store,model.removeDocumentPick(item,serial)),busy)],
+    key="order-" & $index,styles=line)
+
+proc pdfQuestionButton(store:Store,id:string,page:int,serial:uint64,busy:bool):Node =
+  let ask=action(store):
+    if model.documents.id==id:
+      model.startDocumentQuestion(serial,"ask",page)
+  tool("就第 " & $page & " 页提问…","ask-page-" & $page,ask,busy)
 
 proc documentHitRow(store:Store,hit:DocumentHit,i:int,serial:uint64,busy:bool):Node =
   let caption = hit.source.name & " · " & documentPosition(hit.source.segment,hit.source.page)
@@ -129,11 +153,21 @@ proc documentScreen(m:Model,store:Store):Node =
     if d.searched and d.more:
       items.add text("只显示前 30 条命中，请缩小关键词或在单篇文档内搜索。",key="more",styles=bodyStyle())
     for i,hit in d.hits: items.add documentHitRow(store,hit,i,serial,busy)
+  if not source and d.selected.len>0 and (d.view==documentList or (d.view==documentQuestion and d.id=="")):
+    items.add titleText("入选文档（按发送顺序）","selected-title")
+    for i,item in d.selected:
+      items.addPickedDocument(store,item,i,d.selected.high,serial,busy)
+    if d.view==documentList:
+      let off=busy or m.older or m.running or not m.page.configured
+      items.add tool("在入选文档中提问…","selected-ask",action(store,model.startSelectedQuestion(serial,"ask")),off)
+      items.add tool("总结入选全文…","selected-summary",action(store,model.startSelectedQuestion(serial,"summarize")),off)
+      items.add tool("比较入选全文…","selected-compare",action(store,model.startSelectedQuestion(serial,"compare")),off or d.selected.len<2)
   case d.view
   of documentList:
     if d.listReady and d.list.len == 0:
       items.add text("这个范围还没有文档",key="empty",variant="secondary")
-    for item in d.list: items.add listedDocumentRow(store,item,serial,busy)
+    for item in d.list:
+      items.add listedDocumentRow(store,item,serial,item in d.selected,busy)
   of documentRead:
     let p = d.page
     if p.parts.len > 0:
@@ -152,32 +186,68 @@ proc documentScreen(m:Model,store:Store):Node =
           tool("就这一篇提问…","ask",action(store,model.startDocumentQuestion(serial,"ask")),noModel),
           tool("全文总结…","summarize",action(store,model.startDocumentQuestion(serial,"summarize")),noModel)],
           key="use",styles=line)
+        let info=p.info
+        items.add tool((if info in d.selected:"从选单移除" else:"加入选单"),"select-doc",
+          action(store,model.toggleDocumentPick(info,serial)),busy)
+        if p.info.format=="pdf":
+          var pages:seq[int]
+          for part in p.parts:
+            if part.page in pages:continue
+            pages.add part.page
+            items.add pdfQuestionButton(store,p.info.id,part.page,serial,noModel)
         if m.older: items.add text("正在查看较早的聊天记录。提问前请返回最新对话。",key="older-note",styles=bodyStyle())
         if d.area == temporaryDocs:
           items.add tool("复制到个人知识库…","copy",action(store,model.stageDocumentWrite(docCopy,serial)),busy)
         items.add tool("删除文档…","delete",action(store,model.stageDocumentWrite(docDelete,serial)),busy)
   of documentQuestion:
-    items.add text(d.page.info.name,key="filename",styles=bodyStyle())
-    items.add text(if d.mode == "summarize": "全文总结指令" else: "只在这篇文档中提问",
-      key="mode",styles=bodyStyle())
+    if d.id!="":items.add text(d.page.info.name,key="filename",styles=bodyStyle())
+    let mode=case d.mode
+      of "summarize":"全文总结指令"
+      of "compare":"全文比较指令"
+      else:
+        if d.questionPage>0:"第 " & $d.questionPage & " 页 · 请包含本页特有原文关键词"
+        else:"在所选文档中提问"
     let height = documentTextHeight(d.question,textWidth,editing=true)
     if height > questionEditorLimit:
       items.add text("问题较长，可在下方输入框内滚动查看。",key="question-scroll-hint",
         variant="secondary",styles=bodyStyle())
-    items.add ui.textarea(d.question,key="document-question",height=float(clamp(height,64,questionEditorLimit)),disabled=busy,
-      onChange=action(store,model.setDocumentQuestion(e.value,serial)))
+    items.add ui.field(@[ui.label(mode,"mode"),
+      ui.textarea(d.question,key="document-question",height=float(clamp(height,64,questionEditorLimit)),disabled=busy,
+        onChange=action(store,model.setDocumentQuestion(e.value,serial)))],key="question-field")
     items.add text("预览仅向自己的服务器取所选原文和目标，不调用模型。普通草稿不变。",key="privacy",styles=bodyStyle())
-    items.add tool("生成使用预览","preview",action(store,model.previewDocument()),busy)
+    items.add primaryButton("生成使用预览","preview",action(store,model.previewDocument()),busy)
   of documentReview:
     let p = d.grant.preview
-    items.add text("文件：" & p.info.name,key="filename",styles=bodyStyle())
     items.add text("有效模型：" & p.target.label & (if p.target.id == "": "（默认）" else: "（" & p.target.id & "）"),
       key="effective-model",styles=bodyStyle())
-    items.add text((if d.mode == "summarize": "模式：全文总结 · 全部解析段" else: "模式：问答 · 仅以下入选段"),
-      key="mode",styles=bodyStyle())
+    let mode=case d.mode
+      of "summarize":"全文总结 · 全部解析段"
+      of "compare":"全文比较 · 全部解析段"
+      else:"问答 · 仅以下入选段"
+    items.add text(mode,key="mode",styles=bodyStyle())
     items.addDocumentPane(d.question,"question-preview",textWidth)
-    items.add text("确认后，本次指令及以下 " & $p.parts.len & " 段原文会发给该模型。",key="disclosure",styles=bodyStyle())
-    items.add documentParts(p.parts,textWidth)
+    items.add text("确认后，入选原文和指令会发给此模型，可能计费。大材料可能超过模型上下文限制。",
+      key="disclosure",styles=bodyStyle())
+    let count=p.reviewCount
+    var groupOffset=0
+    if d.reviewPage<count:
+      for i,group in p.groups:
+        let pages=(group.parts.len+documentReviewParts-1) div documentReviewParts
+        if d.reviewPage<groupOffset+pages:
+          let first=(d.reviewPage-groupOffset)*documentReviewParts
+          let last=min(group.parts.len,first+documentReviewParts)
+          items.add text($(i+1) & " · " & group.info.name & " · " & group.info.area.documentAreaLabel,
+            key="filename",styles=bodyStyle())
+          items.add text("核对 " & $(d.reviewPage+1) & " / " & $count & " · 此文档入选 " & $group.parts.len & " 段",
+            key="review-index",styles=bodyStyle())
+          items.add documentParts(group.parts[first..<last],textWidth)
+          break
+        groupOffset+=pages
+      if d.grant.call.selected.len>0 or count>1:
+        let index=d.reviewPage
+        items.add tool("确认此批入选原文","review-next",action(store,model.confirmDocumentPage(serial,index)),busy)
+    else:
+      items.add text("已逐批核对全部入选原文。",key="reviewed",styles=bodyStyle())
     items.add tool("修改问题 / 取消本次预览","unconfirm",action(store,model.discardDocumentPreview()),busy)
     let send = action(store):
       when not defined(windows):
@@ -215,8 +285,15 @@ proc documentScreen(m:Model,store:Store):Node =
        elif m.note != "":m.note
        else:"正在处理文档…")
     else:m.note
-  column(@[row(heading,key="documents-header",styles=line),
+  when not defined(windows):
+    # GTK overlays the outer scrollbar. Keep its gutter outside the reading lane.
+    items = @[row(@[
+      column(items,key="document-items",styles=style({"width":"0","flex_grow":"1","gap":"8"})),
+      column(@[],key="scroll-gutter",styles=style({"width": $documentScrollGutter}))],
+      key="document-lane",styles=style({"width":"full"}))]
+  column(@[row(heading,key="documents-header",styles=line),divider("heading-rule"),
     text(message,key="document-status",styles=bodyStyle(),variant="secondary"),
     ui.scrollArea(ui.scrollAreaContent(items,"document-body"),m.space(135),
-      "document-scroll-" & $d.view & "-" & $d.area & "-" & d.id & "-" & $d.page.next)],
-    key="documents",styles=style({"width":"0","flex_grow":"1","padding": $documentPadding,"gap":"8"}))
+      "document-scroll-" & $d.view & "-" & $d.area & "-" & d.id & "-" & $d.page.next & "-" & $d.reviewPage)],
+    key="documents",variant="primary",
+    styles=style({"width":"0","flex_grow":"1","padding": $documentPadding,"gap":"8"}))

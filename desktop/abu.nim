@@ -10,12 +10,13 @@ import ./[client, protocol]
 when defined(abuDistribution) and (defined(abuLoopback) or not defined(release)):
   {.error:"Only non-loopback release builds may be packaged".}
 {.compile: "password.c".}
-proc abuAppearance(dark:cint) {.importc,cdecl.}
 when defined(windows):
   from leaf/ui/tokens import UiColorToken, rgb24
   proc abuPaper(rgb:uint32) {.importc,cdecl.}
-  const lightPaper=neutralLight.uiPalette[UiColorToken.card].rgb24
-  const darkPaper=neutralDark.uiPalette[UiColorToken.card].rgb24
+  const lightPaper=shadcnLight.uiPalette[UiColorToken.card].rgb24
+  const darkPaper=shadcnDark.uiPalette[UiColorToken.card].rgb24
+else:
+  proc abuAppearance(dark:cint) {.importc,cdecl.}
 proc installMask(): cint {.importc, cdecl.}
 proc removeMask() {.importc, cdecl.}
 
@@ -154,13 +155,19 @@ proc themeButton(m: Model, store: Store, small=false): Node =
 
 proc titleText(label,key:string,flex=false):Node =
   var st=if flex:fillWidth else:style({"height":"24"})
-  when defined(windows):
-    st["font_size"]="15"
-    st["weight"]="semibold"
+  st["font_size"]="15"
+  st["weight"]="semibold"
   text(label,key=key,variant="primary",singleLine=true,styles=st)
 
 proc divider(key:string):Node =
   separator(key,style({"height":"1","width":"full"}))
+
+proc formCard(children:seq[Node],key:string,layout:Styles):Node =
+  let card=ui.card(children,key=key)
+  core.ui(card.kind,key=key,children=children,styles=layout,attributes=card.attributes)
+
+proc primaryButton(label,key:string,click:Callback,off=false):Node =
+  leaf.button(label,key=key,styles=wide,disabled=off,onClick=click)
 
 proc status(m: Model): string =
   case m.phase
@@ -173,6 +180,9 @@ proc status(m: Model): string =
   of checking: "正在核对历史，未自动重发…"
   of searching: "正在搜索…"
   of locating: "正在核对消息位置…"
+  of exporting: "正在导出历史…"
+  of loadingSummary: "正在读取早期摘录…"
+  of handoffWork: "正在核对接管目标…"
   of rendering: "正在本地转换单页…"
   of restoring: "正在验证已保存的登录…"
   of recovering: "正在同步回复…"
@@ -197,44 +207,45 @@ proc portrait(role:Choice,key:string,side=32):Node =
   core.ui(NodeKind.text,key=key,text=a.text,attributes=a.attributes,
     styles=style({"width": $side,"height": $side}))
 
+proc chatRole(m:Model):Choice =
+  for role in m.roles:
+    if role.id==m.scope.bot:return role
+  Choice(id:m.scope.bot,label:m.roles.label(m.scope.bot))
+
 proc loginForm(m: Model, store: Store): Node =
   let busy = m.phase != idle
   let submit = action(store, model.login())
-  let form = column(@[
+  let form = formCard(@[
     row(@[portrait(Choice(id:"abu",label:"布灵"),"face",44),
       column(@[titleText("布灵  ·  Abu","brand"),text("登录家庭账号",key="title",variant="secondary")],
         key="titles",styles=style({"gap":"4"}))],key="identity",styles=line),
     divider("top-line"),
-    text("服务器地址", key="server-label", variant="secondary"),
+    ui.label("服务器地址", key="server-label"),
     ui.input(m.server, key="server", placeholder="https://abu.example.com", disabled=busy,
       onChange=action(store, model.loginField("server",e.value))),
-    text("账号", key="name-label", variant="secondary"),
+    ui.label("账号", key="name-label"),
     ui.input(m.username, key="username", placeholder="家庭账号", disabled=busy,
       onChange=action(store, model.loginField("username",e.value))),
-    text("密码", key="password-label", variant="secondary"),
+    ui.label("密码", key="password-label"),
     ui.input(m.password, key="password", placeholder="家庭账号密码", disabled=busy,
       resetToken=m.reset, onChange=action(store, model.loginField("password",e.value)), onSubmit=submit),
     ui.checkbox((if available():"记住登录和草稿" else:"无安全存储 · 仅限本次会话"),m.remember,
       key="remember",disabled=not available() or busy,
       onChange=action(store,(model.remember=not model.remember))),
-    leaf.button("登录", key="login", disabled=busy, styles=wide, onClick=submit),
+    primaryButton("登录","login",submit,busy),
     text(m.status,key="status",variant="secondary",styles=style({"width":"full","min_height":"18"})),
     row(@[menuButton(store,busy),
       leaf.button("服务器与选项",key="servers",variant="ghost",disabled=busy,
         onClick=action(store,model.openSettings())),themeButton(m,store)],
       key="options",styles=style({"gap":"6","width":"full","align":"center","justify":"center"}))],
-    key="login-form", variant="primary",
-    styles=style({"width":"380","padding":"24","gap":(if m.room<590:"6" else:"11")}))
+    "login-form",style({"width": $clamp(m.width-32,300,380),"padding":"24",
+      "gap":(if m.room<590:"6" else:"11")}))
   column(@[form],key="login-page",styles=style({"width":"full","height": $(m.room-4),
     "align":"center","justify":"center"}))
 
 proc short(value: string, n: int): string =
   let clean = value.replace("\n"," ").replace("\r"," ")
   if clean.runeLen <= n: clean else: clean.runeSubStr(0,n) & "…"
-
-proc label(list: seq[Choice], id: string): string =
-  for item in list:
-    if item.id == id: return item.label
 
 proc roleRow(m:Model,item:Choice,store:Store):Node =
   let pick=action(store):
@@ -271,6 +282,7 @@ proc roleList(m:Model,store:Store):seq[Node] =
       model.query=""
       model.hits= @[]
       model.partial=false
+      model.historySearch=HistorySearch(bot:model.scope.bot,local:true)
       model.searchRange=allRoles
       model.panel=search
       model.note=""
@@ -280,15 +292,16 @@ proc roleList(m:Model,store:Store):seq[Node] =
   let create=iconKey("新建角色","add-role",ButtonIcon.plus,createRole,
     m.navigationLocked or m.phase!=idle or m.editingRole or m.roles.len>=32,UiVariant.outline)
   result.add row(@[searchButton,create],key="actions",styles=style({"width":"full","gap":"8","px":"4","align":"center"}))
-  result.add text("最近对话",key="recent-heading",variant="secondary",
-    styles=style({"width":"full","px":"6","height":"20"}))
+  result.add divider("roles-rule")
+  result.add text("聊天角色",key="recent-heading",variant="secondary",
+    styles=style({"width":"full","px":"10","height":"20"}))
   var entries:seq[Node]
   for role in m.roles:entries.add roleRow(m,role,store)
   if entries.len==0:entries.add text(m.status,key="loading",variant="secondary")
   if m.compact:
     result.add returnToChat(store)
     result.add entries
-  else:result.add ui.scrollArea(ui.scrollAreaContent(entries,"people"),m.space(250),"roster")
+  else:result.add ui.scrollArea(ui.scrollAreaContent(entries,"people"),m.space(205),"roster")
   let account=column(@[titleText(m.username.short(14),"account"),
     text(if ownsProfile:"主窗口" else:"独立窗口",key="profile",variant="secondary")],
     key="identity",styles=fillWidth)
@@ -303,7 +316,7 @@ proc sidebar(m:Model,store:Store):Node =
     titleText("布灵","name")],key="brand",
     styles=style({"width":"full","height":"46","gap":"7","align":"center"}))
   column(@[brand] & m.roleList(store),key="sidebar",variant="secondary",
-    styles=style({"width": $columns(m.width).sidebar,"height": $(m.room-3),"px":"8","gap":"9"}))
+    styles=style({"width": $columns(m.width).sidebar,"height": $(m.room-3),"px":"12","gap":"9"}))
 
 proc historyItem(item:Choice,m:Model,store:Store):Node =
   let current=item.id==m.scope.session
@@ -394,11 +407,48 @@ proc quoteMessage(m:var Model,msg:Message) =
 proc showMessage(store:Store,id:string):Callback =
   action(store):
     model.selected = id
+    model.sourceListPage = 0
     model.panel = Panel.reading
     model.note = ""
 
 proc codeButton(store:Store,code:string,n:int):Node =
   tool("复制代码 " & $(n+1),"copy-code-" & $n,action(store,model.toastCopy(code)))
+
+proc lookupSourceButton(store:Store,id,target:string,step,index:int,serial:uint64,busy:bool):Node =
+  let open=action(store):
+    if model.phase!=idle or model.panel!=Panel.reading or model.selected!=id or
+        not model.bound or not model.accepts(serial) or not externalUrl(target):return
+    for row in model.page.rows:
+      if row.id==id and step in 0..row.lookup.high and target in row.lookup[step].sources:
+        model.link=target
+        model.panel=confirmLink
+        break
+  tool(target.short(42),"lookup-source-" & $step & "-" & $index,open,busy)
+
+proc lookupNodes(m:Model,store:Store,msg:Message,detail:bool):seq[Node] =
+  if msg.lookup.len==0:return
+  for i,step in msg.lookup:
+    let label=case step.tool
+      of "search":"公开搜索"
+      of "history":"查询角色历史"
+      of "read":"读取网页"
+      of "browse":"浏览"
+      of "open":"打开浏览选项"
+      else:"后退"
+    let outcome=case step.status
+      of "ok":"取得资料"
+      of "verification":"需要验证"
+      of "manual":"需要人工处理"
+      of "empty":"无命中"
+      else:"不可用"
+    let route=if step.route=="": "" else: " · " & step.route
+    result.add text(label & route & " · " & outcome,key="lookup-" & $i,styles=bodyStyle(),variant="secondary")
+    if detail:
+      for n,url in step.sources:
+        result.add lookupSourceButton(store,msg.id,url,i,n,m.epoch,m.phase!=idle)
+  if not detail and not m.older and msg.id==m.page.rows[^1].id and msg.ticket.id!="" and msg.status=="completed":
+    result.add tool("核对人工接管…","lookup-handoff",action(store,(
+      model.selected=msg.id;model.handoffTarget=LookupTicket();model.panel=handoffPanel)),m.phase!=idle)
 
 proc readMessage(m:Model,store:Store,msg:Message):Node =
   let serial = m.epoch
@@ -421,13 +471,30 @@ proc readMessage(m:Model,store:Store,msg:Message):Node =
         items.add documentPlain(msg.reply.runeSubStr(i,3000),"reply-" & $i,180)
     else: items.add docNode(doc,store,"reply",290)
     for n,code in doc.codes: items.add codeButton(store,code,n)
+  for node in lookupNodes(m,store,msg,true):items.add node
+  if msg.ticket.id!="" and not m.older and m.page.rows.len>0 and msg.id==m.page.rows[^1].id and msg.status=="completed":
+    items.add tool("核对人工接管…","lookup-handoff",action(store,(
+      model.handoffTarget=LookupTicket();model.panel=handoffPanel)),m.phase!=idle)
   if isDocument:
     items.add text("文档轮次不能作为引用、协作材料、记忆或就地编辑。",key="document-rules",styles=bodyStyle())
     if msg.documentSources.len == 0:
       items.add text("这条消息目前没有可回看的来源位置。",key="no-source",styles=bodyStyle())
     else:
       items.add text("本次实际入选的文档来源",key="sources",variant="secondary")
-      for i,cite in msg.documentSources: items.add documentSourceRow(store,msg,cite,i,serial)
+      const batch=24
+      let first=min(m.sourceListPage*batch,msg.documentSources.high)
+      let last=min(first+batch,msg.documentSources.len)
+      var group=""
+      for i in first..<last:
+        let cite=msg.documentSources[i]
+        if cite.id!=group:
+          items.add text(cite.name & " · " & cite.area.documentAreaLabel,key="source-group-" & $i,styles=bodyStyle())
+          group=cite.id
+        items.add documentSourceRow(store,msg,cite,i,serial)
+      if msg.documentSources.len>batch:
+        items.add row(@[tool("上一批来源","prev-sources",action(store,(dec model.sourceListPage)),first==0),
+          tool("下一批来源","next-sources",action(store,(inc model.sourceListPage)),last==msg.documentSources.len)],
+          key="source-pages",styles=line)
   if msg.reminder!="":
     items.add tool("查看提醒计划","reminder",action(store,model.openReminder(msg)))
   if msg.reminder=="" and not m.older and msg.id == m.page.rows[^1].id:
@@ -495,7 +562,8 @@ proc starter(store:Store,value:string,off:bool):Node =
 
 proc timeline(m:Model,store:Store,height:float64):Node =
   var rows:seq[Node]
-  let role=m.roles.label(m.scope.bot)
+  let author=m.chatRole
+  let role=author.label
   let width=columns(m.width).reading
   for i,msg in m.page.rows:
     let id=if validId(msg.id):msg.id else:"legacy:" & $i
@@ -530,14 +598,16 @@ proc timeline(m:Model,store:Store,height:float64):Node =
         key="quote-row",styles=style({"width":"full","justify":"end"}))
     turn.add row(@[outgoing],key="me",styles=style({"width":"full","justify":"end"}))
     if msg.reply!="":
-      let replyBlock=column(@[
-        text(role.short(14) & " · 回复",key="reply-label",variant="secondary",
-          styles=style({"width":"full","height":"20"})),
-        answerBody(msg,store,width)],key="reply-block",variant="secondary",
-        styles=style({"width":"full","gap":"8","px":"14","py":"10"}))
+      let replyBlock=formCard(@[
+        row(@[portrait(author,"reply-avatar",20),
+          text(role.short(14),key="reply-label",variant="secondary",singleLine=true)],
+          key="reply-author",styles=style({"width":"full","gap":"7","align":"center","height":"22"})),
+        answerBody(msg,store,width)],"reply-block",
+        style({"width":"full","gap":"7","px":"12","py":"9"}))
       turn.add column(@[replyBlock,messageActions(m,store,msg)],key="response",
         styles=style({"width":"full","gap":"6"}))
     else:turn.add messageActions(m,store,msg)
+    for node in lookupNodes(m,store,msg,false):turn.add node
     rows.add core.ui(NodeKind.row,key=id,attributes=style({"ui_role":"galleryMessage","ui_message_id":id}),
       styles=style({"width":"full"}),children= @[column(turn,key="turn",
         styles=style({"width":"full","gap":"12","py":"9","px": $turnInset}))])
@@ -592,16 +662,17 @@ proc conversation(m:Model,store:Store):Node =
   let small=g.reading<550
   var head:seq[Node]
   if m.compact:head.add menuButton(store,m.navigationLocked)
-  else:head.add column(@[],key="gutter",styles=style({"width":"12"}))
-  head.add titleText(m.roles.label(m.scope.bot).short(if small:5 else:14),"title",small)
-  if not small:
-    let title=if m.scope.session!="default":" ·  " & m.sessions.label(m.scope.session) else:""
-    head.add text(title,key="session-label",styles=fillWidth,variant="secondary",singleLine=true)
+  let title=if m.scope.session=="default":"默认会话" else:m.sessions.label(m.scope.session)
+  if not small:head.add portrait(m.chatRole,"header-avatar")
+  head.add column(@[titleText(m.roles.label(m.scope.bot),"title"),
+    text(title,key="session-label",variant="secondary",singleLine=true,
+      styles=style({"width":"full","height":"18"}))],key="chat-title",styles=fillWidth)
   let find=action(store):
     if model.phase!=idle or model.navigationLocked:return
     model.query=""
     model.hits= @[]
     model.partial=false
+    model.historySearch=HistorySearch(bot:model.scope.bot)
     model.searchRange=thisChat
     model.panel=search
     model.note=""
@@ -619,21 +690,26 @@ proc conversation(m:Model,store:Store):Node =
     "px":(if small:"10" else:"18"),"align":"center"}))
   let disable=not m.ready or m.older or m.phase==posting or m.checkFrom==posting
   let editor=ui.textarea(m.draft,key="composer-" & $m.scope.bot.len & "-" & m.scope.bot & m.scope.session,
-    placeholder="写下消息",height=64,disabled=disable,resetToken=m.reset,
+    placeholder="输入消息",height=64,disabled=disable,resetToken=m.reset,
     onChange=action(store,(model.draft=e.value;if e.value=="":model.asChat=false)))
   var hint=m.status
   if m.phase==streaming:hint="正在回复 · Esc 停止"
   if m.reminderIntent and not busy and not m.older:hint="保存草案 · 核对后生效"
-  if hint=="":hint=if m.running:"正在恢复回复…" elif m.draft=="":"写下消息…" elif small:"Enter 发送" else:"Enter 发送 · Shift+Enter 换行"
+  if hint=="":
+    if m.running:hint="正在恢复回复…"
+    elif not small:hint="Enter 发送 · Shift+Enter 换行"
   let send=if m.phase==streaming or (m.running and m.phase in {idle,recovering}):
       iconKey("停止","stop",ButtonIcon.close,action(store,model.stopReply()),false,UiVariant.destructive)
     else:
-      iconKey((if m.reminderIntent:"提醒草案" else:"发送"),"send",
-        (if m.reminderIntent:ButtonIcon.bell else:ButtonIcon.upload),action(store,model.sendMessage()),
-        (not m.canSend and not (m.reminderIntent and not busy and not disable and not m.running)) or m.draft.len==0,UiVariant.default)
+      let label=if m.reminderIntent:"提醒草案" else:"发送"
+      let glyph=if m.reminderIntent:ButtonIcon.bell else:ButtonIcon.upload
+      let off=(not m.canSend and not (m.reminderIntent and not busy and not disable and not m.running)) or m.draft.len==0
+      let submit=action(store,model.sendMessage())
+      if small:iconKey(label,"send",glyph,submit,off,UiVariant.default)
+      else:gallery.button(label,submit,"send",size=UiSize.sm,icon=glyph,disabled=off)
   # Preserve the command names for tooltips and assistive technology when
   # the bar is too narrow to fit four captions plus the primary action.
-  let icons=g.reading<380
+  let icons=g.reading<370
   proc composerTool(label,key:string,glyph:ButtonIcon,cmd:Callback,off:bool):Node =
     if icons:iconKey(label,key,glyph,cmd,off)
     else:chip(label,key,glyph,cmd,off)
@@ -653,11 +729,11 @@ proc conversation(m:Model,store:Store):Node =
   if m.material.name!="":
     strip.add chip(m.material.name.short(16),"bound",ButtonIcon.file,route(store,attachment),busy)
   # Reserve room for the tools before adding a one-line keyboard hint.
-  let verbose=g.reading<600 or hint.runeLen>30 or m.older or m.material.name!="" or m.quote!=""
+  let verbose=hint!="" and (g.reading<710 or hint.runeLen>30 or m.older or m.material.name!="" or m.quote!="")
   if verbose:
     strip.add text(if m.older:"正在查看历史" else:hint,key="status",styles=fillWidth,variant="secondary")
   actions.add column(@[],key="spacer",styles=fillWidth)
-  if not verbose:
+  if not verbose and hint!="":
     actions.add text(hint,key="status",singleLine=true,variant="secondary")
   actions.add send
   let bar=row(actions,key="actions",styles=style({"width":"full","gap":(if small:"2" else:"6"),"align":"center"}))
@@ -668,12 +744,15 @@ proc conversation(m:Model,store:Store):Node =
       chip("取消引用","quote-cancel",ButtonIcon.close,action(store,(model.quote="")),busy)],
       key="quote-row",styles=line)
   parts.add editor
+  if m.autoLookup:
+    parts.add tool("关闭本条联网查询","lookup-off",action(store,model.toggleLookup()),busy)
+    parts.add text("仅本条普通提问。可能检索公开网页或角色历史，并产生费用。请勿输入私密资料。",
+      key="lookup-note",styles=bodyStyle(),variant="secondary")
   if strip.len>0:parts.add row(strip,key="strip",styles=line)
   parts.add bar
-  let composer=column(parts,key="composer",variant="secondary",
-    styles=style({"width":"full","gap":"2","px":"12","py":"0"}))
-  let lane=column(@[timeline(m,store,m.space(178+(if strip.len>0:32 else:0)+(if m.quote!="":20 else:0))),composer],
-    key="lane",styles=style({"width": $g.reading,"gap":"8"}))
+  let composer=column(parts,key="composer",styles=style({"width":"full","gap":"6"}))
+  let lane=column(@[timeline(m,store,m.space(178+(if m.autoLookup:78 else:0)+(if strip.len>0:32 else:0)+(if m.quote!="":32 else:0))),composer],
+    key="lane",styles=style({"width": $g.reading,"gap":"7"}))
   column(@[header,divider("header-rule"),lane],key="chat",variant="primary",
     styles=style({"width":"0","flex_grow":"1","align":"center","height": $(m.room-3)}))
 
@@ -702,8 +781,8 @@ let Desktop = defineComponent[int, Store]("Desktop",
   proc(ctx:ComponentContext,p:int,store:Store):UiDescription =
     let m = ctx.value(store)
     last = m
-    abuAppearance(cint(m.dark))
     when defined(windows):abuPaper(if m.dark:darkPaper else:lightPaper)
+    else:abuAppearance(cint(m.dark))
     abuWatch(cint(m.alerts.enabled))
     abuScreen(cint(m.phase==idle and m.panel==servicesPanel and m.desk.view==webStatus and
       m.desk.form==overview and m.desk.image!="" and m.desk.control!=""))
@@ -739,10 +818,10 @@ proc main(): int =
   when not defined(windows):
     defer: abuChatWatch(0)
   let title="布灵 · Abu " & version & (if ownsProfile:"" else:" · 独立窗口")
-  let app = componentApplication(component(Desktop,0),title,1120,740)
-    .withNativeTheme(neutralLight).withMotionPolicy(MotionPolicy.full)
-  # Do not accept Leaf diagnostic switches: login fields must not be dumped.
-  result = run(app, @[])
+  let application = app(Desktop,0,title=title,width=1120,height=740)
+    .withNativeTheme(shadcnLight).withMotionPolicy(MotionPolicy.full)
+  # Chat and login fields are private; accept no Leaf diagnostics switches.
+  result = run(application, @[])
   if last.remember and last.phase != restoring: discard save(last)
 
 when isMainModule: quit main()

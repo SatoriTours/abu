@@ -81,9 +81,8 @@ internal suspend fun stageChatDocument(context: Context, uri: Uri): StagedChatDo
         throw ChatException("文件名不合法，请重命名后重新选择", "invalid_document_name")
     }
     when (name.substringAfterLast('.', "").lowercase()) {
-        "txt", "md", "markdown", "csv", "docx" -> Unit
-        "pdf" -> throw ChatException("不支持导入整本 PDF；可返回旧附件入口选单页发送", "pdf_extraction_unavailable")
-        else -> throw ChatException("只支持 TXT、Markdown、CSV 和 DOCX，未上传", "unsupported_document_format")
+        "txt", "md", "markdown", "csv", "docx", "pdf" -> Unit
+        else -> throw ChatException("只支持 TXT、Markdown、CSV、DOCX 和 PDF，未上传", "unsupported_document_format")
     }
     if (size != null && size > MAX_DOCUMENT_UPLOAD_BYTES) {
         throw ChatException("文件超过 4 MiB 上限，未上传", "document_limit")

@@ -67,6 +67,7 @@ internal fun TasksScreen(
     onSelectBot: (String?) -> Unit,
     onLoadOlder: () -> Unit,
     onSubmit: (String) -> Unit,
+    onVerifyPending: () -> Unit = {},
     onRerun: (TaskKey) -> Unit,
     onCancel: (TaskKey) -> Unit,
     onSubmitPlan: (onCreated: () -> Unit) -> Unit,
@@ -82,7 +83,7 @@ internal fun TasksScreen(
 ) {
     LifecycleEventEffect(Lifecycle.Event.ON_RESUME) { onRefresh() }
     val context = LocalContext.current
-    var confirmAbandon by remember { mutableStateOf(false) }
+    var confirmAbandon by remember(state.pending?.id) { mutableStateOf(false) }
     var createPlanOpen by remember { mutableStateOf(false) }
     var pendingDeletePlan by remember { mutableStateOf<TaskPlan?>(null) }
     val pending = state.pending
@@ -372,6 +373,7 @@ internal fun TasksScreen(
                             TasksState.Operation.REFRESH -> "正在读取任务…"
                             TasksState.Operation.LOAD_OLDER -> "正在加载更早任务…"
                             TasksState.Operation.SUBMIT -> "正在提交任务…"
+                            TasksState.Operation.VERIFY -> "正在核对原任务…"
                             TasksState.Operation.CANCEL -> "正在请求取消…"
                         },
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -381,6 +383,12 @@ internal fun TasksScreen(
             }
             state.error?.let { message -> item { TaskNotice(message, isError = true) } }
             if (state.modelConfigured == false) item { TaskNotice("后台未配置模型。仍可查看任务记录。") }
+            if (state.hasOtherUnscopedPending) item {
+                TaskNotice("另一个角色有待确认的任务。请选择原角色核对后再提交。")
+            }
+            if (state.pendingStorageUnavailable) item {
+                TaskNotice("本机待确认记录不可读写。请重新打开任务页后核对。", isError = true)
+            }
             if (state.storageAvailable == false) item { TaskNotice("任务存储不可写。仍可查看上次确认的记录。") }
 
             item {
@@ -406,16 +414,19 @@ internal fun TasksScreen(
                     )
                     if (pending != null && state.operation != TasksState.Operation.SUBMIT) {
                         Text(
-                            "尚未确认提交。重试会使用同一任务编号和原文，不会另建任务。",
+                            "尚未确认提交。可以按原编号查证或手动重试原文。",
                             style = MaterialTheme.typography.bodyMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                     }
                     val target = pending?.botId ?: selected
                     Button(onClick = { target?.let(onSubmit) }, enabled = target?.let(state::canSubmitFor) == true) {
-                        Text(if (pending == null) "创建任务" else "重试提交")
+                        Text(if (pending == null) "创建任务" else "重试原任务")
                     }
                     if (pending != null) {
+                        TextButton(onClick = onVerifyPending, enabled = !state.busy) {
+                            Text(if (state.operation == TasksState.Operation.VERIFY) "正在查证…" else "查证原任务")
+                        }
                         TextButton(onClick = { confirmAbandon = true }, enabled = !state.busy) {
                             Text("放弃未确认提交")
                         }

@@ -921,6 +921,10 @@ class MiniAppOfflineSyncTest {
                 ui.open(app, offline = true)
                 ui.saveOfflineDraft(ui.page!!.page, parseGeneratedDocument("""{"title":"A离线改法","step":2}"""))
 
+                val localDraft = assertNotNull(ui.page?.offlineDraft)
+                assertEquals("A离线改法", localDraft.document.getValue("title").jsonPrimitive.content)
+                assertTrue(putPayloads.isEmpty())
+
                 // B updates to rev 2; A refreshes -> initial 3-way conflict.
                 offline = false
                 genRev = 2L
@@ -929,6 +933,9 @@ class MiniAppOfflineSyncTest {
                 assertTrue(ui.page!!.canResolveConflict)
                 assertEquals(1L, ui.page!!.conflictBaseSnapshot?.revision)
                 assertEquals("原始计划v1", ui.page!!.conflictBaseSnapshot?.document?.get("title")?.jsonPrimitive?.content)
+
+                assertEquals(localDraft.document, ui.page?.conflictCandidateDocument)
+                assertTrue(putPayloads.isEmpty())
 
                 // B updates AGAIN to rev 3 before A submits merged M1 against rev 2 -> real 409!
                 genRev = 3L

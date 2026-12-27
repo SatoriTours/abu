@@ -53,6 +53,7 @@ internal fun SettingsScreen(
     connections: List<SavedConnection> = emptyList(),
     activeConnectionKey: String? = null,
     onOpenConnections: () -> Unit = {},
+    onOpenUpdates: (() -> Unit)? = null,
     onCheckHealth: () -> Unit,
     onLogout: () -> Unit,
     onApplyDevToken: () -> Unit,
@@ -128,6 +129,9 @@ internal fun SettingsScreen(
                 },
                 onClick = { page = SettingsPage.EXTERNAL },
             )
+            onOpenUpdates?.let {
+                SettingsEntryRow("应用更新", "版本、渠道与检查设置", it)
+            }
             SettingsEntryRow(
                 title = "其他",
                 subtitle = "版本与本机数据说明",
@@ -198,7 +202,7 @@ private fun SettingsEntryRow(title: String, subtitle: String, onClick: () -> Uni
 }
 
 @Composable
-private fun SettingsPageHeader(title: String, backLabel: String = "返回", onBack: () -> Unit) {
+internal fun SettingsPageHeader(title: String, backLabel: String = "返回", onBack: () -> Unit) {
     Row(
         Modifier.fillMaxWidth().padding(start = 8.dp, end = 16.dp, top = 8.dp, bottom = 4.dp),
         verticalAlignment = Alignment.CenterVertically,
