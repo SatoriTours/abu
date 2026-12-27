@@ -64,6 +64,7 @@ jobs:
           name: abu-backend-linux-amd64
           path: ${{ runner.temp }}/abu-backend
           if-no-files-found: error
+          overwrite: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && github.run_attempt > 1 }}
           retention-days: 14
 
       - name: 打包静态服务端（保留执行位）
@@ -76,6 +77,7 @@ jobs:
           name: ${{ steps.package.outputs.name }}
           path: ${{ runner.temp }}/server-download
           if-no-files-found: error
+          overwrite: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && github.run_attempt > 1 }}
           retention-days: 14
 
   test-and-package:
@@ -142,6 +144,7 @@ jobs:
           name: abu-debug-apk
           path: android/app/build/outputs/apk/debug/app-debug.apk
           if-no-files-found: error
+          overwrite: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && github.run_attempt > 1 }}
           retention-days: 14
 
       - name: 上传 Android 下载包与校验和
@@ -151,4 +154,5 @@ jobs:
           name: ${{ steps.package.outputs.name }}
           path: ${{ runner.temp }}/android-download
           if-no-files-found: error
+          overwrite: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && github.run_attempt > 1 }}
           retention-days: 14

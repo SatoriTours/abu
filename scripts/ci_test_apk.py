@@ -1,9 +1,4 @@
-"""main push 的测试渠道：把同一 CI 的 Debug APK 与 Go 服务端归档一起投到固定公共预发行。
-
-文件名只带构建号与尝试次数：Abu-Android-Test-b<run>-r<attempt>.apk 与
-Abu-Server-Linux-x86_64-Test-b<run>-r<attempt>.tar.gz；长 SHA、run id 与更新摘要写在说明里。
-不签名、不建渠道、不移动已有 Tag、不碰正式发行和 commit-build。
-"""
+"""将同一 main push CI run 的三端测试包发布为独立预发行。"""
 
 import argparse
 import gzip
@@ -11,7 +6,6 @@ import io
 import json
 from pathlib import Path
 import re
-import shutil
 import subprocess
 import sys
 import tarfile
@@ -20,8 +14,7 @@ import zipfile
 import ci_release
 
 DEFAULT_REPOSITORY = ci_release.DEFAULT_REPOSITORY
-TEST_RELEASE_TAG = "android-test"
-TEST_RELEASE_TITLE = "Abu 测试版"
+LEGACY_TEST_TAG = "android-test"
 DEBUG_PACKAGE = "local.abu.debug"
 DEBUG_APK = "app-debug.apk"
 MIN_APK_BYTES = 1 << 20
@@ -31,16 +24,7 @@ BACKEND_BINARY = "abu-linux-amd64"
 BACKEND_SUMS = "SHA256SUMS"
 TICK = chr(96)
 COMMIT_SHA = re.compile(r"^[0-9a-f]{40}$")
-APK_ASSET = re.compile(r"^Abu-Android-Test-b([1-9][0-9]*)-r([1-9][0-9]*)\.apk$")
-SERVER_ASSET = re.compile(
-    r"^Abu-Server-Linux-x86_64-Test-b([1-9][0-9]*)-r([1-9][0-9]*)\.tar\.gz$"
-)
-LEGACY_APK_ASSET = re.compile(
-    r"^Abu-test-debug-run([1-9][0-9]*)-a([1-9][0-9]*)-[0-9a-f]{12}\.apk$"
-)
-LEGACY_SERVER_ASSET = re.compile(
-    r"^Abu-test-backend-linux-amd64-run([1-9][0-9]*)-a([1-9][0-9]*)-[0-9a-f]{12}\.tar\.gz$"
-)
+TEST_TAG = re.compile(r"test-b([1-9][0-9]*)-r([1-9][0-9]*)")
 SOURCE_LINE = re.compile(r"^-?[ ]*源码提交：" + TICK + r"([0-9a-f]{40})" + TICK)
 SUMMARY_COMMIT_LIMIT = 5
 SUMMARY_TITLE_LIMIT = 120
@@ -142,51 +126,80 @@ def build_backend_archive(folder, output_dir, build, attempt):
     return target, ci_release.sha256_file(target)
 
 
-def main_head(repository):
-    result = ci_release.run_quiet("gh", "api", "repos/" + repository + "/commits/main")
-    if result.returncode != 0:
-        raise RuntimeError("读取 main HEAD 失败：" + result.stderr.strip())
-    return json.loads(result.stdout)["sha"]
+def validate_windows(folder, commit_sha):
+    folder = Path(folder)
+    candidates = list(folder.iterdir()) if folder.is_dir() else []
+    windows_name = re.compile(
+        r"Abu-Desktop-v[0-9]+\.[0-9]+\.[0-9]+-Windows-x64-" + commit_sha[:12] + r"\.zip"
+    )
+    matches = [path for path in candidates if windows_name.fullmatch(path.name) and path.is_file()]
+    if len(matches) != 1 or len(candidates) != 2:
+        raise ValueError("Windows 工件必须恰好包含本提交的内层 ZIP 与 .sha256")
+    archive, = matches
+    sums = folder / (archive.name + ".sha256")
+    digest = ci_release.sha256_file(archive)
+    if not sums.is_file() or sums.read_bytes() != f"{digest}  {archive.name}\n".encode("ascii"):
+        raise ValueError("Windows ZIP 的 SHA-256 与同名校验文件不一致")
+    with zipfile.ZipFile(archive) as package:
+        names = package.namelist()
+        if any(names.count(name) != 1 for name in ("abu.exe", "abu-setup.exe", "platform")):
+            raise ValueError("Windows ZIP 缺少 Windows x64 安装包内容")
+        platform = b"windows-amd64\n"
+        with package.open("platform") as marker:
+            if marker.read(len(platform) + 1) != platform:
+                raise ValueError("Windows ZIP 缺少 Windows x64 安装包内容")
+    return archive, digest
 
 
-def find_release(repository, tag=TEST_RELEASE_TAG):
-    """先走 Tag 路由（只返回已发布发行），再翻列表，兼容可见的草稿。"""
-    release = ci_release.release_by_tag(repository, tag)
-    if release is not None:
-        return release
-    for candidate in ci_release.gh_api_pages(
-        "repos/" + repository + "/releases?per_page=100", "读取 Release 列表失败"
-    ):
-        if candidate.get("tag_name") == tag:
-            return candidate
-    return None
+def tag_ref(repository, tag):
+    result = ci_release.run_quiet("gh", "api", f"repos/{repository}/git/ref/tags/{tag}")
+    if result.returncode == 0:
+        return json.loads(result.stdout)["object"]
+    if "HTTP 404" in result.stderr or "Not Found" in result.stderr:
+        return None
+    raise RuntimeError("读取 Tag ref 失败：" + result.stderr.strip())
 
 
-def tag_ref_commit(repository, tag=TEST_RELEASE_TAG):
-    """返回 Tag 指向的提交；没有 Tag 返回 None。只读，绝不动 ref。"""
-    result = ci_release.run_quiet("gh", "api", "repos/" + repository + "/git/ref/tags/" + tag)
-    if result.returncode != 0:
-        if "HTTP 404" in result.stderr or "Not Found" in result.stderr:
-            return None
-        raise RuntimeError("读取 Tag ref 失败：" + result.stderr.strip())
-    target = json.loads(result.stdout).get("object") or {}
-    if target.get("type") != "tag":
-        return target.get("sha")
-    nested = ci_release.run_quiet("gh", "api", "repos/" + repository + "/git/tags/" + str(target.get("sha")))
-    if nested.returncode != 0:
-        raise RuntimeError("解析 annotated Tag 失败：" + nested.stderr.strip())
-    return (json.loads(nested.stdout).get("object") or {}).get("sha")
+def verify_tag(repository, tag, commit_sha):
+    ref = tag_ref(repository, tag)
+    if ref is None or ref.get("type") != "commit" or ref.get("sha") != commit_sha:
+        raise ValueError(f"{tag} 必须是指向 {commit_sha} 的轻量 Tag，拒绝修改已有 ref")
 
 
-def download_link(repository, name, label):
-    url = "https://github.com/" + repository + "/releases/download/" + TEST_RELEASE_TAG + "/" + name
-    return "[" + label + "](" + url + ")"
+def releases(repository):
+    return ci_release.gh_api_pages(f"repos/{repository}/releases?per_page=100", "读取 Release 列表失败")
 
 
-def release_links(repository, apk_name, server_name):
+def release_from_list(candidates, tag):
+    matches = [release for release in candidates if release.get("tag_name") == tag]
+    if len(matches) > 1:
+        raise ValueError(f"发现多个 {tag} 发行，拒绝继续")
+    return matches[0] if matches else None
+
+
+def previous_release(history, build, attempt):
+    candidates = []
+    legacy = None
+    for release in history:
+        if release.get("draft") is not False or release.get("prerelease") is not True:
+            continue
+        tag = release.get("tag_name", "")
+        if tag == LEGACY_TEST_TAG:
+            legacy = release
+        match = TEST_TAG.fullmatch(tag)
+        if match:
+            key = tuple(map(int, match.groups()))
+            if key < (build, attempt):
+                candidates.append((key, release))
+    return max(candidates, key=lambda item: item[0])[1] if candidates else legacy
+
+
+def release_links(repository, tag, names):
+    labels = ("Windows 桌面安装包（x64）", "Android 测试包（手机/平板 · Debug 签名）",
+              "Go 服务端（Linux x86-64 · mini 用）")
     return [
-        download_link(repository, apk_name, "Android 测试包（手机/平板 · Debug 签名）"),
-        download_link(repository, server_name, "Go 服务端（Linux x86-64 · mini 用）"),
+        f"[{label}](https://github.com/{repository}/releases/download/{tag}/{name})"
+        for label, name in zip(labels, names)
     ]
 
 
@@ -222,6 +235,8 @@ def classify_path(name):
         return "docs"
     if name.startswith(".github/") or name.startswith("scripts/"):
         return "build"
+    if name.startswith("desktop/"):
+        return "desktop"
     if name.startswith("backend/"):
         return "tests" if name.endswith("_test.go") else "backend"
     if name.startswith("android/"):
@@ -248,7 +263,7 @@ def changed_groups(files):
     """按实际路径归类改动；改名同时看 previous_filename；files 为 None 表示清单不可用。"""
     if files is None:
         return None
-    groups = {"android": False, "backend": False, "build": False, "docs": False, "other": False}
+    groups = dict.fromkeys(("desktop", "android", "backend", "build", "docs", "other"), False)
     for item in files:
         if not isinstance(item, dict):
             continue
@@ -302,6 +317,8 @@ def build_summary(repository, previous_sha, commit_sha, first_publish):
         if truncated:
             lines.append("- 改动文件较多，这里只做概览；完整差异见[完整比较](" + compare_url + ")。")
         areas = []
+        if groups["desktop"]:
+            areas.append("桌面应用（" + code("desktop/") + "）")
         if groups["android"]:
             areas.append("Android 应用（" + code("android/") + "）")
         if groups["backend"]:
@@ -314,7 +331,8 @@ def build_summary(repository, previous_sha, commit_sha, first_publish):
             areas.append("其他文件")
         if areas:
             lines.append("- 本次改动范围：" + "、".join(areas) + "。")
-        if not groups["android"] and not groups["backend"] and not truncated:
+        app_changes = any(groups[area] for area in ("desktop", "android", "backend"))
+        if not app_changes and not truncated:
             detail = []
             if groups["build"]:
                 detail.append("构建/测试")
@@ -323,9 +341,9 @@ def build_summary(repository, previous_sha, commit_sha, first_publish):
             if groups["other"]:
                 detail.append("其他文件")
             suffix = "（" + "、".join(detail) + "）" if detail else ""
-            lines.append("- 本次未改 Android 应用与 Go 服务端的功能代码" + suffix + "。")
-        elif not groups["android"] and not groups["backend"] and truncated:
-            lines.append("- 已知改动里没有 Android 应用或 Go 服务端，但清单被截断，请以完整比较为准。")
+            lines.append("- 本次未改桌面应用、Android 应用与 Go 服务端的功能代码" + suffix + "。")
+        elif not app_changes and truncated:
+            lines.append("- 已知改动里没有桌面应用、Android 应用或 Go 服务端，但清单被截断，请以完整比较为准。")
 
     commits = payload.get("commits")
     if isinstance(commits, list):
@@ -347,229 +365,171 @@ def build_summary(repository, previous_sha, commit_sha, first_publish):
     return lines
 
 
-def render_notes(repository, run_id, attempt, build, commit_sha, apk_name, server_name, summary):
-    run_url = "https://github.com/" + repository + "/actions/runs/" + str(run_id)
-    commit_url = "https://github.com/" + repository + "/commit/" + commit_sha
-    lines = release_links(repository, apk_name, server_name)
-    lines += [
-        "",
-        "## 本次更新",
-    ]
-    lines += summary or ["- 没有可展示的变更摘要。"]
-    lines += [
-        "",
-        "## 文件说明",
-        "- " + code(apk_name) + "：安装到 Android 手机/平板。这是 Debug 签名的测试包（包名 "
-        + code(DEBUG_PACKAGE) + "），与正式版签名不同，不能直接覆盖正式版安装，也不提供应用内更新。",
-        "- " + code(server_name) + "：Go 服务端归档，内含 "
-        + code(BACKEND_BINARY) + " 与 " + code(BACKEND_SUMS) + "；解包后先 "
-        + code("sha256sum -c " + BACKEND_SUMS) + "，再 " + code("chmod +x " + BACKEND_BINARY) + " 运行。",
-        "- 归档只有二进制与校验清单，不含配置、数据或凭据，也不会自动部署到 linux / mini。",
-        "- 页面上的“Source code (zip/tar.gz)”由 GitHub 自动生成，是源码快照，不是安装包；"
-        "固定 Tag " + code(TEST_RELEASE_TAG) + " 指向首次创建时的提交，不等于本页最新构建，"
-        "最新构建以下方“构建记录”为准。",
-        "",
-        "## 构建记录",
-        "- 构建号：" + code("b" + str(build)) + "（第 " + str(attempt) + " 次尝试），GitHub Actions run ["
-        + str(run_id) + "](" + run_url + ")",
-        "- 源码提交：" + code(commit_sha) + "（main） · [查看提交](" + commit_url + ")",
-    ]
-    return "\n".join(lines) + "\n"
+def verify_release(release, tag, title, links, record, windows_note):
+    body = (release.get("body") or "").splitlines()
+    if (release.get("tag_name") != tag or release.get("name") != title
+            or release.get("prerelease") is not True or type(release.get("draft")) is not bool
+            or type(release.get("id")) is not int or release["id"] < 1
+            or body[:len(links)] != links or body[-len(record):] != record
+            or windows_note not in body):
+        raise ValueError(f"{tag} 的发行状态或构建身份不符，拒绝修改")
 
 
-def write_notes(folder, repository, run_id, attempt, build, commit_sha, apk_name, server_name, summary):
-    path = Path(folder) / "notes-test-apk.md"
-    path.write_text(
-        render_notes(repository, run_id, attempt, build, commit_sha, apk_name, server_name, summary),
-        encoding="utf-8",
-    )
-    return path
-
-
-def run_key(name):
-    """返回 (kind, key)；两类新旧命名共用，其他命名返回 None。"""
-    for pattern, kind in (
-        (APK_ASSET, "apk"),
-        (SERVER_ASSET, "server"),
-        (LEGACY_APK_ASSET, "legacy-apk"),
-        (LEGACY_SERVER_ASSET, "legacy-server"),
-    ):
-        match = pattern.fullmatch(name or "")
-        if match is not None:
-            return kind, (int(match.group(1)), int(match.group(2)))
-    return None
-
-
-def verify_public_entry(repository, expected_release_id, expected_links, expected_assets):
-    """删旧资产前按线上契约复核公开入口，并返回这次已核对的资产列表。
-
-    expected_links 是说明顶部按顺序的链接行；expected_assets 是 (name, size, digest)。
-    """
-    release = ci_release.release_by_tag(repository, TEST_RELEASE_TAG)
-    if release is None:
-        raise RuntimeError("公开的 " + TEST_RELEASE_TAG + " 预发行读不到，暂不清理旧包")
-    if str(release.get("id")) != str(expected_release_id):
-        raise RuntimeError("公开入口的发行 id 不是本次上传的 " + str(expected_release_id) + "，暂不清理旧包")
-    if release.get("draft") is not False or release.get("prerelease") is not True:
-        raise RuntimeError("公开入口的 draft/prerelease 字段缺失或不符，暂不清理旧包")
-    lines = (release.get("body") or "").splitlines()
-    if lines[: len(expected_links)] != expected_links:
-        raise RuntimeError("说明顶部不是本次两件资产的下载链接，暂不清理旧包")
-    assets = ci_release.release_assets(repository, release["id"])
-    for name, size, digest in expected_assets:
-        matches = [asset for asset in assets if asset.get("name") == name]
-        if len(matches) != 1:
-            raise RuntimeError("同名资产 " + name + " 出现 " + str(len(matches)) + " 次，暂不清理旧包")
-        asset = matches[0]
-        if asset.get("state") != "uploaded":
-            raise RuntimeError("资产 " + name + " 状态是 " + str(asset.get("state")) + "，暂不清理旧包")
-        if asset.get("size") is None or int(asset["size"]) != int(size):
-            raise RuntimeError("资产 " + name + " 大小与本地不一致，暂不清理旧包")
-        if asset.get("digest") != "sha256:" + digest:
-            raise RuntimeError("资产 " + name + " 的 GitHub 摘要与本地不一致，暂不清理旧包")
-    return release, assets
-
-
-def prune_older_assets(repository, assets, run_id, attempt, build):
-    """只删严格更早、命名可识别的同类旧资产；未知与其他格式不误删。"""
-    current = {
-        "apk": (build, attempt),
-        "server": (build, attempt),
-        "legacy-apk": (run_id, attempt),
-        "legacy-server": (run_id, attempt),
-    }
-    stale = []
-    for asset in assets:
-        parsed = run_key(asset.get("name"))
-        if parsed is None:
+def missing_assets(repository, release, expected):
+    """验证整个资产列表，返回待上传名称及可清理的草稿占位 ID。"""
+    missing = set(expected)
+    starters = {}
+    ids = set()
+    for asset in ci_release.release_assets(repository, release["id"]):
+        name = asset.get("name")
+        if name not in missing:
+            raise ValueError(f"发现额外或重复的发行资产 {name}")
+        asset_id = asset.get("id")
+        if type(asset_id) is not int or asset_id < 1 or asset_id in ids:
+            raise ValueError(f"资产 {name} 的 ID 无效或重复")
+        ids.add(asset_id)
+        missing.remove(name)
+        state, size, actual_digest = asset.get("state"), asset.get("size"), asset.get("digest")
+        if (release["draft"] is True and state == "starter" and type(size) is int and size == 0
+                and actual_digest is None):
+            starters[name] = asset_id
             continue
-        kind, key = parsed
-        if key >= current[kind]:
-            continue
-        stale.append(asset)
-    failures = []
-    for asset in stale:
-        deleted = ci_release.run_quiet(
-            "gh", "api", "-X", "DELETE",
-            "repos/" + repository + "/releases/assets/" + str(asset["id"]),
-        )
-        if deleted.returncode != 0:
-            failures.append((str(asset.get("name")), deleted.stderr.strip()))
-            continue
-        print("已删除旧测试资产 " + str(asset.get("name")))
-    if failures:
-        raise RuntimeError(
-            "清理旧测试包失败，其余旧资产保留待重试："
-            + "; ".join(name + " -> " + error for name, error in failures)
-        )
+        path, digest = expected[name]
+        if state != "uploaded" or size != path.stat().st_size or actual_digest != "sha256:" + digest:
+            raise ValueError(f"资产 {name} 的状态、大小或 SHA-256 与本地不一致")
+    return missing | starters.keys(), starters
 
 
-def publish(repository, folder, backend_folder, run_id, attempt, build, commit_sha):
-    folder = Path(folder)
-    folder.mkdir(parents=True, exist_ok=True)
+def publish(repository, folder, backend_folder, windows_folder, run_id, attempt, build, commit_sha):
     validate_arguments(run_id, attempt, build, commit_sha)
+    if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repository):
+        raise ValueError("无效的 GitHub 仓库名")
+    folder = Path(folder)
     apk = folder / DEBUG_APK
     validate_apk(apk)
-    if backend_folder is None:
-        raise ValueError("找不到后端产物目录，拒绝投递")
-    server_archive, server_digest = build_backend_archive(backend_folder, folder, build, attempt)
-
+    windows, windows_digest = validate_windows(windows_folder, commit_sha)
+    server, server_digest = build_backend_archive(backend_folder, folder, build, attempt)
     apk_name = apk_asset_name(build, attempt)
-    server_name = server_archive.name
-    apk_digest = ci_release.sha256_file(apk)
-
-    head = main_head(repository)
-    if head != commit_sha:
-        print("main 已前进到 " + head + "，本次 " + commit_sha + " 不更新测试入口。")
-        return None
-
-    release = find_release(repository)
-    if release is not None and not release.get("prerelease"):
-        raise ValueError("同名 " + TEST_RELEASE_TAG + " 不是预发行（可能是正式发行），拒绝覆盖。")
-
-    # Job 排队按就绪时间而非提交顺序；同一 SHA 的旧 run 重试也会通过 main_head。
-    # 只比较已公开的首行链接，不能用可能仅上传一半的资产列表判断。
-    body = (release or {}).get("body") or ""
-    first_asset = body.partition("\n")[0].strip().rsplit("/", 1)[-1].removesuffix(")")
-    published = run_key(first_asset)
-    if published and published[0] == "apk" and published[1] > (build, attempt):
-        print("测试入口已指向较新构建，跳过本次投递。")
-        return None
-
-    previous_sha = previous_source_sha(body)
-    summary = build_summary(repository, previous_sha, commit_sha, release is None)
-
-    if release is None:
-        existing = tag_ref_commit(repository)
-        if existing is not None and existing != commit_sha:
-            raise ValueError("已存在 " + TEST_RELEASE_TAG + " Tag 但指向其它提交，不移动已有 ref。")
-        payload = folder / apk_name
-        shutil.copyfile(apk, payload)
-        notes_path = write_notes(
-            folder, repository, run_id, attempt, build, commit_sha, apk_name, server_name, summary
-        )
-        try:
-            ci_release.run(
-                "gh", "release", "create", TEST_RELEASE_TAG, str(payload), str(server_archive),
-                "--repo", repository,
-                "--target", commit_sha,
-                "--prerelease",
-                "--latest=false",
-                "--title", TEST_RELEASE_TITLE,
-                "--notes-file", str(notes_path),
-            )
-        except subprocess.CalledProcessError as error:
-            release = find_release(repository)
-            if release is None or not release.get("prerelease"):
-                raise ValueError(
-                    "创建测试预发行失败，且本 token 看不到可恢复的同名预发行，拒绝继续：" + str(error)
-                )
-            print("创建返回错误，但发现可恢复的预发行草稿，改为补传资产。")
-        else:
-            print("已用一次调用创建测试预发行并附带两件资产：" + apk_name + " / " + server_name)
-            return {"assets": [apk_name, server_name], "commitSha": commit_sha,
-                    "runId": run_id, "attempt": attempt, "build": build}
-
-    uploaded_apk = ci_release.upload_immutable(repository, release, folder, apk_name, apk)
-    print(("已上传 " if uploaded_apk else "资产已存在且一致，未重复上传：") + apk_name)
-    uploaded_server = ci_release.upload_immutable(repository, release, folder, server_name, server_archive)
-    print(("已上传 " if uploaded_server else "资产已存在且一致，未重复上传：") + server_name)
-
-    notes_path = write_notes(
-        folder, repository, run_id, attempt, build, commit_sha, apk_name, server_name, summary
-    )
-    ci_release.run(
-        "gh", "release", "edit", TEST_RELEASE_TAG,
-        "--repo", repository,
-        "--draft=false",
-        "--prerelease",
-        "--latest=false",
-        "--title", TEST_RELEASE_TITLE,
-        "--notes-file", str(notes_path),
-    )
-
-    expected_links = release_links(repository, apk_name, server_name)
-    expected_assets = [
-        (apk_name, apk.stat().st_size, apk_digest),
-        (server_name, server_archive.stat().st_size, server_digest),
+    expected = {
+        windows.name: (windows, windows_digest),
+        apk_name: (apk, ci_release.sha256_file(apk)),
+        server.name: (server, server_digest),
+    }
+    build_label = f"b{build}-r{attempt}"
+    tag = f"test-{build_label}"
+    title = f"Abu 测试版 {build_label}"
+    repo_route = f"repos/{repository}"
+    run_url = f"https://github.com/{repository}/actions/runs/{run_id}/attempts/{attempt}"
+    commit_url = f"https://github.com/{repository}/commit/{commit_sha}"
+    links = release_links(repository, tag, expected)
+    record = [
+        "## 构建记录",
+        f"- 构建号：{code(build_label)} · [GitHub Actions run {run_id}]({run_url})",
+        f"- 源码提交：{code(commit_sha)}（main） · [查看提交]({commit_url})",
     ]
-    release, assets = verify_public_entry(
-        repository, release.get("id"), expected_links, expected_assets
-    )
-    if main_head(repository) != commit_sha:
-        print("main 已前进，保留旧测试资产，不做清理。")
-    else:
-        prune_older_assets(repository, assets, run_id, attempt, build)
-    return {"assets": [apk_name, server_name], "commitSha": commit_sha,
-            "runId": run_id, "attempt": attempt, "build": build}
+    windows_note = f"- {code(windows.name)}：Windows x64 内层安装 ZIP。SHA-256：{code(windows_digest)}。"
+
+    release = ci_release.release_by_tag(repository, tag)
+    if release is None:
+        history = releases(repository)
+        release = release_from_list(history, tag)
+    if release is None:
+        if tag_ref(repository, tag) is None:
+            # POST 只创建新 ref。并发创建或响应丢失时，以随后核对的 ref 为准。
+            created = ci_release.run_quiet(
+                "gh", "api", "-X", "POST", f"{repo_route}/git/refs",
+                "-f", f"ref=refs/tags/{tag}", "-f", f"sha={commit_sha}",
+            )
+            if created.returncode and tag_ref(repository, tag) is None:
+                raise RuntimeError("创建 Tag 失败：" + created.stderr.strip())
+        verify_tag(repository, tag, commit_sha)
+
+        previous = previous_release(history, build, attempt)
+        summary = build_summary(repository, previous_source_sha((previous or {}).get("body")),
+                                commit_sha, previous is None)
+        notes = "\n".join([
+            *links, "", "## 本次更新", *summary, "", "## 文件说明", windows_note,
+            f"- {code(apk_name)}：Android 测试包（{code(DEBUG_PACKAGE)}），使用 Debug 签名，独立于正式版安装。",
+            f"- {code(server.name)}：包含 {code(BACKEND_BINARY)} 与 {code(BACKEND_SUMS)}。"
+            f"解包后运行 {code('sha256sum -c ' + BACKEND_SUMS)} 核对。归档不含配置和数据。",
+            "- 页面上的 Source code 由 GitHub 从本次 Tag 生成。三件测试包见上方下载链接。",
+            "", *record, "",
+        ])
+        created = ci_release.run_quiet(
+            "gh", "api", "-X", "POST", f"{repo_route}/releases",
+            "-f", f"tag_name={tag}", "-f", f"target_commitish={commit_sha}",
+            "-f", f"name={title}", "-f", f"body={notes}",
+            "-F", "draft=true", "-F", "prerelease=true", "-f", "make_latest=false",
+        )
+        # 使用创建回执里的 ID，避免依赖刚创建的草稿能被 Tag 或列表立即查询到。
+        if created.returncode:
+            release = ci_release.release_by_tag(repository, tag)
+            if release is None:
+                release = release_from_list(releases(repository), tag)
+        else:
+            release = json.loads(created.stdout)
+        if release is None:
+            raise RuntimeError("创建发行草稿失败：" + created.stderr.strip())
+
+    verify_release(release, tag, title, links, record, windows_note)
+    verify_tag(repository, tag, commit_sha)
+    missing, starters = missing_assets(repository, release, expected)
+    if release["draft"]:
+        release_id = release["id"]
+        if starters:
+            # 502 可留下空占位。续传前按 ID 重读草稿，并在任何删除前核对完整清单。
+            current = json.loads(ci_release.run("gh", "api", f"{repo_route}/releases/{release_id}"))
+            verify_release(current, tag, title, links, record, windows_note)
+            if current["id"] != release_id or not current["draft"] or current.get("published_at") is not None:
+                raise ValueError(f"{tag} 已非本次未发布的草稿，拒绝清理占位")
+            verify_tag(repository, tag, commit_sha)
+            _, starters = missing_assets(repository, current, expected)
+            for asset_id in starters.values():
+                ci_release.run("gh", "api", "-X", "DELETE", f"{repo_route}/releases/assets/{asset_id}")
+            missing, starters = missing_assets(repository, current, expected)
+            if starters:
+                raise ValueError(f"{tag} 仍有上传占位，停止本次续传")
+        for name, (path, _) in expected.items():
+            if name not in missing:
+                continue
+            uploaded = ci_release.run_quiet(
+                "gh", "api", "-X", "POST",
+                f"https://uploads.github.com/{repo_route}/releases/{release_id}/assets?name={name}",
+                "-H", "Content-Type: application/octet-stream", "-H", f"Content-Length: {path.stat().st_size}",
+                "--input", str(path),
+            )
+            if uploaded.returncode:
+                pending, _ = missing_assets(repository, release, expected)
+                if name in pending:
+                    raise RuntimeError(f"上传 {name} 失败：" + uploaded.stderr.strip())
+        pending, _ = missing_assets(repository, release, expected)
+        if pending:
+            raise ValueError(f"{tag} 缺少发行资产，保留草稿")
+        verify_tag(repository, tag, commit_sha)
+        published = ci_release.run_quiet(
+            "gh", "api", "-X", "PATCH", f"{repo_route}/releases/{release_id}",
+            "-F", "draft=false", "-f", "make_latest=false",
+        )
+        public = ci_release.release_by_tag(repository, tag)
+        if public is None or public.get("id") != release_id:
+            raise RuntimeError(f"未核实 {tag} 的公开发行：" + published.stderr.strip())
+        release = public
+        verify_release(release, tag, title, links, record, windows_note)
+        verify_tag(repository, tag, commit_sha)
+        missing, _ = missing_assets(repository, release, expected)
+
+    if release["draft"] or missing:
+        raise ValueError(f"{tag} 的公开发行未包含全部三件资产")
+    print(f"已核实 {tag} → {commit_sha}：" + " / ".join(expected))
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description="把 main push 的测试 APK 与 Go 服务端投到固定预发行")
+    parser = argparse.ArgumentParser(description="发布 main push 的 Windows、Android 与 Go 测试包")
     commands = parser.add_subparsers(dest="command", required=True)
-    publish_parser = commands.add_parser("publish", help="投递本次 CI 的 APK 与后端归档")
+    publish_parser = commands.add_parser("publish", help="投递本次 CI 的三件测试包")
     publish_parser.add_argument("--folder", required=True)
     publish_parser.add_argument("--backend-folder", required=True)
+    publish_parser.add_argument("--windows-folder", required=True)
     publish_parser.add_argument("--repository", default=DEFAULT_REPOSITORY)
     publish_parser.add_argument("--run-id", required=True, type=int)
     publish_parser.add_argument("--attempt", required=True, type=int)
@@ -578,10 +538,10 @@ def main(argv=None):
     args = parser.parse_args(argv)
     try:
         publish(
-            args.repository, args.folder, args.backend_folder,
+            args.repository, args.folder, args.backend_folder, args.windows_folder,
             args.run_id, args.attempt, args.build_number, args.sha,
         )
-    except (ValueError, RuntimeError, KeyError, json.JSONDecodeError, subprocess.CalledProcessError) as error:
+    except (ValueError, RuntimeError, KeyError, OSError, zipfile.BadZipFile, subprocess.CalledProcessError) as error:
         print("测试包投递失败：" + str(error), file=sys.stderr)
         return 1
     return 0

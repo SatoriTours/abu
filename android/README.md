@@ -113,7 +113,7 @@ Lint 仍有仓库既有警告（依赖、target SDK、图标、备份规则等�
 每次分支 push（该次推送的头提交）或手动运行 [CI](../.github/workflows/ci.yml) 都执行只读构建。
 Android 与后端使用 [checks.yml](../.github/workflows/checks.yml)，桌面端并行构建。各平台下载包名称、校验和及安装说明见[每次推送的构建包](../docs/ci-builds.md)。
 原有内部 Artifact `abu-debug-apk` 和 `abu-backend-linux-amd64` 同时保留，供联合渠道复用。
-只有 main push 且 Android 与后端检查通过后才会投递 `android-test`；签名渠道还须显式开启。手动运行不投递。
+只有 main push 且 Android、Go 与桌面构建都通过后才会投递独立测试预发行。签名渠道还须显式开启，手动运行只上传 Actions 工件。
 
 1. `test-and-package`（调用只读 `checks.yml`）：后端 build/vet/race、`python3 -m unittest discover -s scripts`（发布脚本 + 工作流静态契约 +
    合成 GitHub 链路）、安卓单测、Debug/Release 构建、Lint、`python3 app/src/test/verify-ui-mode.py`（含更新安装契约）；
@@ -127,41 +127,26 @@ Android 与后端使用 [checks.yml](../.github/workflows/checks.yml)，桌面�
    发布成功后只保留当前与上一版这一对资产（只动本应用命名的文件）。正式版仍用固定的 `update.json`。
    Tag 发布复用本流程时 ref 是 Tag，这两个 job 不会执行。
 
-4. `publish-test-apk`（同样只在 push 到 refs/heads/main 且上游成功时运行）：
-   下载本次 run 的 `abu-debug-apk` 与 `abu-backend-linux-amd64` 两个 Actions 工件（同一 run），
-   分别严格校验 Debug 测试包和后端 ELF/`SHA256SUMS` 后，一起投到固定**公共预发行**
-   `android-test`（标题「Abu 测试版」，永久预发布、不占 latest）。资产名包含 run 与提交：
-   `Abu-Android-Test-b<run_number>-r<attempt>.apk`（b 是 CI 构建号，不是 App 版本号）与
-   `Abu-Server-Linux-x86_64-Test-b<run_number>-r<attempt>.tar.gz`（只含 `abu-linux-amd64` 与 `SHA256SUMS`）。**首发**用一次
-   `gh release create android-test <APK> <tar.gz> --repo … --target <本次 SHA> --prerelease --latest=false`
-   同时创建发行、附带资产并发布（GitHub 侧内部先建草稿再发布），因此不依赖“创建后重新读到草稿”——
-   Actions token 按 tag 或列表立即读取刚建的草稿可能看不到（真实 CI 曾因此失败）。
-   **已存在的预发行**只追加不可覆盖的版本化资产（同名资产内容一致才跳过），上传成功后才把说明里的
-   下载链接（顶部两条：APK 与后端归档）换成本次资产；任一件上传失败都不改说明，继续指向上一次的可用链接。
-   **只保留最新一对资产**：两件都上传成功且说明已更新之后，脚本会重读公开的 `android-test` 逐项核对：
-   公开发行 id 必须等于本次上传/编辑用的 `release.id`；`draft` 必须显式为 `false`、
-   `prerelease` 必须显式为 `true`（字段缺失也算不符）；说明**顶部两条链接**必须逐字符等于
-   `[下载最新测试 APK](https://github.com/…/releases/download/android-test/<资产名>)`（与生成说明同一来源）；
-   两件资产各自同名且唯一，且 `state=uploaded`、`size` 精确一致、`digest` 等于 `sha256:<对应本地文件 sha256>`。
-   任一字段缺失或不符、id 变了、说明仍是旧的，都保留旧包并非零退出（可幂等重跑）。
-   核对通过后才用这份已验证的资产列表（不再重查同列表）删除命名符合上述两种格式、且 run/attempt 严格早于本次的旧资产
-   （旧 APK-only 组也会被替换）；当前一对、更高并行构建、未知命名、其它 Release/Tag 一律不动。不使用 `--clobber`。
-   首次发布没有旧资产时无需清扫；本渠道的 Releases 资产与 Actions 工件是两份独立产物（工件仍各自保留），
-   清理只作用于 `android-test` 内的本渠道资产，不涉及 `commit-build` 与正式发行。
-   若能看到同名草稿（例如上次中断留下的）会补传资产并发布；创建报错且本 token 看不到可恢复的预发行时
-   明确失败，不假装成功。可下载：`gh release download android-test`。
-   下载与校验：`gh release download android-test` 会同时取到 APK 与 `*.tar.gz`；APK 直接安装；
-   后端归档 `tar -xzf` 后得到 `abu-linux-amd64` 与 `SHA256SUMS`，
-   先 `sha256sum -c SHA256SUMS` 再 `chmod +x abu-linux-amd64` 才能运行（见 `docs/backend-build.md`）。
-   说明页顶部两条即这两个文件的下载按钮；下面「本次更新」「文件说明」「构建记录」写清改动范围、每个文件用途和构建号/源码链接。
-   改动摘要把旧说明里的源提交当作上一个成功版本，与本次提交做 `gh api compare`；查不到就回退到完整比较链接，不影响发布。
-   投递前会读一次 main HEAD：只有本次提交仍是 main 时才更新入口，旧 run 重跑不会覆盖更新的测试入口；
-   若同名 `android-test` 不是预发行，或 Tag 已存在却指向别的提交，直接失败，不覆盖、不移动已有 ref。
-   该 job 不读任何签名秘密，也不看 `ABU_COMMIT_CHANNEL_ENABLED`。
+4. `publish-test-apk`：从同一 CI run 下载已检验的 Windows x64 桌面包、`abu-debug-apk` 和
+   `abu-backend-linux-amd64`。每次构建尝试使用独立的 `test-b<构建号>-r<尝试次数>` Tag，例如 `test-b19-r1`。
+   该 Tag 精确指向本次提交，预发行不占 latest。从 Releases 页面选择目标构建，或用
+   `gh release download test-b19-r1 --repo SatoriTours/abu` 下载示例构建对应的三件资产。
 
-Debug 测试包、`android-test` 公共预发行和提交构建包是三件不同的事：`android-test` 是给测试者下载的
-调试签名包（`local.abu.debug`），只来自 CI 已验证产物，不参与应用内更新；`commit-build` 是正式包名、
-正式证书的签名测试渠道（上面第 2、3 步）；正式渠道仍只在 `vX.Y.Z` Tag 上发布。
+   - `Abu-Desktop-v<版本>-Windows-x64-<短 SHA>.zip` 是原始内层 ZIP。投递核对随 Actions 工件生成的
+     `.sha256`，发行说明记录完整摘要。
+   - `Abu-Android-Test-b<构建号>-r<尝试次数>.apk` 是 Debug 签名的测试包（`local.abu.debug`）。
+   - `Abu-Server-Linux-x86_64-Test-b<构建号>-r<尝试次数>.tar.gz` 包含 `abu-linux-amd64` 与
+     `SHA256SUMS`。运行前先用 `sha256sum -c SHA256SUMS` 核对，见[后端构建包](../docs/backend-build.md)。
+
+   发行草稿通过三件资产的名称、上传状态、大小及 GitHub SHA-256 校验后才公开。相同 Tag 再次投递时，
+   仅接续身份与内容一致的草稿，或核对已经公开的同一构建。冲突时任务明确失败。部分重跑可复用同一 run 内
+   未重跑任务的工件，新的尝试使用新的 Tag。后续 push 不影响较早构建的独立发布。旧 `android-test` 及其资产继续保留。
+
+   说明中的变更摘要与此前构建号及尝试次数最接近的已公开测试版比较。没有更早的独立预发行时，可用旧
+   `android-test` 说明中的提交作为基线。比较查询失败时说明保留完整比较链接。
+
+测试预发行中的 Android APK 使用 Debug 签名，只供下载和安装。`commit-build` 使用正式包名和证书，作为应用内更新的签名测试渠道。
+正式发行由 `vX.Y.Z` Tag 触发。
 
 **当前状态与上线闸门**：设置页的“应用更新”入口还没有接线，所以签名测试渠道默认**关闭**——只有仓库变量
 `ABU_COMMIT_CHANNEL_ENABLED` 设为 `true`（且是普通 main push）时，`commit-build` /

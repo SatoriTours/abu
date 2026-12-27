@@ -58,9 +58,9 @@ class CiWorkflowTest(unittest.TestCase):
                 self.assertIn(MAIN_GUARD, job)
             if name.startswith("publish-"):
                 self.assertIn("concurrency:", job)
-                self.assertIn("queue: max", job)
             else:
                 self.assertNotIn("concurrency:", job)
+        self.assertIn("queue: max", self.jobs["publish-commit-build"])
         self.assertNotIn("cancel-in-progress: true", CI)
         self.assertNotIn("secrets: inherit", CI)
         self.assertIn("uses: ./.github/workflows/desktop.yml", self.jobs["desktop"])
@@ -139,27 +139,43 @@ class CiWorkflowTest(unittest.TestCase):
         self.assertIn("permissions:\n  contents: read", CHECKS)
         self.assertNotIn("contents: write", CHECKS)
 
-    def test_test_apk_channel_only_publishes_verified_main_pushes(self):
+    def test_test_release_only_publishes_verified_main_pushes(self):
         publish = self.jobs["publish-test-apk"]
-        self.assertIn("needs: test-and-package", publish)
+        self.assertIn("needs: [test-and-package, desktop]", publish)
         self.assertIn(MAIN_GUARD, publish)
         self.assertIn("needs.test-and-package.result == 'success'", publish)
-        self.assertIn("actions/download-artifact", publish)
-        self.assertIn("name: abu-debug-apk", publish)
-        self.assertIn("name: abu-backend-linux-amd64", publish)
-        self.assertEqual(2, publish.count("uses: actions/download-artifact"))
-        self.assertNotIn("run-id:", publish)
-        self.assertIn("test -f dist-backend/abu-linux-amd64", publish)
-        self.assertIn("test -f dist-backend/SHA256SUMS", publish)
-        self.assertIn("python3 scripts/ci_test_apk.py publish", publish)
-        self.assertIn("--backend-folder dist-backend", publish)
-        self.assertIn("--build-number", publish)
-        self.assertIn("$GITHUB_RUN_NUMBER", publish)
-        self.assertIn("--run-id", publish)
-        self.assertIn("--attempt", publish)
+        self.assertIn("needs.desktop.result == 'success'", publish)
+        self.assertIn("group: abu-publish-test-b${{ github.run_number }}-r${{ github.run_attempt }}", publish)
+        for marker in ('test "$(git rev-parse HEAD)" = "$GITHUB_SHA"',
+                       "Abu-Desktop-v%s-Windows-x64-%s", "desktop/VERSION", "${GITHUB_SHA:0:12}",
+                       "python3 scripts/ci_test_apk.py publish", "--backend-folder dist-backend",
+                       "--windows-folder dist-windows", '--build-number "$GITHUB_RUN_NUMBER"',
+                       '--run-id "$GITHUB_RUN_ID"', '--attempt "$GITHUB_RUN_ATTEMPT"',
+                       '--sha "$GITHUB_SHA"', "actions: read"):
+            self.assertIn(marker, publish)
         self.assertNotIn("secrets.", publish)
         self.assertNotIn("vars.", publish)
         self.assertIn("contents: write", publish)
+
+    def test_partial_rerun_uses_exact_names_in_the_same_run(self):
+        downloads = [step for step in self.jobs["publish-test-apk"].split("      - name: ")
+                     if "uses: actions/download-artifact" in step]
+        self.assertEqual(3, len(downloads))
+        for step, name, path in zip(downloads,
+                                    ("abu-debug-apk", "abu-backend-linux-amd64", "${{ steps.windows.outputs.name }}"),
+                                    ("dist", "dist-backend", "dist-windows")):
+            self.assertIn(f"name: {name}\n", step)
+            self.assertIn(f"path: {path}\n", step)
+            self.assertIn("github-token: ${{ github.token }}", step)
+            self.assertIn("run-id: ${{ github.run_id }}", step)
+            self.assertNotIn("pattern:", step)
+        overwrite = "overwrite: ${{ " + MAIN_GUARD.removeprefix("if: ") + " && github.run_attempt > 1 }}"
+        desktop = (ROOT / ".github/workflows/desktop.yml").read_text(encoding="utf-8")
+        for workflow in (CHECKS, desktop):
+            uploads = workflow.split("uses: actions/upload-artifact")[1:]
+            self.assertTrue(uploads)
+            for step in uploads:
+                self.assertIn(overwrite, step)
 
     def test_ci_is_push_only_and_not_a_reusable_entry(self):
         triggers = top_level(CI)["on"]

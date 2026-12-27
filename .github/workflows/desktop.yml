@@ -151,6 +151,7 @@ jobs:
           name: ${{ steps.portable.outputs.name }}
           path: ${{ runner.temp }}/portable
           if-no-files-found: error
+          overwrite: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && github.run_attempt > 1 }}
           retention-days: 14
 
       - name: 从同一 Linux 安装包组装并验证 Omarchy / Arch 原生包
@@ -168,4 +169,5 @@ jobs:
           name: Abu-Desktop-v${{ steps.arch.outputs.version }}-Omarchy-Arch-x86_64-${{ steps.arch.outputs.sha }}
           path: ${{ runner.temp }}/arch
           if-no-files-found: error
+          overwrite: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && github.run_attempt > 1 }}
           retention-days: 14

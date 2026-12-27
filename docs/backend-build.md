@@ -74,22 +74,15 @@ ABU_DATA_DIR=/path/to/data ./abu-linux-amd64 -listen 127.0.0.1:8080
   只是对应功能不可用。构建产物本身不含数据或私有配置。
 - 构建通过不等于已部署、已安装或已验收；部署与生产配置不在本文范围。
 
-## 也在测试预发行 android-test 里（与 APK 同一页）
+## 从构建对应的测试预发行下载
 
-main push 的 Android 与 Go 检查通过后，除 Actions Artifact 外，后端归档还会和 Debug APK 一起发布到固定公共预发行
-`android-test`（标题「Abu 测试版」）。两者来自**同一个 CI run**，文件名只用构建号与尝试次数：
+main push 的 Android、Go 与桌面构建通过后，CI 把 Linux x86_64 服务端归档、Android Debug APK 和 Windows x64 桌面 ZIP 一起发布为 `test-b<构建号>-r<尝试次数>` 预发行。三件文件来自同一 CI run。Tag 指向本次源码提交，完整 SHA、Actions run 与变更摘要见发行说明。
 
-- APK：`Abu-Android-Test-b<GITHUB_RUN_NUMBER>-r<attempt>.apk`
-- 后端：`Abu-Server-Linux-x86_64-Test-b<GITHUB_RUN_NUMBER>-r<attempt>.tar.gz`
-
-这里的 `b` 是 CI 构建号，不是 App 语义版本；长提交 SHA、Actions run 和改动摘要写在发行说明里。
-
-归档只用固定元数据打包含两件文件：`abu-linux-amd64` 与 `SHA256SUMS`；不含配置、源码或任何秘密，
-重试同一构件字节一致。该预发行只保留最新一对（更早的本渠道资产会在新一对验证通过后删除）；
-Actions Artifact 与 Releases 资产是两份独立产物，各自保留。
+服务端文件为 `Abu-Server-Linux-x86_64-Test-b<构建号>-r<尝试次数>.tar.gz`。归档内含 `abu-linux-amd64` 与 `SHA256SUMS`，使用固定元数据保留执行位。各构建的预发行独立保留。原有 `android-test` 可用于历史下载。
 
 ```sh
-gh release download android-test --repo SatoriTours/abu --pattern "Abu-Server-Linux-x86_64-Test-*.tar.gz"
+# 用目标构建的 Tag 替换示例。
+gh release download test-b19-r1 --repo SatoriTours/abu --pattern "Abu-Server-Linux-x86_64-Test-*.tar.gz"
 tar -xzf Abu-Server-Linux-x86_64-Test-*.tar.gz
 sha256sum -c SHA256SUMS
 chmod +x abu-linux-amd64
