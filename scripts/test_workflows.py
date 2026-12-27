@@ -11,7 +11,6 @@ CHECKS = (ROOT / ".github/workflows/checks.yml").read_text(encoding="utf-8")
 RELEASE = (ROOT / ".github/workflows/android-release.yml").read_text(encoding="utf-8")
 ACTION = (ROOT / ".github/actions/build-signed-apk/action.yml").read_text(encoding="utf-8")
 MAIN_GUARD = "if: github.event_name == 'push' && github.ref == 'refs/heads/main'"
-COMMIT_GATE = MAIN_GUARD + " && vars.ABU_COMMIT_CHANNEL_ENABLED == 'true'"
 
 
 def job_blocks(text):
@@ -60,7 +59,7 @@ class CiWorkflowTest(unittest.TestCase):
                 self.assertIn("concurrency:", job)
             else:
                 self.assertNotIn("concurrency:", job)
-        self.assertIn("queue: max", self.jobs["publish-commit-build"])
+        self.assertIn("queue: max", self.jobs["publish-test-apk"])
         self.assertNotIn("cancel-in-progress: true", CI)
         self.assertNotIn("secrets: inherit", CI)
         self.assertIn("uses: ./.github/workflows/desktop.yml", self.jobs["desktop"])
@@ -93,10 +92,10 @@ class CiWorkflowTest(unittest.TestCase):
     def test_debug_artifact_is_still_produced_on_main_push(self):
         call = self.jobs["test-and-package"]
         self.assertIn("uses: ./.github/workflows/checks.yml", call)
-        self.assertIn("upload_debug_artifact: 'true'", call)
+        self.assertIn("upload_debug_artifact: true", call)
         checks = job_blocks(CHECKS)["test-and-package"]
         self.assertIn("name: abu-debug-apk", checks)
-        self.assertIn("if: env.ABU_UPLOAD_DEBUG_APK == 'true'", checks)
+        self.assertIn("if: inputs.upload_debug_artifact", checks)
         self.assertIn("path: android/app/build/outputs/apk/debug/app-debug.apk", checks)
         self.assertIn("workflow_call", top_level(CHECKS)["on"])
         self.assertIn("upload_debug_artifact", CHECKS)
@@ -107,34 +106,19 @@ class CiWorkflowTest(unittest.TestCase):
         self.assertIn("verify-ui-mode.py", checks_job)
         self.assertIn(":app:testDebugUnitTest", checks_job)
         self.assertIn(":app:assembleDebug", checks_job)
-        self.assertIn(":app:assembleRelease", checks_job)
+        self.assertIn(":app:processReleaseManifestForPackage", checks_job)
+        self.assertIn(":app:lintDebug", checks_job)
+        self.assertNotIn(":app:assembleRelease", CHECKS + CI)
 
-    def test_commit_build_only_runs_for_main_pushes_with_the_rollout_variable(self):
-        self.assertIn(COMMIT_GATE, self.jobs["commit-build"])
-        self.assertIn(COMMIT_GATE, self.jobs["publish-commit-build"])
-        self.assertIn("needs: test-and-package", self.jobs["commit-build"])
+    def test_ci_has_one_unsigned_test_publish_job(self):
+        self.assertEqual({"test-and-package", "desktop", "publish-test-apk"}, set(self.jobs))
+        for marker in ("commit-build", "ABU_COMMIT_CHANNEL_ENABLED", "build-signed-apk", "secrets."):
+            self.assertNotIn(marker, CI)
         self.assertNotIn(MAIN_GUARD, self.jobs["test-and-package"])
-        self.assertNotIn(COMMIT_GATE, self.jobs["test-and-package"])
-
-    def test_signed_test_channel_is_off_unless_the_variable_is_true(self):
-        # 未配置仓库变量时 gate 必然为假：不会签名、也不会产生预发行。
-        self.assertEqual(2, CI.count("vars.ABU_COMMIT_CHANNEL_ENABLED"))
-        self.assertEqual(2, CI.count(COMMIT_GATE))
-        self.assertNotIn("ABU_COMMIT_CHANNEL_ENABLED", top_level(CI).get("env", ""))
-        self.assertNotIn(COMMIT_GATE, top_level(CI).get("on", ""))
-        self.assertNotIn("ABU_COMMIT_CHANNEL_ENABLED", RELEASE)
-
-    def test_normal_ci_still_tests_and_publishes_the_debug_artifact(self):
-        call = self.jobs["test-and-package"]
-        self.assertIn("uses: ./.github/workflows/checks.yml", call)
-        checks = job_blocks(CHECKS)["test-and-package"]
-        self.assertIn("name: abu-debug-apk", checks)
-        self.assertIn("path: android/app/build/outputs/apk/debug/app-debug.apk", checks)
-        self.assertNotIn(COMMIT_GATE, call)
 
     def test_only_the_publish_jobs_can_write(self):
         writers = [name for name, body in self.jobs.items() if "contents: write" in body]
-        self.assertEqual(["publish-test-apk", "publish-commit-build"], writers)
+        self.assertEqual(["publish-test-apk"], writers)
         self.assertIn("permissions:\n  contents: read", CI)
         self.assertIn("permissions:\n  contents: read", CHECKS)
         self.assertNotIn("contents: write", CHECKS)
@@ -145,7 +129,7 @@ class CiWorkflowTest(unittest.TestCase):
         self.assertIn(MAIN_GUARD, publish)
         self.assertIn("needs.test-and-package.result == 'success'", publish)
         self.assertIn("needs.desktop.result == 'success'", publish)
-        self.assertIn("group: abu-publish-test-b${{ github.run_number }}-r${{ github.run_attempt }}", publish)
+        self.assertIn("group: abu-publish-test\n", publish)
         for marker in ('test "$(git rev-parse HEAD)" = "$GITHUB_SHA"',
                        "Abu-Desktop-v%s-Windows-x64-%s", "desktop/VERSION", "${GITHUB_SHA:0:12}",
                        "python3 scripts/ci_test_apk.py publish", "--backend-folder dist-backend",
@@ -183,17 +167,6 @@ class CiWorkflowTest(unittest.TestCase):
         self.assertIn("push:", triggers)
         self.assertIn("workflow_dispatch:", triggers)
 
-    def test_commit_build_reuses_the_shared_signing_action(self):
-        build = self.jobs["commit-build"]
-        self.assertIn("uses: ./.github/actions/build-signed-apk", build)
-        self.assertIn("prepare --channel commit", build)
-        self.assertIn("publish-commit-build", CI)
-
-    def test_publish_job_uses_the_release_script_and_checks_commit(self):
-        publish = self.jobs["publish-commit-build"]
-        self.assertIn("python3 scripts/ci_release.py publish --folder dist", publish)
-        self.assertIn("EXPECTED_SHA", publish)
-
 
 class ReleaseWorkflowTest(unittest.TestCase):
     def setUp(self):
@@ -204,6 +177,10 @@ class ReleaseWorkflowTest(unittest.TestCase):
         self.assertNotIn("workflow_dispatch", RELEASE)
         self.assertIn("GITHUB_REF_TYPE", RELEASE)
         self.assertIn('!= "tag"', RELEASE)
+        self.assertIn(r"^v[0-9]+\.[0-9]+\.[0-9]+$", self.jobs["validate"])
+        self.assertIn("needs: [validate, checks]", self.jobs["build"])
+        self.assertIn("channel: stable", self.jobs["build"])
+        self.assertIn(":app:assembleRelease", ACTION)
 
     def test_validate_job_derives_version_and_checks_baseline(self):
         validate = self.jobs["validate"]
@@ -219,7 +196,7 @@ class ReleaseWorkflowTest(unittest.TestCase):
         self.assertIn("python3 scripts/ci_release.py publish --folder dist", self.jobs["publish"])
         self.assertIn("gh api", self.jobs["publish"])
         self.assertIn("uses: ./.github/workflows/checks.yml", self.jobs["checks"])
-        self.assertIn("upload_debug_artifact: 'false'", self.jobs["checks"])
+        self.assertIn("upload_debug_artifact: false", self.jobs["checks"])
 
     def test_release_gate_uses_the_read_only_checks_workflow(self):
         self.assertIn("uses: ./.github/workflows/checks.yml", self.jobs["checks"])

@@ -84,7 +84,7 @@ jobs:
     needs: validate
     uses: ./.github/workflows/checks.yml
     with:
-      upload_debug_artifact: 'false'
+      upload_debug_artifact: false
 
   build:
     name: 正式签名构建与验签

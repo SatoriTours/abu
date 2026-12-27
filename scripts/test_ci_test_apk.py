@@ -16,8 +16,9 @@ import ci_test_apk
 MAIN_SHA = "a" * 40
 OTHER_SHA = "b" * 40
 REPOSITORY = "SatoriTours/abu"
-TAG = "test-b501-r2"
+TAG = "test"
 APK_NAME = "Abu-Android-Test-b501-r2.apk"
+NEXT_BUILD = {"build": 502, "attempt": 1, "run_id": 778, "sha": OTHER_SHA}
 SCRIPT = Path(__file__).with_name("ci_test_apk.py")
 
 FAKE_GH = r'''#!/usr/bin/env python3
@@ -64,6 +65,8 @@ if "/compare/" in route:
     if os.getenv("GH_COMPARE_FAIL"):
         fail("HTTP 500: Server Error")
     output(data["compare"])
+if route.endswith("/git/ref/heads/main"):
+    output({"object": {"type": "commit", "sha": data["head"]}})
 if "/git/ref/tags/" in route:
     tag = route.rsplit("/", 1)[1]
     if tag not in refs:
@@ -71,6 +74,7 @@ if "/git/ref/tags/" in route:
     output({"object": refs[tag]})
 if route.endswith("/git/refs") and method == "POST":
     tag = fields["ref"].removeprefix("refs/tags/")
+    assert tag == "test" and releases[tag]["draft"]
     if tag in refs:
         fail("HTTP 422: Tag exists")
     refs[tag] = {"sha": fields["sha"], "type": "commit"}
@@ -78,8 +82,23 @@ if route.endswith("/git/refs") and method == "POST":
     if os.getenv("GH_LOST_TAG_RESPONSE"):
         fail("connection reset")
     output({"object": refs[tag]})
+if route.endswith("/git/refs/tags/test") and method == "PATCH":
+    assert releases["test"]["draft"]
+    assert fields["force"] is False and refs["test"]["type"] == "commit"
+    if data["compare"]["status"] != "ahead" or os.getenv("GH_REJECT_REF_UPDATE"):
+        fail("HTTP 422: not a fast-forward")
+    assert fields["sha"] == data["head"]
+    refs["test"]["sha"] = fields["sha"]
+    save()
+    if os.getenv("GH_LOST_TAG_RESPONSE"):
+        fail("connection reset")
+    output({"object": refs["test"]})
 if "/releases/tags/" in route:
+    if os.getenv("GH_PUBLIC_TAG_NOT_FOUND"):
+        fail()
     release = releases.get(route.rsplit("/", 1)[1])
+    if release and release["draft"] and release.get("published_at") and os.getenv("GH_DRAFT_PUBLICLY_VISIBLE"):
+        output(dict(release, draft=False))
     if not release or release["draft"]:
         fail()
     output(release)
@@ -89,8 +108,9 @@ if route.endswith("/releases?per_page=100") and paginate:
     output([visible[:1], visible[1:]])
 if route.endswith("/releases") and method == "POST":
     tag = fields["tag_name"]
-    if tag in releases or refs[tag]["sha"] != fields["target_commitish"]:
+    if tag in releases:
         fail("HTTP 422: Release conflict")
+    assert tag == "test" and fields["target_commitish"] == data["head"]
     assert fields["draft"] is True and fields["prerelease"] is True
     assert fields["make_latest"] == "false"
     release = dict(fields, id=len(releases) + 100)
@@ -106,20 +126,21 @@ if "/releases/assets/" in route and method == "DELETE":
     asset_id = int(route.rsplit("/", 1)[1])
     release, asset = next((rel, item) for rel in releases.values()
                           for item in assets[str(rel["id"])] if item.get("id") == asset_id)
-    assert release["draft"] and release.get("published_at") is None
-    assert asset["state"] == "starter" and asset["size"] == 0
+    assert release["tag_name"] == "test" and release["draft"]
+    if os.getenv("GH_DELETE_FAIL"):
+        fail("HTTP 500: delete failed")
     assets[str(release["id"])].remove(asset)
     save()
     sys.exit(0)
 if "/releases/" in route and method == "GET":
     release_id = int(route.rsplit("/", 1)[1])
     release = next(rel for rel in releases.values() if rel["id"] == release_id)
-    if os.getenv("GH_REFRESH_PUBLIC"):
-        release = dict(release, draft=False)
+    if os.getenv("GH_REFRESH_CHANGED"):
+        release = dict(release, body=release["body"] + "changed")
     output(release)
 if route.startswith("https://uploads.github.com/repos/SatoriTours/abu/releases/") and method == "POST":
     release_id, tail = route.split("/")[-2:]
-    assert next(rel for rel in releases.values() if rel["id"] == int(release_id))["draft"]
+    assert releases["test"]["id"] == int(release_id) and releases["test"]["draft"]
     name = tail.split("?name=", 1)[1]
     if os.getenv("GH_UPLOAD_FAIL") and name.endswith(os.environ["GH_UPLOAD_FAIL"]):
         fail("HTTP 502: Upload failed")
@@ -139,6 +160,8 @@ if route.startswith("https://uploads.github.com/repos/SatoriTours/abu/releases/"
     asset = {"id": asset_id, "name": name, "size": len(payload), "state": "uploaded",
              "digest": f"sha256:{digest}"}
     assets[release_id].append(asset)
+    if name.endswith(".tar.gz") and os.getenv("GH_NEW_HEAD"):
+        data["head"] = os.environ["GH_NEW_HEAD"]
     save()
     if os.getenv("GH_LOST_UPLOAD_RESPONSE"):
         fail("connection reset")
@@ -146,11 +169,33 @@ if route.startswith("https://uploads.github.com/repos/SatoriTours/abu/releases/"
 if "/releases/" in route and method == "PATCH":
     release_id = int(route.rsplit("/", 1)[1])
     release = next(rel for rel in releases.values() if rel["id"] == release_id)
-    assert len(assets[str(release_id)]) == 3 and release["draft"]
-    assert fields == {"draft": False, "make_latest": "false"}
+    assert release["tag_name"] == "test" and "body" in fields
+    publish = fields["draft"] is False
+    marker = fields["body"].rsplit("\n", 1)[-1]
+    planned = json.loads(marker.removeprefix("<!-- abu-ci-test-v1 ")[:-4])
+    if publish:
+        assert release["draft"] and fields["make_latest"] == "false"
+        active = planned["active"]
+        assert planned["pending"] is None and not planned["retired"]
+        assert refs["test"]["sha"] == active["sha"]
+        assert set(active["assets"]) <= {asset["name"] for asset in assets[str(release_id)]}
+        prior_marker = release["body"].rsplit("\n", 1)[-1]
+        prior = json.loads(prior_marker.removeprefix("<!-- abu-ci-test-v1 ")[:-4])
+        assert not prior["retired"].keys() & {asset["name"] for asset in assets[str(release_id)]}
+        if os.getenv("GH_PUBLISH_FAIL"):
+            fail("HTTP 500: release switch failed")
+        if os.getenv("GH_PUBLISH_FAIL_ONCE") and not data.get("publish_failed_once"):
+            data["publish_failed_once"] = True
+            save()
+            fail("HTTP 500: release switch failed once")
+        release.setdefault("published_at", "2026-12-27T00:00:00Z")
+    elif not release["draft"] and os.getenv("GH_REJECT_HIDE"):
+        fail("HTTP 422: Cannot convert release to draft")
+    elif planned["pending"] is None and os.getenv("GH_PREPARE_FAIL"):
+        fail("HTTP 500: draft preparation failed")
     release.update(fields)
     save()
-    if os.getenv("GH_LOST_PUBLISH_RESPONSE"):
+    if publish and os.getenv("GH_LOST_PUBLISH_RESPONSE"):
         fail("connection reset")
     output(release)
 fail(f"Unexpected gh invocation: {method} {route} {args}")
@@ -180,7 +225,7 @@ class TestReleaseTest(unittest.TestCase):
         self.windows_sums = self.archive.with_suffix(".zip.sha256")
         self.write_windows()
         self.write_state({
-            "refs": {}, "releases": {}, "assets": {},
+            "head": MAIN_SHA, "refs": {}, "releases": {}, "assets": {},
             "compare": {
                 "status": "ahead",
                 "files": [
@@ -227,10 +272,22 @@ class TestReleaseTest(unittest.TestCase):
         state["releases"][tag] = dict(id=release_id, tag_name=tag, draft=draft, prerelease=prerelease,
                                       body=f"- 源码提交：`{sha}`（main）")
         state["refs"][tag] = {"type": "commit", "sha": sha}
-        state["assets"][str(release_id)] = [{"name": f"{tag}-old.apk", "state": "uploaded"}]
+        state["assets"][str(release_id)] = [{"id": release_id, "name": f"{tag}-old.apk", "state": "uploaded"}]
         self.write_state(state)
 
-    def run_publish(self, *, build=501, attempt=2, run_id=777, **flags):
+    def set_head(self, sha):
+        state = self.state()
+        state["head"] = sha
+        self.write_state(state)
+
+    def checkout_windows(self, sha):
+        self.archive.unlink()
+        self.windows_sums.unlink()
+        self.archive = self.windows / f"Abu-Desktop-v0.1.2-Windows-x64-{sha[:12]}.zip"
+        self.windows_sums = self.archive.with_suffix(".zip.sha256")
+        self.write_windows()
+
+    def run_publish(self, *, build=501, attempt=2, run_id=777, sha=MAIN_SHA, **flags):
         env = {key: value for key, value in os.environ.items()
                if key not in ("GH_TOKEN", "GITHUB_TOKEN", "GH_CONFIG_DIR", "GH_HOST")}
         env.update(ABU_TEST_GH_ROOT=str(self.root), PATH=str(self.root) + os.pathsep + env["PATH"])
@@ -239,7 +296,7 @@ class TestReleaseTest(unittest.TestCase):
             sys.executable, "-B", str(SCRIPT), "publish", "--repository", REPOSITORY,
             "--folder", str(self.folder), "--backend-folder", str(self.backend),
             "--windows-folder", str(self.windows), "--run-id", str(run_id), "--attempt",
-            str(attempt), "--build-number", str(build), "--sha", MAIN_SHA,
+            str(attempt), "--build-number", str(build), "--sha", sha,
         ], capture_output=True, text=True, timeout=35, env=env)
 
     def publish(self, **kwargs):
@@ -257,243 +314,397 @@ class TestReleaseTest(unittest.TestCase):
         state = self.state()
         return state, str(state["releases"][TAG]["id"])
 
-    def test_first_release_uses_three_exact_assets_and_a_pinned_non_latest_tag(self):
+    @staticmethod
+    def release_state(release):
+        marker = release["body"].rsplit("\n", 1)[-1]
+        return json.loads(marker.removeprefix(ci_test_apk.STATE_PREFIX)[:-4])
+
+    def prepare_next(self):
+        self.set_head(OTHER_SHA)
+        self.checkout_windows(OTHER_SHA)
+
+    def test_first_release_uses_three_exact_assets_and_a_non_latest_tag(self):
         state = self.publish(GH_HIDE_DRAFT="1")
         release = state["releases"][TAG]
+        active = self.release_state(release)["active"]
         self.assertEqual({"type": "commit", "sha": MAIN_SHA}, state["refs"][TAG])
-        self.assertEqual(MAIN_SHA, release["target_commitish"])
+        self.assertEqual(MAIN_SHA, active["sha"])
         self.assertFalse(release["draft"])
         self.assertTrue(release["prerelease"])
         self.assertEqual("false", release["make_latest"])
         self.assertEqual([
-            (self.archive.name, "sha256:" + self.digest(self.archive)),
+            (self.archive.stem + "-b501-r2.zip", "sha256:" + self.digest(self.archive)),
             (APK_NAME, "sha256:" + self.digest(self.apk)),
             ("Abu-Server-Linux-x86_64-Test-b501-r2.tar.gz",
              "sha256:" + self.digest(self.folder / ci_test_apk.server_asset_name(501, 2))),
         ], [(asset["name"], asset["digest"]) for asset in state["assets"][str(release["id"])]])
         for line in release["body"].splitlines()[:3]:
-            self.assertIn(f"/releases/download/{TAG}/", line)
+            self.assertIn("/releases/download/test/", line)
         for expected in (self.digest(self.archive), "/actions/runs/777/attempts/2", MAIN_SHA, "首次发布"):
             self.assertIn(expected, release["body"])
 
-    def test_delayed_build_and_rerun_do_not_change_any_previous_release(self):
-        self.seed_release("android-test")
-        self.seed_release("v1.0.0", prerelease=False)
-        newer = self.publish(build=503, attempt=1, run_id=900)
-        older = self.publish(build=501, attempt=1)
-        rerun = self.publish()
-        self.assertEqual({"android-test", "v1.0.0", "test-b503-r1", "test-b501-r1", TAG},
-                         set(rerun["releases"]))
-        for original in (newer, older):
-            for table in ("refs", "releases", "assets"):
-                self.assertEqual(original[table], {key: rerun[table][key] for key in original[table]})
-        self.assertIn("同一个提交（重跑构建）", rerun["releases"][TAG]["body"])
-        self.assertFalse(any("/commits/main" in arg or arg == "DELETE" for call in self.calls() for arg in call))
+    def test_next_main_switches_same_release_after_upload_then_prunes_only_owned_old_assets(self):
+        for tag in ("android-test", "test-b19-r1", "v1.0.0", "commit-build"):
+            self.seed_release(tag, prerelease=tag != "v1.0.0")
+        history = self.state()
+        first = self.publish()
+        release_id = str(first["releases"][TAG]["id"])
+        unknown = {"id": 999, "name": "Abu-Android-Test-b1-r1.apk", "state": "uploaded", "size": 120}
+        first["assets"][release_id].append(unknown)
+        self.write_state(first)
+        self.prepare_next()
+        before = len(self.mutations())
+        updated = self.publish(**NEXT_BUILD)
+        release = updated["releases"][TAG]
+        self.assertEqual(release_id, str(release["id"]))
+        self.assertEqual(set(first["releases"]), set(updated["releases"]))
+        self.assertEqual(OTHER_SHA, updated["refs"][TAG]["sha"])
+        self.assertEqual(OTHER_SHA, self.release_state(release)["active"]["sha"])
+        self.assertEqual(4, len(updated["assets"][release_id]))
+        self.assertIn(unknown, updated["assets"][release_id])
+        self.assertIn(f"/compare/{MAIN_SHA}...{OTHER_SHA}", release["body"])
+        for expected in ("桌面应用", "Android 应用", "Go 服务端", "`跨端聊天 *bold* @somebody safe`"):
+            self.assertIn(expected, release["body"])
+        writes = self.mutations()[before:]
+        self.assertEqual(["PATCH", "POST", "POST", "POST", "PATCH", "PATCH", "DELETE", "DELETE", "DELETE", "PATCH"],
+                         [call[2] for call in writes])
+        self.assertIn("draft=true", writes[0])
+        self.assertIn("force=false", writes[4])
+        self.assertIn("draft=true", writes[5])
+        self.assertIn("draft=false", writes[-1])
+        for table in ("refs", "releases", "assets"):
+            self.assertEqual(history[table], {key: updated[table][key] for key in history[table]})
 
-    def test_summary_uses_closest_earlier_public_build_and_keeps_title_safe(self):
-        self.seed_release("android-test", sha="c" * 40)
-        self.seed_release("test-b499-r12")
-        self.seed_release("test-b500-r1", sha="d" * 40, draft=True)
-        self.seed_release("test-b503-r1", sha="e" * 40)
-        body = self.publish()["releases"][TAG]["body"]
-        for expected in ("桌面应用", "Android 应用", "Go 服务端", "`跨端聊天 *bold* @somebody safe`",
-                         f"/compare/{OTHER_SHA}...{MAIN_SHA}"):
-            self.assertIn(expected, body)
+    def test_old_head_old_attempt_and_duplicate_cannot_roll_back_or_write(self):
+        recent = self.publish(attempt=3)
+        before = len(self.mutations())
+        self.assertEqual(recent, self.publish())  # same SHA, lower attempt
+        self.assertEqual(recent, self.publish(attempt=3))  # exact duplicate
+        self.assertEqual(before, len(self.mutations()))
+        self.set_head(OTHER_SHA)
+        stale = self.state()
+        self.assertEqual(stale, self.publish(attempt=4))  # SHA no longer at main HEAD
+        self.assertEqual(before, len(self.mutations()))
 
-    def test_legacy_summary_falls_back_to_compare_link(self):
-        self.seed_release("android-test")
-        body = self.publish(GH_COMPARE_FAIL="1")["releases"][TAG]["body"]
-        self.assertIn("无法自动对比", body)
-        self.assertIn(f"/compare/{OTHER_SHA}...{MAIN_SHA}", body)
+    def test_duplicate_build_with_public_tag_404_fails_without_writes(self):
+        published = self.publish()
+        before = len(self.mutations())
+        result = self.run_publish(GH_PUBLIC_TAG_NOT_FOUND="1")
+        self.assertNotEqual(0, result.returncode)
+        self.assertIn("无法核实重新公开的 test 发行与 Tag", result.stderr)
+        self.assertNotIn("test 已是本次构建", result.stdout)
+        self.assertEqual(published, self.state())
+        self.assertEqual(before, len(self.mutations()))
 
-    def test_summary_classifies_build_and_documentation_without_app_changes(self):
-        self.seed_release("android-test")
-        state = self.state()
-        state["compare"]["files"] = [{"filename": path} for path in (
-            ".github/workflows/ci.yml", "android/README.md", "docs/backend-build.md",
-            "scripts/ci_test_apk.py", "scripts/test_ci_test_apk.py", "scripts/test_workflows.py",
-        )]
-        self.write_state(state)
-        body = self.publish()["releases"][TAG]["body"]
-        self.assertIn("本次改动范围：构建与测试（`.github/`、`scripts/`、Gradle 与测试）、文档。", body)
-        self.assertIn("未改桌面应用、Android 应用与 Go 服务端的功能代码", body)
+    def test_same_sha_rerun_uses_new_windows_name_without_moving_tag(self):
+        prior = self.publish()
+        before = len(self.mutations())
+        current = self.publish(attempt=3)
+        release_id = str(current["releases"][TAG]["id"])
+        old_windows = prior["assets"][release_id][0]
+        new_windows = current["assets"][release_id][0]
+        self.assertNotEqual(old_windows["name"], new_windows["name"])
+        self.assertEqual(old_windows["digest"], new_windows["digest"])
+        self.assertIn("同一个提交（重跑构建）", current["releases"][TAG]["body"])
+        self.assertFalse(any("/git/refs" in call[3] for call in self.mutations()[before:]))
 
-    def test_summary_classifies_android_config_and_tests_as_build(self):
-        self.seed_release("android-test")
-        state = self.state()
-        state["compare"]["files"] = [{"filename": path} for path in (
-            "android/app/build.gradle.kts", "android/app/src/test/java/local/abu/AppNavigationTest.kt",
-            "android/shared/src/commonTest/kotlin/XTest.kt", "backend/internal/httpapi/handler_test.go",
-        )]
-        self.write_state(state)
-        body = self.publish()["releases"][TAG]["body"]
-        self.assertIn("本次改动范围：构建与测试（`.github/`、`scripts/`、Gradle 与测试）。", body)
-        self.assertIn("未改桌面应用、Android 应用与 Go 服务端的功能代码", body)
+    def test_head_change_during_upload_keeps_old_tag_links_and_assets(self):
+        first = self.publish()
+        release_id = str(first["releases"][TAG]["id"])
+        unknown = {"id": 999, "name": "untouched.txt", "state": "uploaded", "size": 100}
+        first["assets"][release_id].append(unknown)
+        self.write_state(first)
+        self.prepare_next()
+        newer = self.publish(**NEXT_BUILD, GH_NEW_HEAD="d" * 40)
+        release = newer["releases"][TAG]
+        self.assertEqual(first["releases"][TAG]["body"].splitlines()[:3], release["body"].splitlines()[:3])
+        self.assertEqual(MAIN_SHA, newer["refs"][TAG]["sha"])
+        self.assertFalse(release["draft"])
+        self.assertIsNone(self.release_state(release)["pending"])
+        self.assertEqual(first["assets"][str(release["id"])], newer["assets"][str(release["id"])])
+        self.assertEqual(release_id, str(release["id"]))
 
-    def test_summary_for_diverged_history_links_complete_comparison(self):
-        self.seed_release("android-test")
+    def test_upload_502_removes_registered_starter_and_restores_old_release(self):
+        first = self.publish()
+        self.prepare_next()
+        self.assert_refused("HTTP 502: Upload left a starter asset", **NEXT_BUILD, GH_APK_STARTER="1")
+        interrupted = self.state()
+        release_id = str(first["releases"][TAG]["id"])
+        self.assertFalse(interrupted["releases"][TAG]["draft"])
+        self.assertEqual(first["releases"][TAG], interrupted["releases"][TAG])
+        self.assertEqual(first["refs"], interrupted["refs"])
+        self.assertEqual(first["assets"][release_id], interrupted["assets"][release_id])
+        published = self.publish(**NEXT_BUILD)
+        self.assertEqual(3, len(published["assets"][release_id]))
+        self.assertEqual(OTHER_SHA, published["refs"][TAG]["sha"])
+
+    def test_restart_finishes_switch_after_tag_moved_without_reupload_or_rollback(self):
+        first = self.publish()
+        self.prepare_next()
+        before = len(self.mutations())
+        self.assert_refused("HTTP 500: release switch failed", **NEXT_BUILD, GH_PUBLISH_FAIL="1")
+        interrupted = self.state()
+        release = interrupted["releases"][TAG]
+        self.assertTrue(release["draft"])
+        self.assertEqual(first["releases"][TAG]["id"], release["id"])
+        self.assertEqual(first["releases"][TAG]["published_at"], release["published_at"])
+        self.assertEqual(OTHER_SHA, interrupted["refs"][TAG]["sha"])
+        self.assertEqual(3, len(interrupted["assets"][str(release["id"])]))
+        self.assertEqual(2, sum("draft=false" in call for call in self.mutations()[before:]))
+        self.assertEqual(OTHER_SHA, self.release_state(release)["active"]["sha"])
+        before = len(self.mutations())
+        result = self.publish(**NEXT_BUILD)
+        self.assertEqual(OTHER_SHA, self.release_state(result["releases"][TAG])["active"]["sha"])
+        self.assertEqual(["PATCH"], [call[2] for call in self.mutations()[before:]])
+
+    def test_single_publish_500_after_tag_move_retries_once_and_opens_same_release(self):
+        first = self.publish()
+        self.prepare_next()
+        before = len(self.mutations())
+        current = self.publish(**NEXT_BUILD, GH_PUBLISH_FAIL_ONCE="1")
+        release = current["releases"][TAG]
+        self.assertEqual(first["releases"][TAG]["id"], release["id"])
+        self.assertFalse(release["draft"])
+        self.assertEqual(OTHER_SHA, self.release_state(release)["active"]["sha"])
+        self.assertEqual(2, sum("draft=false" in call for call in self.mutations()[before:]))
+
+    def test_prepare_patch_500_after_tag_move_keeps_both_sets_hidden_until_retry(self):
+        first = self.publish()
+        self.prepare_next()
+        before = len(self.mutations())
+        self.assert_refused("HTTP 500: draft preparation failed", **NEXT_BUILD, GH_PREPARE_FAIL="1")
+        interrupted = self.state()
+        draft = interrupted["releases"][TAG]
+        self.assertTrue(draft["draft"])
+        self.assertEqual(first["releases"][TAG]["body"].splitlines()[:3], draft["body"].splitlines()[:3])
+        self.assertEqual(OTHER_SHA, interrupted["refs"][TAG]["sha"])
+        self.assertEqual(6, len(interrupted["assets"][str(draft["id"])]))
+        writes = self.mutations()[before:]
+        self.assertFalse(any("draft=false" in call for call in writes))
+        self.assertEqual(3, sum("draft=true" in call for call in writes))  # hide + two attempts
+        result = self.publish(**NEXT_BUILD)
+        self.assertFalse(result["releases"][TAG]["draft"])
+        self.assertEqual(3, len(result["assets"][str(draft["id"])]))
+
+    def test_stale_first_build_removes_its_packages_without_creating_tag(self):
+        result = self.publish(GH_NEW_HEAD=OTHER_SHA)
+        draft = result["releases"][TAG]
+        self.assertTrue(draft["draft"])
+        self.assertNotIn(TAG, result["refs"])
+        self.assertEqual([], result["assets"][str(draft["id"])])
+        self.checkout_windows(OTHER_SHA)
+        current = self.publish(**NEXT_BUILD)
+        self.assertEqual(draft["id"], current["releases"][TAG]["id"])
+        self.assertEqual(OTHER_SHA, current["refs"][TAG]["sha"])
+
+    def test_api_rejection_of_draft_transition_prevents_asset_and_tag_changes(self):
+        self.publish()
+        self.prepare_next()
+        snapshot = self.state()
+        before = len(self.mutations())
+        self.assert_refused("HTTP 422: Cannot convert release to draft", **NEXT_BUILD, GH_REJECT_HIDE="1")
+        self.assertEqual(snapshot, self.state())
+        writes = self.mutations()[before:]
+        self.assertEqual(1, len(writes))
+        self.assertIn("draft=true", writes[0])
+
+    def test_draft_must_disappear_from_public_lookup_before_any_other_write(self):
+        old = self.publish()
+        self.prepare_next()
+        before = len(self.mutations())
+        self.assert_refused("尚可公开读取", **NEXT_BUILD, GH_DRAFT_PUBLICLY_VISIBLE="1")
+        blocked = self.state()
+        self.assertEqual(old["refs"], blocked["refs"])
+        self.assertEqual(old["assets"], blocked["assets"])
+        self.assertTrue(blocked["releases"][TAG]["draft"])
+        self.assertEqual(old["releases"][TAG]["published_at"], blocked["releases"][TAG]["published_at"])
+        self.assertEqual(1, len(self.mutations()[before:]))
+        current = self.publish(**NEXT_BUILD)
+        self.assertFalse(current["releases"][TAG]["draft"])
+        self.assertEqual(OTHER_SHA, self.release_state(current["releases"][TAG])["active"]["sha"])
+
+    def test_cleanup_failure_is_retried_without_switching_or_reuploading(self):
+        self.publish()
+        self.prepare_next()
+        self.assert_refused("HTTP 500: delete failed", **NEXT_BUILD, GH_DELETE_FAIL="1")
+        current = self.state()
+        self.assertTrue(current["releases"][TAG]["draft"])
+        self.assertEqual(OTHER_SHA, self.release_state(current["releases"][TAG])["active"]["sha"])
+        before = len(self.mutations())
+        self.publish(**NEXT_BUILD)
+        self.assertEqual(["DELETE", "DELETE", "DELETE", "PATCH"], [call[2] for call in self.mutations()[before:]])
+
+    def test_changed_retirement_asset_is_preserved_and_release_stays_hidden(self):
+        self.publish()
+        self.prepare_next()
+        self.assert_refused("HTTP 500: delete failed", **NEXT_BUILD, GH_DELETE_FAIL="1")
+        current = self.state()
+        release = current["releases"][TAG]
+        self.assertTrue(release["draft"])
+        current["assets"][str(release["id"])][0]["id"] = 999
+        self.write_state(current)
+        before = len(self.mutations())
+        self.assert_refused("ID 或内容已变更", **NEXT_BUILD)
+        self.assertEqual(current, self.state())
+        self.assertEqual(before, len(self.mutations()))
+
+    def test_newer_main_finishes_interrupted_switch_then_publishes_its_own_build(self):
+        self.publish()
+        self.prepare_next()
+        self.assert_refused("HTTP 500: release switch failed", **NEXT_BUILD, GH_PUBLISH_FAIL="1")
+        sha = "c" * 40
+        self.set_head(sha)
+        self.checkout_windows(sha)
+        current = self.publish(build=503, attempt=1, run_id=779, sha=sha)
+        self.assertEqual(sha, current["refs"][TAG]["sha"])
+        self.assertIn(f"/compare/{OTHER_SHA}...{sha}", current["releases"][TAG]["body"])
+        self.assertEqual(3, len(current["assets"][str(current["releases"][TAG]["id"])]))
+
+    def test_newer_main_supersedes_unfinished_upload_and_prunes_its_known_assets_after_switch(self):
+        self.publish()
+        self.prepare_next()
+        self.assert_refused("恢复未确认", **NEXT_BUILD, GH_APK_STARTER="1", GH_DELETE_FAIL="1")
+        self.assertTrue(self.state()["releases"][TAG]["draft"])
+        sha = "c" * 40
+        self.set_head(sha)
+        self.checkout_windows(sha)
+        current = self.publish(build=503, attempt=1, run_id=779, sha=sha)
+        self.assertEqual(sha, current["refs"][TAG]["sha"])
+        self.assertEqual(3, len(current["assets"][str(current["releases"][TAG]["id"])]))
+
+    def test_non_fast_forward_is_rejected_even_when_candidate_is_main_head(self):
+        first = self.publish()
+        self.prepare_next()
         state = self.state()
         state["compare"]["status"] = "diverged"
         self.write_state(state)
-        body = self.publish()["releases"][TAG]["body"]
-        self.assertIn("不在当前历史里（diverged）", body)
-        self.assertIn(f"/compare/{OTHER_SHA}...{MAIN_SHA}", body)
-        self.assertNotIn("本次改动范围", body)
+        before = len(self.mutations())
+        self.assert_refused("只能快进", **NEXT_BUILD)
+        staged = self.state()
+        self.assertEqual(first["refs"], staged["refs"])
+        self.assertEqual(first["assets"], staged["assets"])
+        writes = self.mutations()[before:]
+        staged_body = next(arg.removeprefix("body=") for arg in writes[0] if arg.startswith("body="))
+        pending = self.release_state({"body": staged_body})["pending"]
+        self.assertIn("不在当前历史里（diverged）", pending["summary"][0])
+        self.assertFalse(any("/git/refs" in call[3] for call in writes))
 
-    def test_summary_with_old_release_without_baseline_is_not_first_release(self):
-        self.seed_release("android-test")
+    def test_remote_non_fast_forward_rejection_keeps_previous_links(self):
+        first = self.publish()
+        self.prepare_next()
+        self.assert_refused("non-zero exit status", **NEXT_BUILD, GH_REJECT_REF_UPDATE="1")
+        current = self.state()
+        self.assertEqual(first["refs"], current["refs"])
+        self.assertEqual(first["releases"][TAG]["body"].splitlines()[:3],
+                         current["releases"][TAG]["body"].splitlines()[:3])
+
+    def test_ref_or_release_without_channel_ownership_cannot_be_adopted(self):
+        self.seed_release(TAG, sha=MAIN_SHA)
+        self.assert_refused("拒绝接管")
         state = self.state()
-        state["releases"]["android-test"]["body"] = "旧版发布说明"
+        state["releases"].clear()
         self.write_state(state)
-        body = self.publish()["releases"][TAG]["body"]
-        self.assertIn("没找到上一成功版本的源提交", body)
-        self.assertNotIn("首次发布", body)
-        self.assertFalse(any("/compare/" in arg for call in self.calls() for arg in call))
+        self.assert_refused("已有 test Tag")
+        self.assertEqual([], self.mutations())
 
-    def test_retry_resumes_incomplete_draft_and_then_is_read_only(self):
-        self.assert_refused("上传 Abu-Server", GH_UPLOAD_FAIL=".tar.gz")
-        state = self.state()
-        release = state["releases"][TAG]
-        self.assertTrue(release["draft"])
-        self.assertEqual(2, len(state["assets"][str(release["id"])]))
+    def test_unexpected_tag_and_same_build_collision_are_read_only(self):
+        first = self.publish()
         before = len(self.mutations())
-        published = self.publish()
-        self.assertEqual(2, len(self.mutations()) - before)
-        self.assertFalse(published["releases"][TAG]["draft"])
-        before = len(self.mutations())
-        self.assertEqual(published, self.publish())
+        self.assert_refused("构建号与已有 run 或提交冲突", run_id=778)
+        self.write_apk()
+        with zipfile.ZipFile(self.apk, "a") as archive:
+            archive.writestr("extra.txt", "different build bytes")
+        self.assert_refused("资产内容与已有记录冲突")
+        first["refs"][TAG]["sha"] = OTHER_SHA
+        self.write_state(first)
+        self.assert_refused("指向本渠道发行记录之外")
         self.assertEqual(before, len(self.mutations()))
 
-    def test_retry_replaces_only_the_apk_starter_then_publishes(self):
-        self.seed_release("android-test")
-        history = self.state()
-        interrupted, release_id = self.interrupt_with_apk_starter()
-        release = interrupted["releases"][TAG]
-        self.assertTrue(release["draft"])
-        windows, starter = interrupted["assets"][release_id]
-        self.assertEqual((APK_NAME, 0, "starter"), (starter["name"], starter["size"], starter["state"]))
-
+    def test_existing_unknown_candidate_name_is_never_overwritten(self):
+        first = self.publish()
+        release_id = str(first["releases"][TAG]["id"])
+        first["assets"][release_id].append(
+            {"id": 999, "name": "Abu-Android-Test-b502-r1.apk", "size": 0, "state": "starter"})
+        self.write_state(first)
+        self.prepare_next()
         before = len(self.mutations())
-        published = self.publish()
-        self.assertEqual(release["id"], published["releases"][TAG]["id"])
-        self.assertFalse(published["releases"][TAG]["draft"])
-        self.assertEqual(windows, published["assets"][release_id][0])
-        self.assertEqual(3, len(published["assets"][release_id]))
-        writes = self.mutations()[before:]
-        self.assertEqual(["DELETE", "POST", "POST", "PATCH"], [call[2] for call in writes])
-        self.assertEqual(f"repos/{REPOSITORY}/releases/assets/{starter['id']}", writes[0][3])
-        for table in ("refs", "releases", "assets"):
-            original = history[table]
-            self.assertEqual(original, {key: published[table][key] for key in original})
+        self.assert_refused("未登记的同名资产", **NEXT_BUILD)
+        self.assertEqual(before, len(self.mutations()))
 
-    def test_a_second_502_stops_after_one_reupload(self):
-        interrupted, release_id = self.interrupt_with_apk_starter()
-        before = len(self.mutations())
-        self.assert_refused("HTTP 502: Upload left a starter asset", GH_APK_STARTER="1")
-        self.assertEqual(["DELETE", "POST"], [call[2] for call in self.mutations()[before:]])
-        still_draft = self.state()
-        self.assertTrue(still_draft["releases"][TAG]["draft"])
-        self.assertEqual(interrupted["assets"][release_id][0], still_draft["assets"][release_id][0])
-        self.assertEqual("starter", still_draft["assets"][release_id][1]["state"])
-
-    def test_anomalous_starter_or_asset_list_prevents_any_deletion(self):
+    def test_anomalous_starter_metadata_and_changed_release_prevent_deletion(self):
         interrupted, release_id = self.interrupt_with_apk_starter()
         windows, starter = interrupted["assets"][release_id]
+        self.assert_refused("拒绝接管", GH_REFRESH_CHANGED="1")
         before = len(self.mutations())
         for changes, error in (
-            ({"size": 1}, "与本地不一致"),
-            ({"size": False}, "与本地不一致"),
-            ({"state": "uploaded"}, "与本地不一致"),
-            ({"digest": "sha256:" + "0" * 64}, "与本地不一致"),
+            ({"size": 1}, "与本次发行记录不一致"),
+            ({"size": False}, "与本次发行记录不一致"),
+            ({"state": "uploaded"}, "与本次发行记录不一致"),
+            ({"digest": "sha256:" + "0" * 64}, "与本次发行记录不一致"),
             ({"id": 0}, "ID 无效或重复"),
             ({"id": str(starter["id"])}, "ID 无效或重复"),
             ({"id": windows["id"]}, "ID 无效或重复"),
-            ({"name": "unknown.apk"}, "额外或重复"),
         ):
             with self.subTest(changes=changes):
                 interrupted["assets"][release_id] = [windows, dict(starter, **changes)]
                 self.write_state(interrupted)
                 self.assert_refused(error)
                 self.assertEqual(before, len(self.mutations()))
-                self.assertEqual(interrupted, self.state())
-
-        # 清单后面的异常也必须拦住前面的有效占位。
-        for asset, error in ((dict(starter, id=999, name="unknown.apk"), "额外或重复"),
-                             (dict(starter, id=999), "额外或重复"),
-                             (dict(windows, id=999, name=ci_test_apk.server_asset_name(501, 2)),
-                              "与本地不一致")):
-            with self.subTest(asset=asset):
-                interrupted["assets"][release_id] = [windows, starter, asset]
-                self.write_state(interrupted)
-                self.assert_refused(error)
-                self.assertEqual(before, len(self.mutations()))
-                self.assertEqual(interrupted, self.state())
-
-    def test_starter_cleanup_requires_current_unpublished_draft_and_exact_tag(self):
-        interrupted, _ = self.interrupt_with_apk_starter()
-        before = len(self.mutations())
-        self.assert_refused("构建身份不符", run_id=778)
-        self.assert_refused("拒绝清理占位", GH_REFRESH_PUBLIC="1")
-        self.assertEqual(interrupted, self.state())
-
-        release = interrupted["releases"][TAG]
-        release["draft"] = False
+        interrupted["assets"][release_id] = [windows, starter, dict(starter, id=999)]
         self.write_state(interrupted)
-        self.assert_refused("与本地不一致")
-        self.assertEqual(interrupted, self.state())
-
-        release["draft"] = True
-        release["published_at"] = "2026-12-27T11:00:00Z"
-        self.write_state(interrupted)
-        self.assert_refused("拒绝清理占位")
-        self.assertEqual(interrupted, self.state())
-
-        release.pop("published_at")
-        interrupted["refs"][TAG]["sha"] = OTHER_SHA
-        self.write_state(interrupted)
-        self.assert_refused("轻量 Tag")
-        self.assertEqual(interrupted, self.state())
+        self.assert_refused("ID 无效或重复")
         self.assertEqual(before, len(self.mutations()))
 
-    def test_lost_write_responses_recover_by_reading_observed_state(self):
-        self.publish(GH_LOST_TAG_RESPONSE="1", GH_LOST_CREATE_RESPONSE="1",
-                     GH_LOST_UPLOAD_RESPONSE="1", GH_LOST_PUBLISH_RESPONSE="1")
-
-    def test_wrong_tag_ref_or_foreign_release_is_refused_without_writes(self):
-        self.seed_release(TAG)
-        self.assert_refused("发行状态或构建身份不符")
-        state = self.state()
-        state["releases"].clear()
-        self.write_state(state)
-        self.assert_refused("轻量 Tag")
-        self.assertEqual([], self.mutations())
-
-    def test_same_sha_and_tag_with_a_different_run_id_is_a_collision(self):
-        original = self.publish()
+    def test_second_502_does_not_retry_in_a_loop(self):
+        self.interrupt_with_apk_starter()
         before = len(self.mutations())
-        self.assert_refused("发行状态或构建身份不符", run_id=778)
-        self.assertEqual(original, self.state())
-        self.assertEqual(before, len(self.mutations()))
+        self.assert_refused("HTTP 502: Upload left a starter asset", GH_APK_STARTER="1")
+        self.assertEqual(["DELETE", "POST"], [call[2] for call in self.mutations()[before:]])
 
-    def test_bad_remote_digest_stays_draft(self):
-        self.assert_refused("状态、大小或 SHA-256 与本地不一致", GH_BAD_DIGEST="1")
+    def test_first_draft_and_ref_recover_after_lost_responses(self):
+        self.assert_refused("non-zero exit status", GH_LOST_CREATE_RESPONSE="1")
+        draft = self.state()["releases"][TAG]
+        self.assertTrue(draft["draft"])
+        current = self.publish(GH_LOST_UPLOAD_RESPONSE="1", GH_LOST_TAG_RESPONSE="1", GH_LOST_PUBLISH_RESPONSE="1")
+        before = len(self.mutations())
+        self.assertEqual(current, self.publish())
+        self.assertEqual(draft["id"], current["releases"][TAG]["id"])
+        self.assertEqual([], self.mutations()[before:])
+
+    def test_bad_remote_digest_and_public_corruption_refuse_switch_without_pruning(self):
+        self.assert_refused("与本次发行记录不一致", GH_BAD_DIGEST="1")
         self.assertTrue(self.state()["releases"][TAG]["draft"])
-        self.assertFalse(any("PATCH" in call for call in self.calls()))
+        self.assertFalse(any(call[2] == "DELETE" for call in self.mutations()))
 
-    def test_existing_public_release_with_missing_or_changed_asset_is_not_repaired(self):
-        published = self.publish()
-        release_id = str(published["releases"][TAG]["id"])
-        missing = published["assets"][release_id].pop()
-        self.write_state(published)
+    def test_public_assets_are_never_repaired_as_starters(self):
+        current = self.publish()
+        release_id = str(current["releases"][TAG]["id"])
+        current["assets"][release_id][1].update(size=0, state="starter", digest=None)
+        self.write_state(current)
         before = len(self.mutations())
-        self.assert_refused("未包含全部三件资产")
+        self.assert_refused("与本次发行记录不一致")
         self.assertEqual(before, len(self.mutations()))
-        self.assertEqual(published, self.state())
-        published["assets"][release_id].append(dict(missing, digest="sha256:" + "0" * 64))
-        self.write_state(published)
-        self.assert_refused("与本地不一致")
-        self.assertEqual(before, len(self.mutations()))
-        self.assertEqual(published, self.state())
+        self.assertEqual(current, self.state())
+
+    def test_summary_classifies_build_docs_and_test_files_without_app_changes(self):
+        self.publish()
+        self.prepare_next()
+        state = self.state()
+        state["compare"]["files"] = [{"filename": path} for path in (
+            ".github/workflows/ci.yml", "android/README.md", "docs/backend-build.md",
+            "scripts/ci_test_apk.py", "android/app/build.gradle.kts",
+            "android/app/src/test/java/local/abu/AppNavigationTest.kt",
+            "android/shared/src/commonTest/kotlin/XTest.kt", "backend/internal/httpapi/handler_test.go",
+        )]
+        self.write_state(state)
+        body = self.publish(**NEXT_BUILD)["releases"][TAG]["body"]
+        self.assertIn("本次改动范围：构建与测试（`.github/`、`scripts/`、Gradle 与测试）、文档。", body)
+        self.assertIn("未改桌面应用、Android 应用与 Go 服务端的功能代码", body)
+
+    def test_summary_distinguishes_missing_baseline_from_first_release(self):
+        summary = ci_test_apk.build_summary(REPOSITORY, None, MAIN_SHA, False)
+        self.assertIn("没找到上一成功版本的源提交", summary[0])
+        self.assertNotIn("首次发布", summary[0])
 
     def test_missing_tampered_or_wrong_windows_package_fails_before_gh(self):
         self.windows_sums.unlink()

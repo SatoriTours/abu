@@ -1,4 +1,4 @@
-"""将同一 main push CI run 的三端测试包发布为独立预发行。"""
+"""维护固定 test 预发行及其同一次 CI run 的三件测试包。"""
 
 import argparse
 import gzip
@@ -14,7 +14,9 @@ import zipfile
 import ci_release
 
 DEFAULT_REPOSITORY = ci_release.DEFAULT_REPOSITORY
-LEGACY_TEST_TAG = "android-test"
+TEST_TAG = "test"
+TEST_TITLE = "Abu 测试版"
+STATE_PREFIX = "<!-- abu-ci-test-v1 "
 DEBUG_PACKAGE = "local.abu.debug"
 DEBUG_APK = "app-debug.apk"
 MIN_APK_BYTES = 1 << 20
@@ -24,8 +26,13 @@ BACKEND_BINARY = "abu-linux-amd64"
 BACKEND_SUMS = "SHA256SUMS"
 TICK = chr(96)
 COMMIT_SHA = re.compile(r"^[0-9a-f]{40}$")
-TEST_TAG = re.compile(r"test-b([1-9][0-9]*)-r([1-9][0-9]*)")
-SOURCE_LINE = re.compile(r"^-?[ ]*源码提交：" + TICK + r"([0-9a-f]{40})" + TICK)
+BUILD_SUFFIX = r"-b[1-9][0-9]*-r[1-9][0-9]*"
+WINDOWS_STEM = r"Abu-Desktop-v[0-9]+\.[0-9]+\.[0-9]+-Windows-x64-"
+MANAGED_NAME = re.compile(
+    rf"(?:{WINDOWS_STEM}[0-9a-f]{{12}}{BUILD_SUFFIX}\.zip|"
+    rf"Abu-Android-Test{BUILD_SUFFIX}\.apk|Abu-Server-Linux-x86_64-Test{BUILD_SUFFIX}\.tar\.gz)"
+)
+ASSET_DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
 SUMMARY_COMMIT_LIMIT = 5
 SUMMARY_TITLE_LIMIT = 120
 
@@ -130,7 +137,7 @@ def validate_windows(folder, commit_sha):
     folder = Path(folder)
     candidates = list(folder.iterdir()) if folder.is_dir() else []
     windows_name = re.compile(
-        r"Abu-Desktop-v[0-9]+\.[0-9]+\.[0-9]+-Windows-x64-" + commit_sha[:12] + r"\.zip"
+        WINDOWS_STEM + commit_sha[:12] + r"\.zip"
     )
     matches = [path for path in candidates if windows_name.fullmatch(path.name) and path.is_file()]
     if len(matches) != 1 or len(candidates) != 2:
@@ -151,65 +158,53 @@ def validate_windows(folder, commit_sha):
     return archive, digest
 
 
-def tag_ref(repository, tag):
-    result = ci_release.run_quiet("gh", "api", f"repos/{repository}/git/ref/tags/{tag}")
+def test_ref(repository):
+    result = ci_release.run_quiet("gh", "api", f"repos/{repository}/git/ref/tags/{TEST_TAG}")
     if result.returncode == 0:
-        return json.loads(result.stdout)["object"]
-    if "HTTP 404" in result.stderr or "Not Found" in result.stderr:
+        ref = json.loads(result.stdout)["object"]
+        if ref.get("type") != "commit" or not COMMIT_SHA.fullmatch(ref.get("sha") or ""):
+            raise ValueError("test Tag 必须是有效的轻量 Tag")
+        return ref["sha"]
+    if "HTTP 404" in result.stderr:
         return None
-    raise RuntimeError("读取 Tag ref 失败：" + result.stderr.strip())
+    raise RuntimeError("读取 test Tag 失败：" + result.stderr.strip())
 
 
-def verify_tag(repository, tag, commit_sha):
-    ref = tag_ref(repository, tag)
-    if ref is None or ref.get("type") != "commit" or ref.get("sha") != commit_sha:
-        raise ValueError(f"{tag} 必须是指向 {commit_sha} 的轻量 Tag，拒绝修改已有 ref")
+def main_head(repository):
+    ref = json.loads(ci_release.run("gh", "api", f"repos/{repository}/git/ref/heads/main"))["object"]
+    if ref.get("type") != "commit" or not COMMIT_SHA.fullmatch(ref.get("sha") or ""):
+        raise ValueError("无法核实 main HEAD")
+    return ref["sha"]
 
 
-def releases(repository):
-    return ci_release.gh_api_pages(f"repos/{repository}/releases?per_page=100", "读取 Release 列表失败")
-
-
-def release_from_list(candidates, tag):
-    matches = [release for release in candidates if release.get("tag_name") == tag]
+def find_test_release(repository):
+    release = ci_release.release_by_tag(repository, TEST_TAG)
+    if release is not None:
+        return release
+    matches = [item for item in ci_release.gh_api_pages(f"repos/{repository}/releases?per_page=100")
+               if item.get("tag_name") == TEST_TAG]
     if len(matches) > 1:
-        raise ValueError(f"发现多个 {tag} 发行，拒绝继续")
+        raise ValueError("存在多个 test 发行")
     return matches[0] if matches else None
 
 
-def previous_release(history, build, attempt):
-    candidates = []
-    legacy = None
-    for release in history:
-        if release.get("draft") is not False or release.get("prerelease") is not True:
-            continue
-        tag = release.get("tag_name", "")
-        if tag == LEGACY_TEST_TAG:
-            legacy = release
-        match = TEST_TAG.fullmatch(tag)
-        if match:
-            key = tuple(map(int, match.groups()))
-            if key < (build, attempt):
-                candidates.append((key, release))
-    return max(candidates, key=lambda item: item[0])[1] if candidates else legacy
+def build_names(record):
+    build, attempt = record["build"], record["attempt"]
+    return (f'{record["windows"]}-b{build}-r{attempt}.zip', apk_asset_name(build, attempt),
+            server_asset_name(build, attempt))
 
 
-def release_links(repository, tag, names):
+def build_key(record):
+    return record["build"], record["attempt"]
+
+
+def release_links(repository, names):
     labels = ("Windows 桌面安装包（x64）", "Android 测试包（手机/平板 · Debug 签名）",
               "Go 服务端（Linux x86-64 · mini 用）")
     return [
-        f"[{label}](https://github.com/{repository}/releases/download/{tag}/{name})"
+        f"[{label}](https://github.com/{repository}/releases/download/{TEST_TAG}/{name})"
         for label, name in zip(labels, names)
     ]
-
-
-def previous_source_sha(body):
-    """从公开说明里读上一次成功发布的源提交；读不到返回 None。"""
-    for line in (body or "").splitlines():
-        match = SOURCE_LINE.match(line.strip())
-        if match is not None:
-            return match.group(1)
-    return None
 
 
 def safe_title(text):
@@ -365,39 +360,260 @@ def build_summary(repository, previous_sha, commit_sha, first_publish):
     return lines
 
 
-def verify_release(release, tag, title, links, record, windows_note):
-    body = (release.get("body") or "").splitlines()
-    if (release.get("tag_name") != tag or release.get("name") != title
-            or release.get("prerelease") is not True or type(release.get("draft")) is not bool
-            or type(release.get("id")) is not int or release["id"] < 1
-            or body[:len(links)] != links or body[-len(record):] != record
-            or windows_note not in body):
-        raise ValueError(f"{tag} 的发行状态或构建身份不符，拒绝修改")
+def notes_with_state(repository, state):
+    active = state["active"]
+    lines = []
+    if active:
+        windows, apk, server = build_names(active)
+        key = f'b{active["build"]}-r{active["attempt"]}'
+        sha = active["sha"]
+        run = active["run"]
+        attempt = active["attempt"]
+        run_url = f"https://github.com/{repository}/actions/runs/{run}/attempts/{attempt}"
+        lines = [
+            *release_links(repository, (windows, apk, server)), "",
+            "## 本次更新", *active["summary"], "", "## 文件说明",
+            f'- {code(windows)}：Windows x64 内层安装 ZIP。SHA-256：{code(active["assets"][windows][1][7:])}。',
+            f"- {code(apk)}：Android 测试包（{code(DEBUG_PACKAGE)}），使用 Debug 签名。",
+            f"- {code(server)}：解包后运行 {code('sha256sum -c ' + BACKEND_SUMS)} 核对。",
+            "", "## 构建记录",
+            f"- 构建号：{code(key)} · [GitHub Actions run {run}]({run_url})",
+            f"- 源码提交：{code(sha)} · [查看提交](https://github.com/{repository}/commit/{sha})",
+            "",
+        ]
+    # 草稿记录保存在同一发行，用于接续中断的切换或清理。
+    marker = json.dumps(state, sort_keys=True, separators=(",", ":"))
+    marker = marker.replace("<", r"\u003c").replace(">", r"\u003e")
+    return "\n".join([*lines, STATE_PREFIX + marker + " -->"])
 
 
-def missing_assets(repository, release, expected):
-    """验证整个资产列表，返回待上传名称及可清理的草稿占位 ID。"""
-    missing = set(expected)
-    starters = {}
-    ids = set()
-    for asset in ci_release.release_assets(repository, release["id"]):
-        name = asset.get("name")
-        if name not in missing:
-            raise ValueError(f"发现额外或重复的发行资产 {name}")
-        asset_id = asset.get("id")
-        if type(asset_id) is not int or asset_id < 1 or asset_id in ids:
-            raise ValueError(f"资产 {name} 的 ID 无效或重复")
-        ids.add(asset_id)
-        missing.remove(name)
-        state, size, actual_digest = asset.get("state"), asset.get("size"), asset.get("digest")
-        if (release["draft"] is True and state == "starter" and type(size) is int and size == 0
-                and actual_digest is None):
-            starters[name] = asset_id
+def read_state(repository, release):
+    if (release.get("tag_name") != TEST_TAG or release.get("name") != TEST_TITLE
+            or release.get("prerelease") is not True or release.get("immutable") is True
+            or type(release.get("draft")) is not bool
+            or type(release.get("id")) is not int or release["id"] < 1):
+        raise ValueError("test 发行状态不符，拒绝接管")
+    body = (release.get("body") or "").rstrip("\n")
+    marker = body.rsplit("\n", 1)[-1]
+    if not marker.startswith(STATE_PREFIX) or not marker.endswith(" -->"):
+        raise ValueError("缺少本渠道发布记录，拒绝接管 test 发行")
+    state = json.loads(marker[len(STATE_PREFIX):-4])
+    active, pending, retired = state["active"], state["pending"], state["retired"]
+    if ((active is None and pending is None)
+            or (not release["draft"] and (active is None or pending is not None))
+            or (active and pending and build_key(active) >= build_key(pending))):
+        raise ValueError("test 发行记录的阶段或构建顺序不符")
+    for record in (active, pending):
+        if record is None:
             continue
-        path, digest = expected[name]
-        if state != "uploaded" or size != path.stat().st_size or actual_digest != "sha256:" + digest:
-            raise ValueError(f"资产 {name} 的状态、大小或 SHA-256 与本地不一致")
-    return missing | starters.keys(), starters
+        validate_arguments(record["run"], record["attempt"], record["build"], record["sha"])
+        if (not re.fullmatch(WINDOWS_STEM + record["sha"][:12], record["windows"])
+                or set(record["assets"]) != set(build_names(record))):
+            raise ValueError("test 发行记录的资产名称不符")
+        for size, digest in record["assets"].values():
+            if type(size) is not int or size < 1 or not ASSET_DIGEST.fullmatch(digest):
+                raise ValueError("test 发行记录的大小或摘要不符")
+    for name, (asset_id, size, digest) in retired.items():
+        if (not MANAGED_NAME.fullmatch(name) or type(asset_id) is not int or asset_id < 1
+                or type(size) is not int or not ((size == 0 and digest is None)
+                                                 or (size > 0 and ASSET_DIGEST.fullmatch(digest or "")))):
+            raise ValueError("test 旧资产记录不符")
+    if notes_with_state(repository, state) != body:
+        raise ValueError("test 说明与发布记录不一致")
+    return state
+
+
+def asset_list(repository, release_id):
+    assets, ids = {}, set()
+    for asset in ci_release.release_assets(repository, release_id):
+        name, asset_id = asset.get("name"), asset.get("id")
+        if not name or name in assets or type(asset_id) is not int or asset_id < 1 or asset_id in ids:
+            raise ValueError("test 资产清单的名称或 ID 无效或重复")
+        assets[name] = asset
+        ids.add(asset_id)
+    return assets
+
+
+def asset_matches(asset, size, digest):
+    return (asset.get("state") == ("starter" if digest is None else "uploaded")
+            and type(asset.get("size")) is int and asset["size"] == size and asset.get("digest") == digest)
+
+
+def check_assets(assets, record, allow_incomplete=False):
+    missing, starters = set(), {}
+    for name, (size, digest) in record["assets"].items():
+        asset = assets.get(name)
+        if asset is None:
+            missing.add(name)
+        elif allow_incomplete and asset_matches(asset, 0, None):
+            starters[name] = asset["id"]
+            missing.add(name)
+        elif not asset_matches(asset, size, digest):
+            raise ValueError(f"资产 {name} 的上传状态、大小或 SHA-256 与本次发行记录不一致")
+    if missing and not allow_incomplete:
+        raise ValueError("test 缺少已验证的资产：" + "、".join(sorted(missing)))
+    return missing, starters
+
+
+def release_by_id(repository, release_id):
+    release = json.loads(ci_release.run("gh", "api", f"repos/{repository}/releases/{release_id}"))
+    if release.get("id") != release_id:
+        raise ValueError("test 发行 ID 已发生变化")
+    return release
+
+
+def draft_assets(repository, release_id, state):
+    release = release_by_id(repository, release_id)
+    if not release["draft"] or read_state(repository, release) != state:
+        raise ValueError("test 草稿状态已发生变化")
+    if ci_release.release_by_tag(repository, TEST_TAG) is not None:
+        raise RuntimeError("test 尚可公开读取，停止修改资产或 Tag")
+    return asset_list(repository, release_id)
+
+
+def write_release(repository, release_id, state, draft):
+    route = f"repos/{repository}/releases"
+    args = ["-f", "body=" + notes_with_state(repository, state),
+            "-F", f"draft={str(draft).lower()}", "-f", "make_latest=false"]
+    if release_id is None:
+        args += ["-f", f"tag_name={TEST_TAG}", "-f", f"name={TEST_TITLE}",
+                 "-f", "target_commitish=" + state["pending"]["sha"], "-F", "prerelease=true"]
+        return json.loads(ci_release.run("gh", "api", "-X", "POST", route, *args))
+    return json.loads(ci_release.run("gh", "api", "-X", "PATCH", f"{route}/{release_id}", *args))
+
+
+def retirement_record(state, record, assets):
+    retired = dict(state["retired"])
+    if record:
+        check_assets(assets, record, allow_incomplete=True)
+        for name in record["assets"]:
+            if name in assets:
+                asset = assets[name]
+                retired[name] = [asset["id"], asset["size"], asset.get("digest")]
+    return retired
+
+
+def remove_retired(repository, retired, assets):
+    present = []
+    for name, (asset_id, size, digest) in retired.items():
+        asset = assets.get(name)
+        if asset is None:
+            continue
+        if asset["id"] != asset_id or not asset_matches(asset, size, digest):
+            raise ValueError(f"旧资产 {name} 的 ID 或内容已变更，保留文件和草稿")
+        present.append(asset_id)
+    for asset_id in present:
+        ci_release.run("gh", "api", "-X", "DELETE", f"repos/{repository}/releases/assets/{asset_id}")
+
+
+def verify_public(repository, release_id, state):
+    public = ci_release.release_by_tag(repository, TEST_TAG)
+    if (not public or public["id"] != release_id or public["draft"]
+            or read_state(repository, public) != state
+            or test_ref(repository) != state["active"]["sha"]):
+        raise RuntimeError("无法核实重新公开的 test 发行与 Tag")
+    check_assets(asset_list(repository, release_id), state["active"])
+    return public
+
+
+def settle_draft(repository, release_id, state, promote):
+    active, pending = state["active"], state["pending"]
+    target, discarded = (pending, active) if promote else (active, pending)
+    sha = target["sha"] if target else None
+    prepared = final = None
+    for attempt in range(2):
+        try:
+            release = release_by_id(repository, release_id)
+            observed = read_state(repository, release)
+            if not release["draft"]:
+                if final is None or observed != final:
+                    raise ValueError("test 已公开且不符合本次切换记录")
+                return verify_public(repository, release_id, final)
+            if observed not in (state, prepared):
+                raise ValueError("test 草稿切换记录已变化")
+            assets = draft_assets(repository, release_id, observed)
+            if test_ref(repository) != sha:
+                raise ValueError("test Tag 与待公开记录不一致")
+            if prepared is None:
+                retired = retirement_record(state, discarded, assets)
+                if target is None:
+                    # 首发被取消时没有旧版可公开，清空已登记的包并保留草稿。
+                    remove_retired(repository, retired, assets)
+                    if retired.keys() & draft_assets(repository, release_id, state).keys():
+                        raise RuntimeError("无法确认首发占位已清理")
+                    return release
+                check_assets(assets, target)
+                prepared = {"active": target, "pending": None, "retired": retired}
+            if prepared["retired"].keys() & target["assets"].keys():
+                raise ValueError("test 旧资产记录与有效版本重叠")
+            if observed != prepared:
+                write_release(repository, release_id, prepared, draft=True)
+                assets = draft_assets(repository, release_id, prepared)
+            # 先记下待公开版本，清理遭中断时可按已记录的 ID 和摘要续接。
+            check_assets(assets, target)
+            remove_retired(repository, prepared["retired"], assets)
+            assets = draft_assets(repository, release_id, prepared)
+            if prepared["retired"].keys() & assets.keys():
+                raise RuntimeError("test 仍有待清理资产")
+            check_assets(assets, target)
+            if test_ref(repository) != sha:
+                raise ValueError("test Tag 已发生变化")
+            final = {**prepared, "retired": {}}
+            write_release(repository, release_id, final, draft=False)
+            return verify_public(repository, release_id, final)
+        except (RuntimeError, subprocess.CalledProcessError):
+            if attempt:
+                raise
+            print("test 切换未确认，重新读取发行后再试一次")
+
+
+def upload_assets(repository, release, state, assets, files, ref):
+    pending = state["pending"]
+    missing, starters = check_assets(assets, pending, allow_incomplete=True)
+    if starters:
+        # 只恢复本次已登记、未被说明引用的空占位。每件资产每次至多重传一次。
+        assets = draft_assets(repository, release["id"], state)
+        if test_ref(repository) != ref:
+            raise ValueError("test Tag 已发生变化")
+        if state["active"]:
+            check_assets(assets, state["active"])
+        missing, starters = check_assets(assets, pending, allow_incomplete=True)
+        for asset_id in starters.values():
+            ci_release.run("gh", "api", "-X", "DELETE", f"repos/{repository}/releases/assets/{asset_id}")
+    for name, path in files.items():
+        if name not in missing:
+            continue
+        result = ci_release.run_quiet(
+            "gh", "api", "-X", "POST",
+            f'https://uploads.github.com/repos/{repository}/releases/{release["id"]}/assets?name={name}',
+            "-H", "Content-Type: application/octet-stream", "-H", f"Content-Length: {path.stat().st_size}",
+            "--input", str(path),
+        )
+        if result.returncode:
+            observed = asset_list(repository, release["id"])
+            remaining, _ = check_assets(observed, pending, allow_incomplete=True)
+            if name in remaining:
+                raise RuntimeError(f"上传 {name} 失败：" + result.stderr.strip())
+
+
+def advance_test_ref(repository, previous, commit_sha):
+    route = f"repos/{repository}/git/refs"
+    if previous is not None and previous != commit_sha:
+        comparison = json.loads(ci_release.run("gh", "api", f"repos/{repository}/compare/{previous}...{commit_sha}"))
+        if comparison.get("status") != "ahead":
+            raise ValueError("test Tag 只能快进到后代提交")
+    if main_head(repository) != commit_sha:
+        print("main 已前进，恢复先前的测试发行")
+        return False
+    if test_ref(repository) != previous:
+        raise ValueError("test Tag 已发生变化")
+    if previous is None:
+        ci_release.run("gh", "api", "-X", "POST", route, "-f", f"ref=refs/tags/{TEST_TAG}",
+                       "-f", f"sha={commit_sha}")
+    elif previous != commit_sha:
+        ci_release.run("gh", "api", "-X", "PATCH", f"{route}/tags/{TEST_TAG}",
+                       "-f", f"sha={commit_sha}", "-F", "force=false")
+    return True
 
 
 def publish(repository, folder, backend_folder, windows_folder, run_id, attempt, build, commit_sha):
@@ -409,118 +625,98 @@ def publish(repository, folder, backend_folder, windows_folder, run_id, attempt,
     validate_apk(apk)
     windows, windows_digest = validate_windows(windows_folder, commit_sha)
     server, server_digest = build_backend_archive(backend_folder, folder, build, attempt)
-    apk_name = apk_asset_name(build, attempt)
-    expected = {
-        windows.name: (windows, windows_digest),
-        apk_name: (apk, ci_release.sha256_file(apk)),
-        server.name: (server, server_digest),
-    }
-    build_label = f"b{build}-r{attempt}"
-    tag = f"test-{build_label}"
-    title = f"Abu 测试版 {build_label}"
-    repo_route = f"repos/{repository}"
-    run_url = f"https://github.com/{repository}/actions/runs/{run_id}/attempts/{attempt}"
-    commit_url = f"https://github.com/{repository}/commit/{commit_sha}"
-    links = release_links(repository, tag, expected)
-    record = [
-        "## 构建记录",
-        f"- 构建号：{code(build_label)} · [GitHub Actions run {run_id}]({run_url})",
-        f"- 源码提交：{code(commit_sha)}（main） · [查看提交]({commit_url})",
-    ]
-    windows_note = f"- {code(windows.name)}：Windows x64 内层安装 ZIP。SHA-256：{code(windows_digest)}。"
+    candidate = {"run": run_id, "build": build, "attempt": attempt, "sha": commit_sha, "windows": windows.stem}
+    files = dict(zip(build_names(candidate), (windows, apk, server)))
+    digests = windows_digest, ci_release.sha256_file(apk), server_digest
+    candidate["assets"] = {name: [path.stat().st_size, "sha256:" + digest]
+                           for (name, path), digest in zip(files.items(), digests)}
 
-    release = ci_release.release_by_tag(repository, tag)
+    head = main_head(repository)
+    release = find_test_release(repository)
+    ref = test_ref(repository)
     if release is None:
-        history = releases(repository)
-        release = release_from_list(history, tag)
-    if release is None:
-        if tag_ref(repository, tag) is None:
-            # POST 只创建新 ref。并发创建或响应丢失时，以随后核对的 ref 为准。
-            created = ci_release.run_quiet(
-                "gh", "api", "-X", "POST", f"{repo_route}/git/refs",
-                "-f", f"ref=refs/tags/{tag}", "-f", f"sha={commit_sha}",
-            )
-            if created.returncode and tag_ref(repository, tag) is None:
-                raise RuntimeError("创建 Tag 失败：" + created.stderr.strip())
-        verify_tag(repository, tag, commit_sha)
+        if head != commit_sha:
+            print("本次提交已非 main HEAD，跳过投递")
+            return
+        if ref is not None:
+            raise ValueError("已有 test Tag，缺少本渠道发行记录")
+        candidate["summary"] = build_summary(repository, None, commit_sha, True)
+        state = {"active": None, "pending": candidate, "retired": {}}
+        release = write_release(repository, None, state, draft=True)
+        if read_state(repository, release) != state:
+            raise ValueError("返回的 test 发行记录不符")
+    state = read_state(repository, release)
+    release_id = release["id"]
+    active, pending = state["active"], state["pending"]
+    active_sha = active["sha"] if active else None
+    if ref != active_sha and (pending is None or ref != pending["sha"]):
+        raise ValueError("test Tag 指向本渠道发行记录之外的提交")
+    for record in (active, pending):
+        if record and record["build"] == build and (record["run"] != run_id or record["sha"] != commit_sha):
+            raise ValueError("test 构建号与已有 run 或提交冲突")
+        if record and build_key(candidate) == build_key(record):
+            candidate["summary"] = record["summary"]
+            if candidate != record:
+                raise ValueError("test 同一构建的资产内容与已有记录冲突")
 
-        previous = previous_release(history, build, attempt)
-        summary = build_summary(repository, previous_source_sha((previous or {}).get("body")),
-                                commit_sha, previous is None)
-        notes = "\n".join([
-            *links, "", "## 本次更新", *summary, "", "## 文件说明", windows_note,
-            f"- {code(apk_name)}：Android 测试包（{code(DEBUG_PACKAGE)}），使用 Debug 签名，独立于正式版安装。",
-            f"- {code(server.name)}：包含 {code(BACKEND_BINARY)} 与 {code(BACKEND_SUMS)}。"
-            f"解包后运行 {code('sha256sum -c ' + BACKEND_SUMS)} 核对。归档不含配置和数据。",
-            "- 页面上的 Source code 由 GitHub 从本次 Tag 生成。三件测试包见上方下载链接。",
-            "", *record, "",
-        ])
-        created = ci_release.run_quiet(
-            "gh", "api", "-X", "POST", f"{repo_route}/releases",
-            "-f", f"tag_name={tag}", "-f", f"target_commitish={commit_sha}",
-            "-f", f"name={title}", "-f", f"body={notes}",
-            "-F", "draft=true", "-F", "prerelease=true", "-f", "make_latest=false",
-        )
-        # 使用创建回执里的 ID，避免依赖刚创建的草稿能被 Tag 或列表立即查询到。
-        if created.returncode:
-            release = ci_release.release_by_tag(repository, tag)
-            if release is None:
-                release = release_from_list(releases(repository), tag)
-        else:
-            release = json.loads(created.stdout)
-        if release is None:
-            raise RuntimeError("创建发行草稿失败：" + created.stderr.strip())
-
-    verify_release(release, tag, title, links, record, windows_note)
-    verify_tag(repository, tag, commit_sha)
-    missing, starters = missing_assets(repository, release, expected)
     if release["draft"]:
-        release_id = release["id"]
-        if starters:
-            # 502 可留下空占位。续传前按 ID 重读草稿，并在任何删除前核对完整清单。
-            current = json.loads(ci_release.run("gh", "api", f"{repo_route}/releases/{release_id}"))
-            verify_release(current, tag, title, links, record, windows_note)
-            if current["id"] != release_id or not current["draft"] or current.get("published_at") is not None:
-                raise ValueError(f"{tag} 已非本次未发布的草稿，拒绝清理占位")
-            verify_tag(repository, tag, commit_sha)
-            _, starters = missing_assets(repository, current, expected)
-            for asset_id in starters.values():
-                ci_release.run("gh", "api", "-X", "DELETE", f"{repo_route}/releases/assets/{asset_id}")
-            missing, starters = missing_assets(repository, current, expected)
-            if starters:
-                raise ValueError(f"{tag} 仍有上传占位，停止本次续传")
-        for name, (path, _) in expected.items():
-            if name not in missing:
-                continue
-            uploaded = ci_release.run_quiet(
-                "gh", "api", "-X", "POST",
-                f"https://uploads.github.com/{repo_route}/releases/{release_id}/assets?name={name}",
-                "-H", "Content-Type: application/octet-stream", "-H", f"Content-Length: {path.stat().st_size}",
-                "--input", str(path),
-            )
-            if uploaded.returncode:
-                pending, _ = missing_assets(repository, release, expected)
-                if name in pending:
-                    raise RuntimeError(f"上传 {name} 失败：" + uploaded.stderr.strip())
-        pending, _ = missing_assets(repository, release, expected)
-        if pending:
-            raise ValueError(f"{tag} 缺少发行资产，保留草稿")
-        verify_tag(repository, tag, commit_sha)
-        published = ci_release.run_quiet(
-            "gh", "api", "-X", "PATCH", f"{repo_route}/releases/{release_id}",
-            "-F", "draft=false", "-f", "make_latest=false",
-        )
-        public = ci_release.release_by_tag(repository, tag)
-        if public is None or public.get("id") != release_id:
-            raise RuntimeError(f"未核实 {tag} 的公开发行：" + published.stderr.strip())
-        release = public
-        verify_release(release, tag, title, links, record, windows_note)
-        verify_tag(repository, tag, commit_sha)
-        missing, _ = missing_assets(repository, release, expected)
+        if pending is None or ref != active_sha:
+            release = settle_draft(repository, release_id, state, promote=pending is not None)
+        elif pending["sha"] != head or (commit_sha == head and build_key(candidate) > build_key(pending)):
+            release = settle_draft(repository, release_id, state, promote=False)
+        state = read_state(repository, release)
+        active, pending = state["active"], state["pending"]
+        ref = test_ref(repository)
 
-    if release["draft"] or missing:
-        raise ValueError(f"{tag} 的公开发行未包含全部三件资产")
-    print(f"已核实 {tag} → {commit_sha}：" + " / ".join(expected))
+    if head != commit_sha:
+        print("本次提交已非 main HEAD，跳过投递")
+        return
+    latest = pending or active
+    if build_key(candidate) < build_key(latest):
+        print("已有较新的 test 构建，跳过投递")
+        return
+    if build_key(candidate) == build_key(latest) and pending is None:
+        verify_public(repository, release_id, state)
+        print("test 已是本次构建")
+        return
+    assets = asset_list(repository, release_id)
+    if active:
+        check_assets(assets, active)
+    if pending != candidate:
+        if any(name in assets for name in files):
+            raise ValueError("test 中已有未登记的同名资产")
+        candidate["summary"] = build_summary(repository, active["sha"] if active else None,
+                                             commit_sha, active is None)
+        state = {**state, "pending": candidate}
+        try:
+            write_release(repository, release_id, state, draft=True)
+        except subprocess.CalledProcessError:
+            observed = release_by_id(repository, release_id)
+            if not observed["draft"] or read_state(repository, observed) != state:
+                raise
+
+    try:
+        assets = draft_assets(repository, release_id, state)
+        if test_ref(repository) != ref:
+            raise ValueError("test Tag 已发生变化")
+        upload_assets(repository, release, state, assets, files, ref)
+        assets = draft_assets(repository, release_id, state)
+        check_assets(assets, candidate)
+        if active:
+            check_assets(assets, active)
+        moved = advance_test_ref(repository, ref, commit_sha)
+    except (ValueError, RuntimeError, OSError, subprocess.CalledProcessError) as error:
+        observed_ref = test_ref(repository)
+        if observed_ref == commit_sha and observed_ref != ref:
+            settle_draft(repository, release_id, state, promote=True)
+            return
+        if observed_ref == ref and active:
+            try:
+                settle_draft(repository, release_id, state, promote=False)
+            except (ValueError, RuntimeError, subprocess.CalledProcessError) as recovery:
+                raise RuntimeError(f"test 投递失败（{error}），恢复未确认：{recovery}") from error
+        raise
+    settle_draft(repository, release_id, state, promote=moved)
 
 
 def main(argv=None):

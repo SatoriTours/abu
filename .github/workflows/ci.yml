@@ -13,13 +13,13 @@ jobs:
     name: Android 与服务端
     uses: ./.github/workflows/checks.yml
     with:
-      upload_debug_artifact: 'true'
+      upload_debug_artifact: true
 
   desktop:
     name: 桌面端
     uses: ./.github/workflows/desktop.yml
 
-  # 每个成功的 main push 构建尝试都有自己的测试预发行。
+  # 只串行化唯一测试入口的投递，构建仍可并行。
   publish-test-apk:
     name: 发布 Windows、Android 与 Go 测试包
     needs: [test-and-package, desktop]
@@ -27,7 +27,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     concurrency:
-      group: abu-publish-test-b${{ github.run_number }}-r${{ github.run_attempt }}
+      group: abu-publish-test
+      queue: max
       cancel-in-progress: false
     # 写权限只给这个投递 job；测试与构建 job 保持只读。
     permissions:
@@ -73,7 +74,7 @@ jobs:
           github-token: ${{ github.token }}
           run-id: ${{ github.run_id }}
 
-      - name: 投递到本构建的测试预发行
+      - name: 更新固定 test 预发行
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -90,91 +91,3 @@ jobs:
             --attempt "$GITHUB_RUN_ATTEMPT" \
             --build-number "$GITHUB_RUN_NUMBER" \
             --sha "$GITHUB_SHA"
-
-  # 提交构建版：默认关闭。只有仓库变量 ABU_COMMIT_CHANNEL_ENABLED == 'true' 且是普通 main push 时才签名，
-  # 避免还没接设置页的底座在每次 main push 就对外产生签名测试 prerelease。
-  # 未配置该变量即保持关闭（不改远端、不自动补变量）；本文件不参与 Tag 发布，正式发布只复用 checks.yml。
-  commit-build:
-    name: 提交构建版签名包
-    needs: test-and-package
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.ABU_COMMIT_CHANNEL_ENABLED == 'true'
-    runs-on: ubuntu-latest
-    timeout-minutes: 60
-    permissions:
-      contents: read
-    outputs:
-      version_code: ${{ steps.prepare.outputs.versionCode }}
-      version_name: ${{ steps.prepare.outputs.versionName }}
-      sha: ${{ steps.prepare.outputs.commitSha }}
-      sha256: ${{ steps.sign.outputs.sha256 }}
-    steps:
-      - name: 拉取源码与全部历史
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-          fetch-depth: 0
-
-      - name: 分配提交构建版本号
-        id: prepare
-        run: python3 scripts/ci_release.py prepare --channel commit --folder dist
-
-      - name: 构建并校验签名包
-        id: sign
-        uses: ./.github/actions/build-signed-apk
-        with:
-          channel: commit
-          version_code: ${{ steps.prepare.outputs.versionCode }}
-          version_name: ${{ steps.prepare.outputs.versionName }}
-          keystore_base64: ${{ secrets.ABU_RELEASE_KEYSTORE_BASE64 }}
-          keystore_password: ${{ secrets.ABU_RELEASE_KEYSTORE_PASSWORD }}
-          cert_sha256: ${{ vars.ABU_RELEASE_CERT_SHA256 }}
-          output_dir: dist
-
-      - name: 上传待发布提交构建资产
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: abu-commit-build-dist
-          path: dist
-          if-no-files-found: error
-          retention-days: 7
-
-  publish-commit-build:
-    name: 发布提交构建预发行
-    needs: commit-build
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.ABU_COMMIT_CHANNEL_ENABLED == 'true'
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    concurrency:
-      group: abu-publish-commit-build
-      queue: max
-      cancel-in-progress: false
-    # 写权限只给最终发布 job；构建与测试 job 全部只读。
-    permissions:
-      contents: write
-    steps:
-      - name: 拉取源码
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - name: 下载待发布资产
-        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
-        with:
-          name: abu-commit-build-dist
-          path: dist
-
-      - name: 确认构建提交与本流程一致
-        env:
-          EXPECTED_SHA: ${{ needs.commit-build.outputs.sha }}
-        run: |
-          set -euo pipefail
-          ACTUAL_SHA="$(git rev-parse HEAD)"
-          if [ "$ACTUAL_SHA" != "$EXPECTED_SHA" ]; then
-            echo "发布提交 $ACTUAL_SHA 与构建提交 $EXPECTED_SHA 不一致，拒绝发布。"
-            exit 1
-          fi
-
-      - name: 发布滚动测试渠道（只升不降）
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: python3 scripts/ci_release.py publish --folder dist
