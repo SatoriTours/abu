@@ -8,12 +8,12 @@ import tempfile
 import threading
 import time
 from http.server import ThreadingHTTPServer
-from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
 import fixture
 from gtk_document_layout import shot
-from gtk_tooltip import base_env, click, close, login, open_app, resize, type_text, xd
+from gtk_tooltip import base_env, click, close, open_app, resize, type_text, xd
+from gtk_window import Viewport, login
 
 DOCS = dict(zip(("First.pdf", "Second.txt", "Third.txt"),
                 ("doc-" + char * 32 for char in "123")))
@@ -226,13 +226,13 @@ def main():
             content="Recorded query",createdAt=fixture.now,reply="A stored result",replyStatus="completed",lookup=STEPS)]
         thread=threading.Thread(target=server.serve_forever,daemon=True)
         thread.start()
-        probe=Path(tmp)/"viewport"
-        env=dict(base_env(tmp),HOME=tmp,LD_PRELOAD=sys.argv[2],ABU_DOC_VIEWPORT=str(probe),ABU_DOC_MARKERS="fixture")
+        probe=Viewport(tmp,preload=sys.argv[2])
+        env=dict(base_env(tmp),HOME=tmp,**probe.env)
         app,win=open_app(sys.argv[1],env)
         try:
-            login(win,f"http://127.0.0.1:{server.server_port}",user)
+            login(probe,app,win,f"http://127.0.0.1:{server.server_port}",user)
             resize(win,1120,930)
-            exercise(app,win,probe)
+            exercise(app,win,probe.path)
         finally:
             close(app)
             server.shutdown()

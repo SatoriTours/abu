@@ -10,8 +10,8 @@ from urllib.parse import urlsplit
 
 import fixture
 from gtk_document_layout import shot
-from gtk_tooltip import base_env, click, close, login, open_app, resize, type_text, xd
-from gtk_window import Viewport
+from gtk_tooltip import base_env, click, close, open_app, resize, type_text, xd
+from gtk_window import Viewport, login
 
 START = "2026-12-27T09:00:00+08:00"
 END = "2026-12-27T10:00:00+08:00"
@@ -53,9 +53,14 @@ def exercise(app, win, probe):
     assert visible("label", "发送")
     editor(False)
     check_screen("wide-light-chat")
-    draft, = probe.controls(app, "edit")
-    click(win, *probe.point(draft))
-    editor(True)
+    probe.click(app, win, "edit")
+    deadline = time.monotonic()+4
+    while True:
+        fields = [row for row in probe.read(app) if row[0] == "editor"]
+        if fields == [["editor", "1", "1", "1", "1", "1"]]:
+            break
+        assert app.poll() is None and time.monotonic() < deadline, fields
+        time.sleep(.05)
     type_text("held-draft")
     check_screen("wide-light-focus")
     tap("深色外观")
@@ -128,11 +133,8 @@ def main():
         app, win = open_app(sys.argv[1], dict(base_env(tmp), HOME=tmp, **probe.env))
         try:
             shot(win, "wide-light-login")
-            login(win, f"http://127.0.0.1:{server.server_port}", "workspace")
-            deadline = time.monotonic()+5
-            while not probe.controls(app,"button","文档"):
-                assert app.poll() is None and time.monotonic()<deadline
-                time.sleep(.05)
+            login(probe, app, win, f"http://127.0.0.1:{server.server_port}", "workspace")
+            probe.ready(app, "button", "文档")
             exercise(app,win,probe)
         finally:
             close(app)

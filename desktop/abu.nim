@@ -311,7 +311,9 @@ proc roleList(m:Model,store:Store):seq[Node] =
   let create=iconKey("新建角色","add-role",ButtonIcon.plus,createRole,
     m.navigationLocked or m.phase!=idle or m.editingRole or m.roles.len>=32,UiVariant.outline)
   result.add row(@[searchButton,create],key="actions",styles=style({"width":"full","gap":"8","px":"4","align":"center"}))
-  result.add leaf.button("群聊与邀请",key="groups",variant="outline",styles=style({"width":"full"}),
+  const groupEntryHeight = 34
+  result.add leaf.button("群聊与邀请",key="groups",variant="outline",
+    styles=style({"width":"full","height": $groupEntryHeight}),
     disabled=not m.bound or m.phase!=idle or m.navigationLocked,onClick=action(store,model.openGroups()))
   result.add divider("roles-rule")
   result.add text("聊天角色",key="recent-heading",variant="secondary",
@@ -322,7 +324,9 @@ proc roleList(m:Model,store:Store):seq[Node] =
   if m.compact:
     result.add returnToChat(store)
     result.add entries
-  else:result.add ui.scrollArea(ui.scrollAreaContent(entries,"people"),m.space(205),"roster")
+  else:
+    # Keep room for the group entry and its sidebar gap above the roster.
+    result.add ui.scrollArea(ui.scrollAreaContent(entries,"people"),m.space(205 + groupEntryHeight + 9),"roster")
   let account=column(@[titleText(m.username.short(14),"account"),
     text(if ownsProfile:"主窗口" else:"独立窗口",key="profile",variant="secondary")],
     key="identity",styles=fillWidth)

@@ -346,6 +346,7 @@ with tempfile.TemporaryDirectory() as directory, ThreadingHTTPServer(("127.0.0.1
         click("button", "确认")
         wait(lambda: sent("DELETE", middle_path + "/members/bob", 200))
         assert api(middle_path, alice)["members"] == ["alice", "carol"]
+        wait(lambda: label_exists("carol") and not label_exists("bob"))
 
         click("button", "添加 Scout", scroll=True)
         wait(lambda: sent("POST", middle_path + "/bots", 200, botId="scout"))

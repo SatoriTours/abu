@@ -1,6 +1,7 @@
 /* Test-only observer. SIGUSR1 snapshots native viewport geometry, never edits
    the widgets or scroll position. Only synthetic test markers are inspected. */
 #include <gtk/gtk.h>
+#include <gdk/x11/gdkx.h>
 #include <glib-unix.h>
 #include <signal.h>
 #include <stdio.h>
@@ -25,6 +26,32 @@ static graphene_rect_t viewport(GtkWidget *widget, GtkWidget *root) {
         clip=intersection;
     }
     return clip;
+}
+
+static void bounds(FILE *out, const char *type, GtkWidget *widget, GtkWidget *root, const char *label) {
+    graphene_rect_t b;
+    if (!gtk_widget_compute_bounds(widget,root,&b)) return;
+    graphene_rect_t p=viewport(widget,root);
+    fprintf(out,"%s\t%.0f\t%.0f\t%.0f\t%.0f\t%.0f\t%.0f\t%.0f\t%.0f\t%d\t%s\n",
+        type,b.origin.x,b.origin.y,b.size.width,b.size.height,p.origin.x,p.origin.y,p.size.width,
+        p.size.height,gtk_widget_is_sensitive(widget),label?label:"");
+}
+
+static gboolean contains_quote(GtkWidget *widget, GtkWidget *scroll) {
+    if (widget!=scroll && GTK_IS_SCROLLED_WINDOW(widget)) return FALSE;
+    if (GTK_IS_BUTTON(widget) && !g_strcmp0(caption(widget),"引用")) return TRUE;
+    for (GtkWidget *child=gtk_widget_get_first_child(widget);child;child=gtk_widget_get_next_sibling(child))
+        if (contains_quote(child,scroll)) return TRUE;
+    return FALSE;
+}
+
+static const char *contact_name(GtkWidget *widget) {
+    if (GTK_IS_BUTTON(widget)) return caption(widget);
+    for (GtkWidget *child=gtk_widget_get_first_child(widget);child;child=gtk_widget_get_next_sibling(child)) {
+        const char *name=contact_name(child);
+        if (name) return name;
+    }
+    return NULL;
 }
 
 static void markers(FILE *out, GtkWidget *widget, GtkWidget *root, char **needles, graphene_rect_t clip) {
@@ -76,20 +103,24 @@ static void walk(FILE *out, GtkWidget *widget, GtkWidget *root, char **needles) 
                     border.top,border.right,border.bottom,border.left);
         }
     }
+    if (gtk_widget_has_css_class(widget,"abu-contact") && GTK_IS_OVERLAY(widget)) {
+        const char *role=contact_name(widget);
+        bounds(out,"contact",widget,root,role);
+        for (GtkWidget *cells=gtk_widget_get_first_child(widget);cells;cells=gtk_widget_get_next_sibling(cells)) {
+            if (!GTK_IS_FIXED(cells)) continue;
+            for (GtkWidget *part=gtk_widget_get_first_child(cells);part;part=gtk_widget_get_next_sibling(part))
+                if (GTK_IS_LABEL(part)) bounds(out,"contact-preview",part,root,role);
+        }
+    }
     if (GTK_IS_BUTTON(widget) || GTK_IS_ENTRY(widget) || GTK_IS_LABEL(widget) || GTK_IS_TEXT_VIEW(widget) ||
         GTK_IS_SCROLLED_WINDOW(widget) || GTK_IS_SCROLLBAR(widget)) {
-        graphene_rect_t b;
-        if (gtk_widget_compute_bounds(widget,root,&b)) {
-            graphene_rect_t p=viewport(widget,root);
-            const char *type=GTK_IS_BUTTON(widget)?"button":GTK_IS_LABEL(widget)?"label":
-                GTK_IS_ENTRY(widget)?"entry":GTK_IS_SCROLLED_WINDOW(widget)?"scroll":GTK_IS_SCROLLBAR(widget)?"bar":
-                gtk_text_view_get_editable(GTK_TEXT_VIEW(widget))?"edit":"view";
-            const char *label=(GTK_IS_BUTTON(widget) || GTK_IS_LABEL(widget))?caption(widget):
-                GTK_IS_ENTRY(widget)?gtk_entry_get_placeholder_text(GTK_ENTRY(widget)):"";
-            fprintf(out,"%s\t%.0f\t%.0f\t%.0f\t%.0f\t%.0f\t%.0f\t%.0f\t%.0f\t%d\t%s\n",
-                type,b.origin.x,b.origin.y,b.size.width,b.size.height,p.origin.x,p.origin.y,p.size.width,
-                p.size.height,gtk_widget_is_sensitive(widget),label?label:"");
-        }
+        const char *type=GTK_IS_BUTTON(widget)?"button":GTK_IS_LABEL(widget)?"label":
+            GTK_IS_ENTRY(widget)?"entry":GTK_IS_SCROLLED_WINDOW(widget)?"scroll":GTK_IS_SCROLLBAR(widget)?"bar":
+            gtk_text_view_get_editable(GTK_TEXT_VIEW(widget))?"edit":"view";
+        const char *label=(GTK_IS_BUTTON(widget) || GTK_IS_LABEL(widget))?caption(widget):
+            GTK_IS_ENTRY(widget)?gtk_entry_get_placeholder_text(GTK_ENTRY(widget)):
+            GTK_IS_SCROLLED_WINDOW(widget) && contains_quote(widget,widget)?"chat":"";
+        bounds(out,type,widget,root,label);
     }
     for (GtkWidget *child=gtk_widget_get_first_child(widget);child;child=gtk_widget_get_next_sibling(child))
         walk(out,child,root,needles);
@@ -105,8 +136,13 @@ static gboolean dump(gpointer ignored) {
         GListModel *windows=gtk_window_get_toplevels();
         for (guint i=0;i<g_list_model_get_n_items(windows);i++) {
             GtkWidget *win=g_list_model_get_item(windows,i);
-            if (gtk_widget_get_mapped(win) && !gtk_window_get_transient_for(GTK_WINDOW(win)))
+            gboolean modal=gtk_window_get_transient_for(GTK_WINDOW(win))!=NULL;
+            if (gtk_widget_get_mapped(win) && (!modal || getenv("ABU_GTK_MODAL_VIEW"))) {
+                GdkSurface *surface=gtk_native_get_surface(GTK_NATIVE(win));
+                unsigned long xid=GDK_IS_X11_SURFACE(surface)?gdk_x11_surface_get_xid(surface):0;
+                fprintf(out,"window\t%lu\t%d\t%d\n",xid,gtk_widget_get_scale_factor(win),modal);
                 walk(out,win,win,needles);
+            }
             g_object_unref(win);
         }
         g_strfreev(needles);

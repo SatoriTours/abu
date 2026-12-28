@@ -7,7 +7,7 @@ import sys
 import threading
 import time
 import fixture
-from gtk_window import Viewport, wait_for_window
+from gtk_window import Viewport, login, wait_for_window
 
 
 wrong = threading.Event()
@@ -40,22 +40,6 @@ def xd(*args):
     return subprocess.check_output(["xdotool",*map(str,args)],timeout=3).decode().strip()
 
 
-def click(x,y):
-    xd("mousemove",x,y,"click",1)
-
-
-def field(x,y,value):
-    click(x,y)
-    xd("key","ctrl+a","type","--delay",7,value)
-
-
-def login(server):
-    field(458,263,"http://127.0.0.1:%d"%server.server_port)
-    field(458,342,server.owner)
-    field(458,418,"test-only")
-    click(500,505)
-
-
 def until(predicate):
     deadline=time.monotonic()+6
     while not predicate():
@@ -75,37 +59,41 @@ with tempfile.TemporaryDirectory(prefix="abu-gtk-security-") as directory, Threa
     probe=Viewport(directory)
     app=subprocess.Popen([sys.argv[1]],env=dict(os.environ,**probe.env))
     try:
-        xd("windowfocus", wait_for_window(app))
-        login(a)
+        window=wait_for_window(app)
+        xd("windowfocus", window)
+
+        def tap(label, *, enabled=True):
+            probe.click(app,window,"button",label,enabled=enabled)
+
+        login(probe,app,window,"http://127.0.0.1:%d"%a.server_port,a.owner)
         until(lambda:("family","abu","default") in fixture.pages)
-        click(*probe.find(app,"button","设置"))
-        time.sleep(.35)
-        click(*probe.find(app,"button","注销后切换服务器"))
-        time.sleep(.55)
-        login(b)
+        tap("设置")
+        tap("注销后切换服务器")
+        login(probe,app,window,"http://127.0.0.1:%d"%b.server_port,b.owner)
         assert verifying.wait(3)
-        click(522,581)
-        click(36,160)
+        tap("服务器与选项",enabled=False)
+        tap("Abu · 菜单",enabled=False)
         xd("key","ctrl+k","ctrl+n","Escape")
         until(lambda:("second","abu","default") in fixture.pages)
         assert not wrong.is_set()
         print("GTK: two origins, pending identity kept immutable OK",flush=True)
         xd("key","ctrl+n")
         until(lambda: len(fixture.sessions["second","abu"])==2)
-        field(515,633,"single-submit")
+        probe.click(app,window,"edit")
+        xd("key","ctrl+a","type","--delay",7,"single-submit")
         xd("key","Return")
         assert stored.wait(3)
         n=len(last)
-        click(995,26)
-        click(36,248)
-        click(1086,26)
-        click(*probe.find(app,"button","设置"))
+        tap("历史",enabled=False)
+        tap("星河",enabled=False)
+        tap("更多",enabled=False)
+        tap("设置",enabled=False)
         xd("key","ctrl+k","ctrl+n","ctrl+f","Escape")
         time.sleep(.5)
         assert len(last)==n
         until(lambda: ("POST","/api/chat/replies/stream") in last)
         time.sleep(.5)
-        click(*probe.find(app,"button","发送"))
+        tap("发送",enabled=None)
         time.sleep(.6)
         assert last.count(("POST","/api/chat/messages"))==1
         assert last.count(("POST","/api/chat/replies/stream"))==1

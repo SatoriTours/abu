@@ -28,7 +28,7 @@ import tempfile
 import threading
 import time
 
-from gtk_window import Viewport, wait_for_window
+from gtk_window import Viewport, login, wait_for_window
 
 x = c.CDLL("libX11.so.6")
 x.XOpenDisplay.restype = c.c_void_p
@@ -259,13 +259,6 @@ def open_app(binary, env):
     return app, win
 
 
-def icons(win):
-    geo = dict(line.split("=") for line in
-               xd("getwindowgeometry", "--shell", win).splitlines())
-    scale = int(geo["WIDTH"]) / 1120.0
-    return (round(466 * scale), round(582 * scale)), (round(622 * scale), round(582 * scale))
-
-
 def base_env(root):
     """Isolate the test from the caller: no inherited theme selection and a
     throwaway config directory, so a preset GTK_THEME cannot change either
@@ -309,7 +302,7 @@ def check(label, colors, native):
     return background
 
 
-def polarity(name, env, native_binary):
+def polarity(name, env, native_binary, root):
     """Reference foreground from a plain GTK window, then the product tooltip in
     the same environment: light, night and light again."""
     reference = subprocess.Popen([native_binary], env=env)
@@ -324,9 +317,11 @@ def polarity(name, env, native_binary):
         close(reference)
     print("GTK %s native tooltip foreground %s" % (name, native), flush=True)
 
-    app, win = open_app(sys.argv[1], env)
+    probe = Viewport(root)
+    app, win = open_app(sys.argv[1], dict(env, **probe.env))
     try:
-        icon, toggle = icons(win)
+        icon = probe.pixels(*probe.point(probe.ready(app, "button", "Abu · 菜单")))
+        toggle = probe.pixels(*probe.point(probe.ready(app, "button", "深色外观")))
         light = open_popup(win, *icon)
         background = check(name + " light", light[:3], native)
         xd("mousemove", "--window", win, *toggle, "click", 1)
@@ -356,16 +351,6 @@ def type_chinese(text):
     for char in text:
         xd("key", "ctrl+shift+u", *list(format(ord(char), "x")), "Return")
     time.sleep(.4)
-
-
-def login(win, url, name):
-    click(win, at(467), at(263))
-    type_text(url)
-    click(win, at(451), at(342))
-    type_text(name)
-    click(win, at(452), at(418))
-    type_text("test-only")
-    click(win, at(600), at(505))
 
 
 def page_lum(win):
@@ -406,16 +391,16 @@ def dynamic_text(root):
         app, win = open_app(sys.argv[1], dict(light_theme_env(root), **probe.env))
 
         def button(label):
-            return probe.find(app, "button", label)
+            return probe.pixels(*probe.point(probe.ready(app, "button", label)))
 
         def editor():
             row, = probe.controls(app, "edit")
             return probe.point(row)
         try:
             # A visible label is text, not an icon: it must never gain a tooltip.
-            expect_no_popup(win, at(600), at(505), "login button")
-            expect_no_popup(win, at(622), at(582), "login theme chip")
-            login(win, url, "tooltip")
+            expect_no_popup(win, *button("登录"), "login button")
+            expect_no_popup(win, *button("深色外观"), "login theme chip")
+            login(probe, app, win, url, "tooltip")
             deadline = time.monotonic() + 5
             while ("tooltip", "abu", "default") not in fixture.pages:
                 assert app.poll() is None and time.monotonic() < deadline, fixture.calls
@@ -503,8 +488,8 @@ def dynamic_text(root):
 if __name__ == "__main__":
     workdir = tempfile.mkdtemp(prefix="abu-tooltip-")
     try:
-        default = polarity("default", dict(base_env(workdir), GTK_THEME="Default"), sys.argv[2])
-        light = polarity("LightTip", light_theme_env(workdir), sys.argv[2])
+        default = polarity("default", dict(base_env(workdir), GTK_THEME="Default"), sys.argv[2], workdir)
+        light = polarity("LightTip", light_theme_env(workdir), sys.argv[2], workdir)
         assert lum(light) > lum(default) + .3, ("LightTip tooltip stayed dark", default, light)
         dynamic_text(workdir)
     finally:

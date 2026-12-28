@@ -9,7 +9,7 @@ import time
 from http.server import ThreadingHTTPServer
 from urllib.parse import urlsplit
 import fixture
-from gtk_window import Viewport
+from gtk_window import Viewport, login as submit_login
 
 checks = 0
 
@@ -30,13 +30,9 @@ def xd(*args):
     return sp.check_output(["xdotool",*map(str,args)],timeout=3).decode().strip()
 
 
-def click(x,y):
-    xd("mousemove",x,y,"click",1)
-    time.sleep(.18)
-
-
-def field(x,y,value):
-    click(x,y)
+def draft(value):
+    window=xd("getwindowfocus")
+    probe.click(int(xd("getwindowpid",window)),window,"edit")
     xd("type","--delay",8,value)
 
 
@@ -54,17 +50,15 @@ def windows():
 
 
 def login(user):
-    field(458,263,"http://127.0.0.1:%d"%server.server_port)
-    field(458,342,user)
-    field(458,418,"test-only")
-    click(500,505)
+    window=xd("getwindowfocus")
+    submit_login(probe,int(xd("getwindowpid",window)),window,"http://127.0.0.1:%d"%server.server_port,user)
     wait(lambda:(user,"abu","default") in fixture.pages)
 
 
 def tap(label):
     window=xd("getwindowfocus")
     pid=int(xd("getwindowpid",window))
-    click(*probe.find(pid,"button",label))
+    probe.click(pid,window,"button",label)
 
 
 def send(user,value):
@@ -88,7 +82,7 @@ with tempfile.TemporaryDirectory(prefix="abu-gtk-system-") as directory, Threadi
         main=windows()[0]
         xd("windowfocus",main)
         login("family")
-        field(515,633,"alpha")
+        draft("alpha")
         xd("key","ctrl+shift+n")
         wait(lambda:len(windows())==2)
         other=next(w for w in windows() if w!=main)
@@ -97,7 +91,7 @@ with tempfile.TemporaryDirectory(prefix="abu-gtk-system-") as directory, Threadi
         assert Path("/proc",pid,"cmdline").read_bytes().split(b"\0")[1:]==[b"--private-window",b""]
         xd("windowfocus",other)
         login("second")
-        field(515,633,"beta")
+        draft("beta")
         send("second","beta")
         tap("设置")
         tap("退出本窗口")

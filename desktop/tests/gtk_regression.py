@@ -7,7 +7,7 @@ import threading
 import time
 
 import fixture
-from gtk_window import Viewport, wait_for_window
+from gtk_window import Viewport, login as submit_login, wait_for_window
 
 
 def xd(*args, data=None):
@@ -15,7 +15,7 @@ def xd(*args, data=None):
 
 
 def click(x, y):
-    xd("mousemove", x, y, "click", 1)
+    xd("mousemove", "--window", window, x, y, "click", 1)
     time.sleep(.12)
 
 
@@ -32,13 +32,7 @@ def wait_for(condition):
 
 
 def login(name):
-    click(467, 263)
-    enter(url)
-    click(451, 342)
-    enter(name)
-    click(452, 418)
-    enter("test-only")
-    click(600, 505)
+    submit_login(probe, app, window, url, name)
     wait_for(lambda: (name, "abu", "default") in fixture.pages)
     time.sleep(.55)
 
@@ -77,29 +71,41 @@ r3_rows = [
 ]
 
 def tap(label):
-    click(*probe.find(app, "button", label))
+    probe.click(app, window, "button", label)
 
 
 def composer():
-    editor, = probe.controls(app, "edit")
-    return probe.point(editor)
+    return probe.pixels(*probe.point(probe.ready(app, "edit")))
+
+
+def role_space(label, *, trailing):
+    preview = probe.ready(app, "contact-preview", label)
+    x, y = probe.point(preview)
+    if trailing:
+        row = probe.ready(app, "contact", label)
+        x = int(row[5]) + int(row[7]) - 5
+    click(*probe.pixels(x, y))
 
 
 def quote(index):
     row = probe.controls(app, "button", "引用")[index]
     assert int(row[1]) > 900, ("reply-less quote is no longer right aligned", row)
-    click(*probe.point(row))
+    click(*probe.pixels(*probe.point(row)))
 
 
 with tempfile.TemporaryDirectory(prefix="abu-gtk-chat-") as directory, fixture.serve() as server:
     url = "http://127.0.0.1:%d" % server.server_port
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
-    probe = Viewport(directory)
+    probe = Viewport(directory, modals=True)
     app = subprocess.Popen([sys.argv[1]], env=dict(os.environ, **probe.env))
     try:
-        xd("windowfocus", wait_for_window(app))
+        window = wait_for_window(app)
+        xd("windowfocus", window)
         login("focus")
+        for label in ("群聊与邀请", "设置"):
+            row = probe.ready(app, "button", label)
+            assert row[4] == row[8], (label, "sidebar button clipped", row)
         xd("key", "ctrl+n")
         wait_for(lambda: len(fixture.sessions["focus", "abu"]) == 2)
         time.sleep(.55)
@@ -159,22 +165,21 @@ with tempfile.TemporaryDirectory(prefix="abu-gtk-chat-") as directory, fixture.s
         print("GTK: stream closed before cancel=false, history interrupted OK", flush=True)
         # Switch immediately, before typing or another repaint can unlock stale controls.
         n = fixture.calls.count(("GET", "/api/chat/messages"))
-        click(246, 270)  # Empty trailing space below the role title still switches roles.
+        role_space("星河", trailing=True)  # Empty trailing space below the title.
         wait_for(lambda: fixture.calls.count(("GET", "/api/chat/messages")) > n and ("focus", "star", "default") in fixture.pages)
         time.sleep(.45)
-        click(65, 180)  # The message preview activates the same role as its title.
+        role_space("阿布", trailing=False)  # The preview activates the same role as its title.
         wait_for(lambda: fixture.calls.count(("GET", "/api/chat/messages")) >= n+2)
         time.sleep(.55)
         # Returning to Abu restores the non-default conversation. Open its
         # history on demand, visit default, then pick the original conversation.
-        click(995, 26)
-        time.sleep(.4)
-        click(862, 322)
+        tap("历史")
+        probe.click(app, window, "button", "默认对话", modal=True)
         wait_for(lambda: fixture.calls.count(("GET", "/api/chat/messages")) >= n+3)
         time.sleep(.55)
-        click(995, 26)
-        time.sleep(.4)
-        click(862, 322)
+        tap("历史")
+        original = next(item for item in fixture.sessions["focus", "abu"] if item["id"] != "default")
+        probe.click(app, window, "button", "新对话 · " + original["id"][:4] + "…", modal=True)
         wait_for(lambda: fixture.calls.count(("GET", "/api/chat/messages")) >= n+4)
         time.sleep(.55)
         print("GTK: role navigation restored immediately after stop OK", flush=True)
@@ -190,7 +195,6 @@ with tempfile.TemporaryDirectory(prefix="abu-gtk-chat-") as directory, fixture.s
         time.sleep(.35)
         tap("注销后切换服务器")
         time.sleep(.5)
-        xd("mousemove", 466, 263, "click", 1, "key", "ctrl+a", "key", "BackSpace")
         login("oldids")
         n = len(fixture.calls)
         tap("更多")
@@ -206,7 +210,6 @@ with tempfile.TemporaryDirectory(prefix="abu-gtk-chat-") as directory, fixture.s
         time.sleep(.35)
         tap("注销后切换服务器")
         time.sleep(.5)
-        xd("mousemove", 466, 263, "click", 1, "key", "ctrl+a", "key", "BackSpace")
         fixture.pages["visual", "abu", "default"] = quote_rows
         before_get = fixture.calls.count(("GET", "/api/chat/messages"))
         login("visual")
@@ -229,7 +232,6 @@ with tempfile.TemporaryDirectory(prefix="abu-gtk-chat-") as directory, fixture.s
         time.sleep(.35)
         tap("注销后切换服务器")
         time.sleep(.5)
-        xd("mousemove", 466, 263, "click", 1, "key", "ctrl+a", "key", "BackSpace")
         cancel_rows = [dict(item) for item in r3_rows]
         fixture.pages["r3cancel", "abu", "default"] = cancel_rows
         before_get = fixture.calls.count(("GET", "/api/chat/messages"))
@@ -257,7 +259,6 @@ with tempfile.TemporaryDirectory(prefix="abu-gtk-chat-") as directory, fixture.s
         time.sleep(.35)
         tap("注销后切换服务器")
         time.sleep(.5)
-        xd("mousemove", 466, 263, "click", 1, "key", "ctrl+a", "key", "BackSpace")
         quote_rows2 = [dict(item) for item in r3_rows]
         fixture.pages["r3quote", "abu", "default"] = quote_rows2
         before_get = fixture.calls.count(("GET", "/api/chat/messages"))

@@ -7,8 +7,8 @@ from http.server import ThreadingHTTPServer
 from urllib.parse import parse_qs, urlsplit
 
 import fixture
-from gtk_window import Viewport
-from gtk_tooltip import base_env, click, close, login, open_app, type_text
+from gtk_window import Viewport, login
+from gtk_tooltip import base_env, click, close, open_app, type_text
 
 ids = tuple("doc-" + digit * 32 for digit in "123")
 names = ("First.txt", "Middle.txt", "Last.txt")
@@ -87,7 +87,7 @@ def main(binary):
             assert requests[count:] == [("search", "Passage")], requests[count:]
 
         try:
-            login(win, f"http://127.0.0.1:{server.server_port}", "docui")
+            login(probe, app, win, f"http://127.0.0.1:{server.server_port}", "docui")
             wait(lambda: ("docui", "abu", "default") in fixture.pages, "initial chat")
             click(win, *probe.find(app, "button", "文档"))
             wait(lambda: requests == [("list",)], "open documents")

@@ -14,8 +14,9 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
 import fixture
-from gtk_tooltip import (base_env, click, close, login, open_app, resize,
+from gtk_tooltip import (base_env, click, close, open_app, resize,
                          root, type_chinese, type_text, window_image, xd)
+from gtk_window import Viewport, login
 
 DOC = "doc-" + "a" * 32
 NAME = "orchid_report.txt"
@@ -286,12 +287,11 @@ def main(binary,preload,width,red):
     with tempfile.TemporaryDirectory(prefix="abu-doc-layout-") as tmp,             ThreadingHTTPServer(("127.0.0.1",0),Api) as server:
         thread = threading.Thread(target=server.serve_forever,daemon=True)
         thread.start()
-        probe = Path(tmp)/"viewport"
-        env = dict(base_env(tmp), GTK_OVERLAY_SCROLLING="1", LD_PRELOAD=preload, ABU_DOC_VIEWPORT=str(probe),
-                   ABU_DOC_MARKERS="|".join(MARKERS))
+        probe = Viewport(tmp, "|".join(MARKERS), preload)
+        env = dict(base_env(tmp), GTK_OVERLAY_SCROLLING="1", **probe.env)
         app,win = open_app(binary,env)
         try:
-            login(win,f"http://127.0.0.1:{server.server_port}","readui")
+            login(probe,app,win,f"http://127.0.0.1:{server.server_port}","readui")
             until=time.monotonic()+5
             while ("readui","abu","default") not in fixture.pages:
                 assert time.monotonic()<until and app.poll() is None
@@ -302,7 +302,7 @@ def main(binary,preload,width,red):
             scale = int(os.getenv("GDK_SCALE","1"))
             geometry = dict(s.split("=") for s in xd("getwindowgeometry","--shell",win).splitlines())
             assert int(geometry["WIDTH"]) == width*scale,geometry
-            exercise(app,win,probe,width,scale,red)
+            exercise(app,win,probe.path,width,scale,red)
         finally:
             close(app)
             server.shutdown()
