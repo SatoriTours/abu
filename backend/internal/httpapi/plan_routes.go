@@ -10,6 +10,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"abu.local/backend/internal/model"
 )
 
 func strictPlanBody(w http.ResponseWriter, r *http.Request, value any) bool {
@@ -127,7 +129,7 @@ func (s *TaskAPI) createPlan(w http.ResponseWriter, r *http.Request) {
 			apiError(w, 400, "invalid_plan")
 			return
 		}
-		if input.Kind != "reminder" && s.provider == nil {
+		if input.Kind != "reminder" && model.Snapshot(s.provider) == nil {
 			apiError(w, 503, "model_not_configured")
 			return
 		}
@@ -347,7 +349,7 @@ func (s *TaskAPI) updatePlan(w http.ResponseWriter, r *http.Request) {
 					apiError(w, 409, "plan_finished")
 					return
 				}
-				if p.Kind != "reminder" && s.provider == nil {
+				if p.Kind != "reminder" && model.Snapshot(s.provider) == nil {
 					apiError(w, 503, "model_not_configured")
 					return
 				}

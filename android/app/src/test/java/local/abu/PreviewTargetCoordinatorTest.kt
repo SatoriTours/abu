@@ -177,17 +177,23 @@ class PreviewTargetCoordinatorTest {
         val client = http()
         val chat = ChatClient(client) { "https://home.example.com" }
         val port = Port(chat, "token-0123456789abcdef0123456789")
-        port.infos["abu" to "a"] = ChatSessionInfo("a", "abu", "A", "", "")
+        port.infos["abu" to "default"] = ChatSessionInfo("default", "abu", "A", "", "")
         port.infos["abu" to "b"] = ChatSessionInfo("b", "abu", "B", "", "", "selected", "fast")
         val gate = CompletableDeferred<Unit>()
-        port.onLoad = { bot, session -> if (session == "a") gate.await() }
+        val started = CompletableDeferred<Unit>()
+        port.onLoad = { _, session ->
+            if (session == "default") {
+                started.complete(Unit)
+                gate.await()
+            }
+        }
         val coordinator = coordinator(client, chat, port)
 
-        val genA = coordinator.begin("abu", "a")
+        val genA = coordinator.begin("abu", "default")
         val job = launch { coordinator.prepare(genA) }
-        runCurrent()
+        started.await()
         coordinator.begin("abu", "b")
-        coordinator.begin("abu", "a")
+        coordinator.begin("abu", "default")
         gate.complete(Unit)
         job.join()
         assertTrue(requests.none { it.startsWith("PUT") || it.startsWith("POST") })

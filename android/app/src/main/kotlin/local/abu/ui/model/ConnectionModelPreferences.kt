@@ -3,7 +3,9 @@ package local.abu.ui.model
 import android.content.Context
 import androidx.compose.runtime.mutableStateMapOf
 import local.abu.data.Bot
+import local.abu.data.ChatException
 import local.abu.data.ChatSessionInfo
+import local.abu.data.DEFAULT_SESSION_ID
 import local.abu.data.RoleModel
 
 internal enum class ConnectionModelMode(val wire: String) {
@@ -57,7 +59,8 @@ internal fun needsSessionModelSnapshot(
     seed: SessionModelSeed,
     session: ChatSessionInfo?,
     hasMessages: Boolean,
-): Boolean = seed.source != null && !hasMessages && session?.modelSource.isNullOrEmpty()
+): Boolean = seed.source != null && !hasMessages && (session == null ||
+    session.id == DEFAULT_SESSION_ID && session.createdAt.isEmpty() && session.followsRoleModel)
 
 internal enum class SessionSnapshotGate { NOT_NEEDED, NEEDED, WAIT_HISTORY }
 
@@ -93,7 +96,7 @@ internal fun sessionModelSnapshotLabel(session: ChatSessionInfo, models: List<Ro
     session.hasSelectedModel -> models.firstOrNull { it.id == session.modelId }?.name
         ?: "已下架（" + session.modelId + "）"
     session.followsServerDefault -> "跟随服务器默认"
-    else -> "角色预设（旧会话）"
+    else -> "跟随角色"
 }
 
 internal interface ConnectionModelStorage {
@@ -184,6 +187,12 @@ internal data class SessionRequestState(
     val historyLoaded: Boolean,
 )
 
+internal fun newSessionModelError(error: Throwable, fallback: String): String {
+    val chatError = error as? ChatException
+    if (chatError?.code == "model_unavailable") return "新会话所选模型已不可用，请到设置 → 模型设置重新选择。"
+    return chatError?.message?.takeIf { it.isNotBlank() } ?: fallback
+}
+
 internal sealed interface SessionEnsureResult {
     data object Ready : SessionEnsureResult
     data object NotNeeded : SessionEnsureResult
@@ -204,6 +213,7 @@ internal suspend fun ensureSessionForRequest(
     writeSnapshot: suspend (source: String, modelId: String) -> Unit,
     isStillCurrent: () -> Boolean,
     isUnauthorized: (Throwable) -> Boolean = { false },
+    loadSessionInfo: (suspend () -> ChatSessionInfo)? = null,
 ): SessionEnsureResult {
     var current = state()
     var gate = sessionSnapshotGate(seed, current.info, current.hasMessages, current.historyLoaded)
@@ -226,6 +236,11 @@ internal suspend fun ensureSessionForRequest(
     }
     val source = seed.source ?: return SessionEnsureResult.NotNeeded
     return try {
+        if (current.info == null && loadSessionInfo != null) {
+            val info = loadSessionInfo()
+            if (!isStillCurrent()) return SessionEnsureResult.ChangedTarget
+            if (!needsSessionModelSnapshot(seed, info, state().hasMessages)) return SessionEnsureResult.NotNeeded
+        }
         writeSnapshot(source, seed.modelId.orEmpty())
         if (!isStillCurrent()) SessionEnsureResult.ChangedTarget else SessionEnsureResult.Ready
     } catch (e: Throwable) {
@@ -233,7 +248,7 @@ internal suspend fun ensureSessionForRequest(
         if (isUnauthorized(e)) {
             SessionEnsureResult.Blocked("登录已失效，未发送。")
         } else {
-            SessionEnsureResult.Blocked(e.message?.takeIf { it.isNotBlank() } ?: "无法确定本会话的模型，未发送。")
+            SessionEnsureResult.Blocked(newSessionModelError(e, "无法确定本会话的模型，未发送。"))
         }
     }
 }

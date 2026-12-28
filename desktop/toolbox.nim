@@ -63,6 +63,24 @@ proc roleCards(c:var Cards,m:Model,s:Store) =
   let d=m.desk
   let role=d.data
   let id=m.scope.bot
+  if d.form==shareRoleForm:
+    c.hint("将复制「" & role.field("name") & "」的名称、头像、角色设定和模型。请只分享给你信任的人。")
+    let copyRole = action(s):
+      if not model.bound or model.phase != idle or model.desk.view != roleRead or
+          model.desk.form != shareRoleForm or model.desk.data == nil: return
+      try:
+        require(model.desk.data.field("id") == model.scope.bot)
+        model.toastCopy(shareText(botShare(model.desk.data)))
+        model.desk.form=overview
+      except CatchableError:
+        model.note="无法生成有效的角色分享文本"
+    c.button("复制角色",copyRole)
+    let invite=action(s):
+      if model.bound and model.desk.view==roleRead and model.desk.form==shareRoleForm:
+        model.openGroups(role.field("id"),role.field("name") & " 群聊")
+    c.button("邀请群聊",invite)
+    c.button("取消",action(s,model.previous()))
+    return
   if d.form!=roleForm:
     c.hint("名称：" & role.field("name") & "  ·  版本 " & $role.revision)
     c.hint("模型：" & (if role.opt("modelId")=="":"服务默认" else:role.opt("modelId")))
@@ -74,6 +92,7 @@ proc roleCards(c:var Cards,m:Model,s:Store) =
       model.desk.face=role.field("avatar")
       model.desk.model=role.opt("modelId")
     c.button("编辑资料、头像与模型",startEdit)
+    c.button("分享",action(s,(model.desk.form=shareRoleForm;model.note="")))
     c.button("管理记忆",linkTo(s,memoryList))
     if id!="abu":
       c.button("删除此角色…",confirm(s,roleDelete,id,nil,

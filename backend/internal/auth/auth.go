@@ -658,6 +658,36 @@ func (s *Store) Authenticate(token string) (string, bool) {
 	return record.Username, ok
 }
 
+// AccountBirth resolves the configured name to the stable identity of an existing account.
+func (s *Store) AccountBirth(username string) (string, time.Time) {
+	name, ok := normalizeUsername(username)
+	if !ok {
+		return "", time.Time{}
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if index := s.findAccount(name); index >= 0 {
+		return name, s.accounts[index].CreatedAt
+	}
+	return name, time.Time{}
+}
+
+// AuthenticatedAccount reads the session and its account identity from the same snapshot.
+func (s *Store) AuthenticatedAccount(token string) (string, time.Time) {
+	digest, ok := tokenDigest(token)
+	if !ok {
+		return "", time.Time{}
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if session, ok := s.sessionLocked(digest); ok {
+		if index := s.findAccount(session.Username); index >= 0 {
+			return session.Username, s.accounts[index].CreatedAt
+		}
+	}
+	return "", time.Time{}
+}
+
 func (s *Store) sessionLocked(digest string) (sessionRecord, bool) {
 	index := slices.IndexFunc(s.sessions, func(record sessionRecord) bool { return record.TokenHash == digest })
 	if index >= 0 && s.now().Before(s.sessions[index].ExpiresAt) {

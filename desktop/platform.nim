@@ -56,11 +56,17 @@ proc openConfirmed*(m:var Model) =
   m.panel = if m.selected != "": Panel.reading else: home
 
 proc goBack*(m:var Model) =
+  if m.panel==groupsPanel:
+    m.backGroups()
+    return
   if m.phase == exporting:
     m.cancelExport()
     return
   if m.phase in {loadingSummary,handoffWork}: m.cancelChatTool()
   if m.navigationLocked:return
+  if m.panel in {modelSettings,sharedModels}:
+    m.closeModelSettings()
+    return
   m.exportChooser=0
   m.exportPath=""
   if m.panel == documentsPanel:
@@ -76,6 +82,7 @@ proc goBack*(m:var Model) =
   else: m.panel = home
   m.pdfPath = ""
   m.editingRole = false
+  m.clearRoleImport()
   m.editText = ""
   m.link = ""
   m.editId = ""
@@ -156,25 +163,32 @@ proc bindMaterial*(m:var Model) =
 proc loginField*(m:var Model,field,value:string) =
   if m.phase!=idle or m.token!="":return
   case field
-  of "server":m.server=value
+  of "server":
+    if value != m.server and (m.password != "" or m.inviteCode != ""): m.clearCredentials()
+    m.server=value
   of "username":m.username=value
-  else:m.password=value
+  of "password":m.password=value
+  of "invite":
+    if m.registerMode: m.inviteCode=value
+  else:discard
 
 proc otherServer*(m:var Model) =
   if m.phase!=idle or m.token!="":return
   m.server=""
-  m.password=""
-  inc m.reset
+  m.clearCredentials()
   m.goBack()
 
 proc openSettings*(m:var Model) =
   if not m.navigationLocked:
+    if m.panel in {modelSettings,sharedModels}: m.closeModelSettings()
     if m.panel == documentsPanel: m.leaveDocuments()
     if m.panel in {servicesPanel,serviceMenu}: m.backDesk()
     m.cancelSearch()
     m.cancelRender()
     m.pdfPath=""
     m.editingRole=false
+    m.clearRoleImport()
+    if m.token == "": m.clearCredentials()
     m.panel=settings
 
 proc authorizeMail*(m:var Model) =
@@ -191,6 +205,9 @@ proc abuChatForeground*():cint {.importc,cdecl.}
 proc abuChatTail*():cint {.importc,cdecl.}
 proc syncWindow*(m:var Model):bool =
   let active=abuChatForeground()!=0
+  if m.panel==groupsPanel:
+    follower.pauseChat()
+    return m.tickGroups(active)
   let tail=active and m.wantsChatReceipt and abuChatTail()!=0
   follower.tickChat(m,active,tail)
 
@@ -230,6 +247,9 @@ proc menu*(m:var Model) =
     return
   if cmd == 9 and m.panel == documentsPanel:
     m.refreshDocuments()
+    return
+  if cmd == 9 and m.panel == groupsPanel:
+    discard m.syncWindow()
     return
   if m.phase==exporting and cmd in [5,14,0]:
     m.cancelExport()

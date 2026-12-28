@@ -220,7 +220,8 @@ func (s *chatStore) startCollaboration(w http.ResponseWriter, r *http.Request) {
 			apiError(w, 409, "revision_conflict")
 			return
 		}
-		if provider, _, _ := model.Resolve(s.provider, b.ModelID); in.TargetBotID == "" && provider == nil {
+		models := model.Snapshot(s.provider)
+		if provider, _, _ := model.Resolve(models, b.ModelID); in.TargetBotID == "" && provider == nil {
 			missingRoleModel(w, b)
 			return
 		}
@@ -239,7 +240,7 @@ func (s *chatStore) startCollaboration(w http.ResponseWriter, r *http.Request) {
 				apiError(w, 409, "material_model_changed")
 				return
 			}
-			pp, vision, dest := model.Resolve(s.provider, target.ModelID)
+			pp, vision, dest := model.Resolve(models, target.ModelID)
 			if pp == nil {
 				missingRoleModel(w, target)
 				return
@@ -302,7 +303,7 @@ func (s *chatStore) startCollaboration(w http.ResponseWriter, r *http.Request) {
 		ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 		s.workers[k] = cancel
 		s.workersDone.Add(1)
-		go s.collaborate(ctx, cancel, run, roster, directed)
+		go s.collaborate(ctx, cancel, run, roster, directed, models)
 		writeJSON(w, 201, run)
 	})
 }
@@ -363,7 +364,7 @@ func dispatchPrompt(b Bot, roster []Bot, seen map[string]bool, text string, firs
 	}
 	return append(msgs, model.Message{Role: "user", Content: text})
 }
-func (s *chatStore) collaborate(ctx context.Context, cancel context.CancelFunc, run CollaborationRun, roster []Bot, directed []model.Message) {
+func (s *chatStore) collaborate(ctx context.Context, cancel context.CancelFunc, run CollaborationRun, roster []Bot, directed []model.Message, models model.Completer) {
 	defer s.workersDone.Done()
 	defer func() { <-dispatchSlots }()
 	defer cancel()
@@ -382,7 +383,7 @@ func (s *chatStore) collaborate(ctx context.Context, cancel context.CancelFunc, 
 		// At most four calls (sender + three receivers), each bounded by the total deadline.
 		var raw string
 		var err error
-		provider, _, _ := model.Resolve(s.provider, roles[actor].ModelID)
+		provider, _, _ := model.Resolve(models, roles[actor].ModelID)
 		if ctx.Err() == nil && provider != nil {
 			callCtx, stop := context.WithTimeout(ctx, model.DefaultCompletionTimeout)
 			messages := dispatchPrompt(roles[actor], roster, seen, text, len(run.Steps) == 0)

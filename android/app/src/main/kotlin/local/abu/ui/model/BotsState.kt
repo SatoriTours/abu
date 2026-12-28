@@ -6,6 +6,7 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import local.abu.data.Bot
 import local.abu.data.BotAvatar
+import local.abu.data.BotShare
 import local.abu.data.BotsException
 import local.abu.data.RoleModel
 import java.util.UUID
@@ -61,6 +62,8 @@ internal class BotsState(
         private set
     var conflict by mutableStateOf(false)
         private set
+    var importedDraft by mutableStateOf(false)
+        private set
     private var original by mutableStateOf<Bot?>(null)
     val editingExisting get() = original != null
     val editingBotId get() = original?.id
@@ -69,7 +72,8 @@ internal class BotsState(
     val dirty get() = fields != (original?.toFields() ?: BotFields())
     val canCreate get() = hasToken && loaded && !busy && bots.size < 32
     val canSave get() = editing && !busy && !conflict && (pendingCreate != null || fields.valid &&
-        (editingExisting || bots.size < 32))
+        (editingExisting || bots.size < 32) &&
+        (!importedDraft || fields.modelId.isEmpty() || modelsLoaded && modelFor(fields.modelId) != null))
     private var activeToken by mutableStateOf("")
     private var generation = 0
 
@@ -169,6 +173,13 @@ internal class BotsState(
         if (editing && !busy && pendingCreate == null) fields = value
     }
 
+    fun previewImport(share: BotShare) {
+        if (!editing || editingExisting || busy || pendingCreate != null) return
+        fields = BotFields(share.name, share.instructions, share.avatar, share.modelId)
+        importedDraft = true
+        error = null
+    }
+
     fun discardEditor() { if (!busy) resetEditor() }
 
     suspend fun save() {
@@ -231,6 +242,7 @@ internal class BotsState(
         original = null
         review = null
         conflict = false
+        importedDraft = false
         pendingCreate = null
         error = null
     }
@@ -267,7 +279,10 @@ internal class BotsState(
                     "bot_busy" -> "该角色正在生成回复或有排队/执行中的任务，请稍后再删除。"
                     "bot_in_use" -> "该角色关联了已生成的小程序记录，暂不能删除。"
                     "bot_not_found" -> "角色已不存在，请刷新列表。"
-                    "model_unavailable" -> "所选模型已不可用，请刷新模型目录后重新选择。"
+                    "model_unavailable" -> {
+                        if (importedDraft) pendingCreate = null
+                        "所选模型已不可用，请刷新模型目录后重新选择。"
+                    }
                     "invalid_bot", "invalid_bot_id", "body_too_large" -> "角色内容不符合限制。"
                     else -> "角色请求未确认，请检查连接后重试。"
                 }

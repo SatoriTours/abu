@@ -28,7 +28,9 @@ type HouseholdConfig struct {
 	Accounts *auth.Store
 	// Provider answers chat and task runs for every space. A nil provider keeps the model
 	// endpoints reporting model_not_configured.
-	Provider model.Completer
+	Provider      model.Completer
+	ModelSettings *ModelSettings
+	LegacyTasks   *TaskAPI
 	// Legacy is the pre-account development space. It is only reachable with DevToken, so old
 	// data is never claimed by an account and a member never reaches it.
 	Legacy http.Handler
@@ -46,18 +48,21 @@ type HouseholdConfig struct {
 // built once, on first use, from its own directory, so two accounts can share a resource id such
 // as the default role "abu" or the session "default" without sharing one record.
 type Household struct {
-	gmail    *gmailService
-	mu       sync.Mutex
-	retire   sync.RWMutex // serializes retirement with server shutdown; never held by unrelated requests
-	dir      string
-	accounts *auth.Store
-	provider model.Completer
-	legacy   http.Handler
-	devToken string
-	browser  *BrowserConfig
-	spaces   map[string]*spaceEntry
-	closed   bool
-	now      func() time.Time
+	gmail         *gmailService
+	groups        *groupService
+	mu            sync.Mutex
+	retire        sync.RWMutex // serializes retirement with server shutdown; never held by unrelated requests
+	dir           string
+	accounts      *auth.Store
+	provider      model.Completer
+	modelSettings *ModelSettings
+	legacyTasks   *TaskAPI
+	legacy        http.Handler
+	devToken      string
+	browser       *BrowserConfig
+	spaces        map[string]*spaceEntry
+	closed        bool
+	now           func() time.Time
 }
 
 type spaceEntry struct {
@@ -93,9 +98,11 @@ func NewHousehold(cfg HouseholdConfig) (*Household, http.Handler, error) {
 	}
 	h := &Household{
 		dir: cfg.Dir, accounts: cfg.Accounts, provider: cfg.Provider,
+		modelSettings: cfg.ModelSettings, legacyTasks: cfg.LegacyTasks,
 		legacy: cfg.Legacy, devToken: cfg.DevToken, browser: cfg.Browser, spaces: map[string]*spaceEntry{},
 	}
 	h.gmail = newGmail(h, cfg.Gmail)
+	h.groups = newGroupService(h)
 	for _, name := range h.accounts.PendingDeletions() {
 		if _, err := h.completeDeletion(name); err != nil {
 			log.Print("pending household account deletion: cleanup requires recovery")
@@ -131,7 +138,7 @@ func (h *Household) privateHandler() http.Handler {
 			return
 		}
 		if h.devToken != "" && subtle.ConstantTimeCompare([]byte(token), []byte(h.devToken)) == 1 {
-			if strings.HasPrefix(r.URL.Path, "/api/gmail/") || isPlanPath(r.URL.Path) || r.URL.Path == "/api/task-events" {
+			if strings.HasPrefix(r.URL.Path, "/api/gmail/") || isPlanPath(r.URL.Path) || r.URL.Path == "/api/task-events" || r.URL.Path == modelConfigPath || groupPath(r.URL.Path) {
 				apiError(w, 401, "unauthorized")
 				return
 			}
@@ -140,6 +147,10 @@ func (h *Household) privateHandler() http.Handler {
 				return
 			}
 			h.legacy.ServeHTTP(w, r)
+			return
+		}
+		if r.URL.Path == modelConfigPath {
+			h.serveModelConfig(w, r, token)
 			return
 		}
 		username, ok := h.accounts.Authenticate(token)
@@ -151,6 +162,10 @@ func (h *Household) privateHandler() http.Handler {
 				return
 			}
 			apiError(w, 401, "unauthorized")
+			return
+		}
+		if groupPath(r.URL.Path) {
+			h.groups.handler.ServeHTTP(w, r)
 			return
 		}
 		if strings.HasPrefix(r.URL.Path, "/api/gmail/") {
@@ -179,6 +194,19 @@ func (h *Household) privateHandler() http.Handler {
 			apiError(w, 401, "unauthorized")
 		}
 	})
+}
+
+func (h *Household) wakeModelWorkers() {
+	if h.legacyTasks != nil {
+		h.legacyTasks.notify()
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	for _, entry := range h.spaces {
+		if entry.space != nil && entry.space.Tasks != nil {
+			entry.space.Tasks.notify()
+		}
+	}
 }
 
 // appDataPath reports the private routes an application page calls with its own short-lived
@@ -394,6 +422,9 @@ func (h *Household) completeDeletion(name string) (accepted bool, err error) {
 		return true, err
 	}
 	h.gmail.retire(name)
+	if err := h.groups.eraseAccount(name); err != nil {
+		return true, err
+	}
 	if err := RemoveBrowserAccountState(filepath.Join(h.dir, "household", name)); err != nil {
 		return true, err
 	}
@@ -405,6 +436,7 @@ func (h *Household) completeDeletion(name string) (accepted bool, err error) {
 
 func (h *Household) Shutdown(ctx context.Context) error {
 	gmailErr := h.gmail.shutdown(ctx)
+	groupErr := h.groups.shutdown(ctx)
 	h.retire.Lock()
 	defer h.retire.Unlock()
 	h.mu.Lock()
@@ -414,7 +446,7 @@ func (h *Household) Shutdown(ctx context.Context) error {
 		names = append(names, name)
 	}
 	h.mu.Unlock()
-	errs := []error{gmailErr}
+	errs := []error{gmailErr, groupErr}
 	for _, name := range names {
 		errs = append(errs, h.stopSpace(ctx, name))
 	}

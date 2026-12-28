@@ -58,6 +58,15 @@ static void markers(FILE *out, GtkWidget *widget, GtkWidget *root, char **needle
 
 static void walk(FILE *out, GtkWidget *widget, GtkWidget *root, char **needles) {
     if (!gtk_widget_get_mapped(widget)) return;
+    if (GTK_IS_ENTRY(widget)) {
+        GtkEntry *entry=GTK_ENTRY(widget);
+        const char *cue=gtk_entry_get_placeholder_text(entry);
+        if (!g_strcmp0(cue,"家庭账号密码") || !g_strcmp0(cue,"家庭邀请码") ||
+            !g_strcmp0(cue,"模型 API Key"))
+            fprintf(out,"credential\t%s\t%d\t%d\n",cue,
+                !gtk_entry_get_visibility(entry) && gtk_entry_get_input_purpose(entry)==GTK_INPUT_PURPOSE_PASSWORD,
+                gtk_entry_get_text_length(entry)==0);
+    }
     if (GTK_IS_TEXT_VIEW(widget)) {
         markers(out,widget,root,needles,viewport(widget,root));
         if (gtk_text_view_get_editable(GTK_TEXT_VIEW(widget))) {
@@ -75,7 +84,8 @@ static void walk(FILE *out, GtkWidget *widget, GtkWidget *root, char **needles) 
             const char *type=GTK_IS_BUTTON(widget)?"button":GTK_IS_LABEL(widget)?"label":
                 GTK_IS_ENTRY(widget)?"entry":GTK_IS_SCROLLED_WINDOW(widget)?"scroll":GTK_IS_SCROLLBAR(widget)?"bar":
                 gtk_text_view_get_editable(GTK_TEXT_VIEW(widget))?"edit":"view";
-            const char *label=(GTK_IS_BUTTON(widget) || GTK_IS_LABEL(widget))?caption(widget):"";
+            const char *label=(GTK_IS_BUTTON(widget) || GTK_IS_LABEL(widget))?caption(widget):
+                GTK_IS_ENTRY(widget)?gtk_entry_get_placeholder_text(GTK_ENTRY(widget)):"";
             fprintf(out,"%s\t%.0f\t%.0f\t%.0f\t%.0f\t%.0f\t%.0f\t%.0f\t%.0f\t%d\t%s\n",
                 type,b.origin.x,b.origin.y,b.size.width,b.size.height,p.origin.x,p.origin.y,p.size.width,
                 p.size.height,gtk_widget_is_sensitive(widget),label?label:"");

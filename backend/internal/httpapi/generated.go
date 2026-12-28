@@ -347,7 +347,7 @@ func (g *Generated) fail() {
 
 // runNext is called by the existing worker, never by a second worker or an HTTP request.
 func (g *Generated) runNext(parent context.Context, provider model.Completer, timeout, draftTimeout time.Duration) bool {
-	if g == nil || parent.Err() != nil {
+	if g == nil || provider == nil || parent.Err() != nil {
 		return false
 	}
 	g.mu.Lock()

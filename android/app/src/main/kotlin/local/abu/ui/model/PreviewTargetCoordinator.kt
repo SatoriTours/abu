@@ -4,6 +4,7 @@ import local.abu.data.Bot
 import local.abu.data.ChatClient
 import local.abu.data.ChatException
 import local.abu.data.ChatSessionInfo
+import local.abu.data.DEFAULT_SESSION_ID
 import local.abu.data.RoleModel
 
 /** Production session port; tests provide the same contract over a fake HTTP client and store. */
@@ -117,7 +118,7 @@ internal class PreviewTargetCoordinator(
 
         val ensured = try {
             ensureSessionForRequest(
-                seed = choice().sessionSeed(),
+                seed = if (targetSession == DEFAULT_SESSION_ID) choice().sessionSeed() else SessionModelSeed(null, null),
                 state = {
                     SessionRequestState(
                         info = sessions.info(targetBot, targetSession),
@@ -130,6 +131,13 @@ internal class PreviewTargetCoordinator(
                 isStillCurrent = { current() },
                 isUnauthorized = {
                     (it as? ChatException)?.let { e -> e.statusCode == 401 || e.code == "unauthorized" } == true
+                },
+                loadSessionInfo = {
+                    val loaded = chat.listSessions(capturedToken, targetBot)
+                    if (!current()) throw PreviewTargetChanged()
+                    val info = loaded.first { it.id == targetSession }
+                    sessions.upsertSession(targetBot, info)
+                    info
                 },
             )
         } catch (_: PreviewTargetChanged) {

@@ -20,6 +20,7 @@ now = "2026-12-12T09:40:00Z"
 calls = []
 unsafe = []
 resets = []
+registrations = []
 lock = threading.Lock()
 
 
@@ -63,6 +64,32 @@ class Api(BaseHTTPRequestHandler):
             data = json.loads(self.rfile.read(int(self.headers["Content-Length"])) or b"{}")
         if self.headers.get("Cookie") or self.headers.get("Proxy-Authorization"):
             unsafe.append("ambient state")
+        if path == "/api/auth/register":
+            assert self.command == "POST" and not route.query
+            assert not self.headers.get("Authorization")
+            assert set(data) == {"username", "password", "inviteCode"}
+            user = data["username"]
+            registrations.append(user)
+            assert data["password"] == " test-only "
+            invitation = "i" * 257 if user == "new-member" else "fixture-invite"
+            if data["inviteCode"] != invitation:
+                return self.reply(dict(error="invalid_invite"), 403)
+            errors = {
+                "reg-closed": (403, "registration_closed"),
+                "reg-taken": (409, "username_taken"),
+                "reg-reserved": (409, "space_reserved"),
+                "reg-password": (400, "invalid_password"),
+                "reg-limited": (429, "too_many_attempts"),
+                "reg-error": (503, "fixture-invite"),
+            }
+            if user in errors:
+                status, code = errors[user]
+                return self.reply(dict(error=code), status)
+            if user == "reg-reset":
+                self.close_connection = True
+                return
+            return self.reply(dict(username=user, token="fixture-" + user),
+                              200 if user == "reg-status" else 201)
         if path == "/api/auth/login":
             if self.headers.get("Authorization"):
                 unsafe.append("login auth")
@@ -97,7 +124,7 @@ class Api(BaseHTTPRequestHandler):
                 self.send_header("Content-Length", "0")
                 self.end_headers()
                 return
-            return self.reply(dict(username=user if user != "mismatch" else "other"))
+            return self.reply(dict(username=user if user not in ("mismatch", "reg-identity") else "other"))
         if path == "/api/auth/logout":
             return self.reply(None, 204)
         if user == "expired" or user in revoked:
@@ -381,6 +408,12 @@ if __name__ == "__main__":
             assert len(cancelled) == 6 and len(disconnected) == 1
             assert ("POST", "/api/auth/logout") in calls
             print("fixture: no redirect or duplicate POST; scoped cancel and logout confirmed")
+            assert registrations == ["reg-invite", "reg-closed", "reg-taken", "reg-reserved",
+                                     "reg-password", "reg-limited", "reg-error", "reg-reset",
+                                     "reg-status", "reg-identity", "new-member"]
+            assert [("POST", "/api/auth/register"), ("GET", "/api/auth/me"), ("GET", "/api/bots"),
+                    ("GET", "/api/chat/sessions"), ("GET", "/api/chat/messages")] == calls[-6:-1]
+            print("fixture: exact registration POST count, verified identity before chat")
         finally:
             server.shutdown()
             thread.join()

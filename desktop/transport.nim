@@ -1,7 +1,7 @@
 ## Only the network thread touches sockets. Jobs contain immutable snapshots,
 ## never a reference to the window or the UI model.
 import std/[atomics, json, monotimes, strutils, times, uri, unicode, os, tempfiles, locks, sets]
-import ./[protocol,services,materials,document_file]
+import ./[protocol,services,materials,document_file,model_config]
 when defined(windows):
   import std/httpcore
   # WinHTTP already handles asynchronous I/O. On the network worker the
@@ -40,6 +40,7 @@ type
     remoteSearch*: bool
     exportPath*: string
     lookupTicket*: LookupTicket
+    group*: GroupCall
   ExportOutput = ref object
     file: File
   MissingChat* = enum noMissingChat, missingBot, missingSession, missingSyncRoute
@@ -64,6 +65,8 @@ type
     roles*: seq[Choice]
     target*: Hit
     document*: DocumentResult
+    config*: ModelConfig
+    group*: GroupResult
     code*: string
   Unauthorized = object of CatchableError
   Conflict = object of CatchableError
@@ -143,17 +146,25 @@ const
   # Go may send one delta frame per rune as well as the terminal message.
   documentStreamBytes = documentFrameBytes + 16000 * (6 + "event: delta\ndata: {\"delta\":\"\"}\n\n".len)
 
+proc credentialPath(phase: Phase): string =
+  if phase == registering: "auth/register" else: "auth/login"
+
 proc exchange(client: NativeClient, job: Job, path, token: string,
               body = "", post = false, verb=HttpGet, binary=false, messageRows=0): Future[JsonNode] {.async.} =
   require(activeEpoch() == job.epoch)
   # Endpoint and authentication are a single immutable job snapshot. Only
-  # /auth/login + its same-origin /auth/me can run before a binding exists.
-  if job.phase==signingIn:
-    require((path=="auth/login" and token=="") or (path=="auth/me" and token!=""))
+  # A credential POST and its same-origin /auth/me can run before a binding exists.
+  if job.phase in {signingIn,registering}:
+    require((path == credentialPath(job.phase) and post and token == "") or
+      (path == "auth/me" and not post and verb == HttpGet and token != ""))
   else:
     require(job.binding.matches(job.server,job.username,job.token))
     if path==todoPath & "/data": require(token!=job.token and opaque(token,140))
     else: require(token==job.token)
+  if path == modelConfigPath:
+    require(not post and not binary and origin(job.server,defined(abuLoopback)) == job.server and
+      ((job.phase == readingModelConfig and verb == HttpGet and body == "") or
+       (job.phase == savingModelConfig and verb == HttpPut and body != "")))
   let stream = job.phase == streaming and path=="chat/replies/stream"
   let picture = job.phase==business and job.op==webScreen
   let accept = if stream: "text/event-stream" elif picture: "image/jpeg" else: "application/json"
@@ -189,17 +200,31 @@ proc exchange(client: NativeClient, job: Job, path, token: string,
   let lookupRead = (job.phase in {searching,locating} and (job.remoteSearch or job.target.remote)) or
     job.phase in {exporting,loadingSummary,handoffWork} or lookupStream
   let missing = lookupRead and code in [400,403,404,405,501] or job.phase in {following,loadingSessions,loadingPage} and code in [404,405]
+  if job.phase == registering and path == "auth/me": require(code == 200)
   if code == 401: raise newException(Unauthorized, "unauthorized")
   let docExchange = job.phase == documentWork or job.documentTurn != ""
   let docError = docExchange and code notin [200,201]
-  if code == 409 and not docError: raise newException(Conflict,"conflict")
+  let registerPost = job.phase == registering and path == "auth/register"
+  let registerError = registerPost and code in [400,403,404,405,409,413,429]
+  let configError = path == modelConfigPath and code != 200
+  let groupError = job.phase == groupWork and code notin [200,201]
+  let createConflict = job.phase in {creating,creatingRole} and code == 409
+  let codedError = registerError or configError or createConflict or groupError
+  if code == 409 and not (docError or codedError): raise newException(Conflict,"conflict")
   if job.phase == signingOut:
     require(code == 204)
     return nil
-  require(missing or docError or code == 200 or (code == 201 and
-    (job.phase in {posting,creating,creatingRole,business,handoffWork} or
-     (job.phase == documentWork and job.document.kind in {docUpload,docCopy}))))
+  if registerPost:
+    require(code == 201 or registerError)
+  else:
+    require(missing or docError or codedError or code == 200 or (code == 201 and
+      (job.phase in {posting,creating,creatingRole,business,handoffWork,groupWork} or
+       (job.phase == documentWork and job.document.kind in {docUpload,docCopy}))))
   let mime=contentType.split(';',1)[0].toLowerAscii
+  if codedError and (mime != accept or (not groupError and code notin [400,403,409])):
+    var error = newException(ServiceError,"request rejected")
+    error.status = code
+    raise error
   require(missing or docError or mime == accept)
   if docError and mime != "application/json":
     var error = newException(ServiceError,"document request failed")
@@ -207,7 +232,9 @@ proc exchange(client: NativeClient, job: Job, path, token: string,
     raise error
   let documentStream = stream and job.documentTurn != ""
   let byteLimit =
-    if docError or missing: 4096
+    if docError or missing or codedError: 4096
+    elif path == modelConfigPath: 96 * 1024
+    elif job.phase == groupWork: 512 * 1024
     elif documentStream: documentStreamBytes
     elif messageRows > 0: messageRows * chatMessageBytes + 1024
     elif path.startsWith("chat/messages/") or (docExchange and job.phase in {posting,editing}):
@@ -230,8 +257,8 @@ proc exchange(client: NativeClient, job: Job, path, token: string,
       if not more: break
     require(activeEpoch() == job.epoch)
     received += chunk.len
-    if docError and received > 4096:
-      var error = newException(ServiceError,"document request failed")
+    if (docError or codedError) and received > byteLimit:
+      var error = newException(ServiceError,"request rejected")
       error.status = code
       raise error
     require(received <= byteLimit)
@@ -251,6 +278,19 @@ proc exchange(client: NativeClient, job: Job, path, token: string,
         of "done": return event.data
         else: raise newException(IOError, "stream error")
     else: data.add chunk
+  if codedError:
+    var error = newException(ServiceError,"request rejected")
+    error.status = code
+    try:
+      let reason = parseJson(data){"error"}.getStr
+      if reason in ["invalid_username","invalid_password","registration_closed","space_reserved",
+                    "invalid_request","invalid_model_config","model_key_required","model_config_changed",
+                    "model_unavailable","group_not_found","group_invite_not_found","group_recipient_not_found",
+                    "group_owner_required","group_member_limit","group_bot_limit","group_limit","group_history_full",
+                    "group_message_changed","group_roster_changed","bot_not_found"]:
+        error.code = reason
+    except CatchableError: discard
+    raise error
   if docError:
     var error = newException(ServiceError,"document request failed")
     error.status = code
@@ -334,6 +374,10 @@ proc execute(client: NativeClient, job: Job, exportFile:ExportOutput=nil): Futur
   let scope = job.scope
   result = Update(epoch:job.epoch, phase:job.phase, status:200)
   case job.phase
+  of groupWork:
+    let route=job.group.groupRoute()
+    let data=await client.exchange(job,route.path,job.token,job.body,verb=route.verb)
+    result.group=parseGroupResult(data,job.group)
   of following:
     require(validId(scope.bot) and validId(scope.session))
     if job.control!="":
@@ -450,9 +494,9 @@ proc execute(client: NativeClient, job: Job, exportFile:ExportOutput=nil): Futur
     let me = await client.exchange(job,"auth/me",job.token)
     require(me.field("username") == job.username)
     result.token = job.token
-  of signingIn:
-    let login = await client.exchange(job, "auth/login", "", job.body, true)
-    result.token = login.identity(job.username)
+  of signingIn,registering:
+    let credentials = await client.exchange(job, credentialPath(job.phase), "", job.body, true)
+    result.token = credentials.identity(job.username)
     let me = await client.exchange(job,"auth/me",result.token)
     require(me.field("username") == job.username)
   of signingOut: discard await client.exchange(job,"auth/logout",job.token, post=true)
@@ -460,11 +504,32 @@ proc execute(client: NativeClient, job: Job, exportFile:ExportOutput=nil): Futur
     result.list = choices(await client.exchange(job,"bots",job.token))
   of loadingModels:
     result.list = models(await client.exchange(job,"bots/models",job.token))
+  of readingModelConfig:
+    result.config = (await client.exchange(job,modelConfigPath,job.token)).modelConfig()
+  of savingModelConfig:
+    require(job.binding.matches(job.server,job.username,job.token))
+    let me = await client.exchange(job,"auth/me",job.token)
+    if me.field("username") != job.username: raise newException(Unauthorized,"identity changed")
+    result.config = (await client.exchange(job,modelConfigPath,job.token,job.body,verb=HttpPut)).modelConfig()
+    var expected = parseJson(job.body).expectedModelConfig()
+    require(result.config.revision != expected.revision)
+    expected.revision = result.config.revision
+    require(result.config == expected)
   of creatingRole:
+    let requested = parseJson(job.body)
+    let modelId = requested.opt("modelId")
+    if modelId != "":
+      let catalog = models(await client.exchange(job,"bots/models",job.token))
+      if catalog.label(modelId) == "":
+        var error = newException(ServiceError,"role model unavailable")
+        error.status = 409
+        error.code = "model_unavailable"
+        raise error
     let j = await client.exchange(job,"bots",job.token,job.body,true)
     let item = j.choice()
-    let requested = parseJson(job.body)
-    require(item.id == requested.field("id") and item.label == requested.field("name"))
+    require(item.id == requested.field("id") and item.label == requested.field("name") and
+      item.face == requested.field("avatar") and item.modelId == modelId and
+      j.field("instructions") == requested.field("instructions"))
     result.list = @[item]
   of loadingSessions:
     let j = await client.exchange(job,"chat/sessions?botId=" & scope.bot,job.token)

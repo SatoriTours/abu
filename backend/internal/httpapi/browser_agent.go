@@ -66,7 +66,8 @@ func (b *Browser) runAgentTask(ctx context.Context, session *browserSession, tas
 	if _, ok := b.readOnlyAdapter(currentURL); !ok {
 		return "manual_required", true, nil
 	}
-	if b.provider == nil {
+	provider := model.Snapshot(b.provider)
+	if provider == nil {
 		return "", false, errBrowserNoModel
 	}
 	snapshot, err := b.agentSnapshot(ctx, session)
@@ -81,7 +82,7 @@ func (b *Browser) runAgentTask(ctx context.Context, session *browserSession, tas
 		onStep(1)
 	}
 	prompt := fmt.Sprintf("Task: %s\nReviewed read-only page text:\n%s", task.Content, projected)
-	reply, err := b.provider.Complete(ctx, []model.Message{
+	reply, err := provider.Complete(ctx, []model.Message{
 		{Role: "system", Content: browserAgentSystemPrompt},
 		{Role: "user", Content: prompt},
 	})

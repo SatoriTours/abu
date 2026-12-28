@@ -168,7 +168,7 @@ internal fun JsonObject.responseBotId(expected: String?): String {
     return id
 }
 
-private fun validBotText(name: String, instructions: String): Boolean =
+internal fun validBotText(name: String, instructions: String): Boolean =
     name.isNotBlank() && botCodePoints(name) in 1..40 && botCodePoints(instructions) in 0..4000
 
 internal fun botCodePoints(text: String): Int {

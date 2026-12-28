@@ -5,7 +5,7 @@ import leaf/core as core
 import leaf/ui/[avatar, gallery_image, gallery]
 import ./layout
 import ./[platform, reading, vault, features, ownership]
-import ./[client, protocol]
+import ./[client, protocol, model_config, bot_share]
 
 when defined(abuDistribution) and (defined(abuLoopback) or not defined(release)):
   {.error:"Only non-loopback release builds may be packaged".}
@@ -52,6 +52,7 @@ else:
   proc abuChatWatch(enabled:cint) {.importc,cdecl.}
   proc abuChatDue():cint {.exportc,cdecl.} =
     let active=abuChatForeground()!=0
+    if last.panel==groupsPanel:return cint(last.groupRefreshDue(active))
     let tail=active and last.wantsChatReceipt and abuChatTail()!=0
     cint(follower.chatDue(active,tail))
 
@@ -172,6 +173,9 @@ proc primaryButton(label,key:string,click:Callback,off=false):Node =
 proc status(m: Model): string =
   case m.phase
   of signingIn: "正在登录…"
+  of registering: "正在注册并核对身份…"
+  of readingModelConfig: "正在读取模型配置…"
+  of savingModelConfig: "正在保存模型配置…"
   of signingOut: "正在注销…"
   of loadingRoles, creatingRole, loadingSessions, creating, loadingPage: "正在加载…"
   of posting: "正在发送…"
@@ -214,11 +218,17 @@ proc chatRole(m:Model):Choice =
 
 proc loginForm(m: Model, store: Store): Node =
   let busy = m.phase != idle
-  let submit = action(store, model.login())
-  let form = formCard(@[
+  let shortRegister = m.registerMode and m.room < 590
+  let submit = action(store):
+    if model.registerMode: model.register()
+    else: model.login()
+  var fields = @[
     row(@[portrait(Choice(id:"abu",label:"布灵"),"face",44),
-      column(@[titleText("布灵  ·  Abu","brand"),text("登录家庭账号",key="title",variant="secondary")],
-        key="titles",styles=style({"gap":"4"}))],key="identity",styles=line),
+      column(@[titleText("布灵  ·  Abu","brand"),
+        text((if m.registerMode:"注册家庭账号" else:"登录家庭账号"),key="title",variant="secondary")],
+        key="titles",styles=style({"gap":"4"})),
+      leaf.button((if m.registerMode:"返回登录" else:"注册"),key="auth-mode",variant="ghost",
+        disabled=busy,onClick=action(store,model.toggleRegistration()))],key="identity",styles=line),
     divider("top-line"),
     ui.label("服务器地址", key="server-label"),
     ui.input(m.server, key="server", placeholder="https://abu.example.com", disabled=busy,
@@ -226,20 +236,27 @@ proc loginForm(m: Model, store: Store): Node =
     ui.label("账号", key="name-label"),
     ui.input(m.username, key="username", placeholder="家庭账号", disabled=busy,
       onChange=action(store, model.loginField("username",e.value))),
-    ui.label("密码", key="password-label"),
+    ui.label((if m.registerMode:"密码（8–128 字节）" else:"密码"), key="password-label"),
     ui.input(m.password, key="password", placeholder="家庭账号密码", disabled=busy,
-      resetToken=m.reset, onChange=action(store, model.loginField("password",e.value)), onSubmit=submit),
+      resetToken=m.reset, onChange=action(store, model.loginField("password",e.value)),
+      onSubmit=(if m.registerMode:nil else:submit))]
+  if m.registerMode:
+    fields.add ui.label("邀请码", key="invite-label")
+    fields.add ui.input(m.inviteCode, key="invite", placeholder="家庭邀请码", disabled=busy,
+      resetToken=m.reset, onChange=action(store,model.loginField("invite",e.value)), onSubmit=submit)
+  fields.add @[
     ui.checkbox((if available():"记住登录和草稿" else:"无安全存储 · 仅限本次会话"),m.remember,
       key="remember",disabled=not available() or busy,
       onChange=action(store,(model.remember=not model.remember))),
-    primaryButton("登录","login",submit,busy),
+    primaryButton((if m.registerMode:"注册并进入" else:"登录"),"login",submit,busy),
     text(m.status,key="status",variant="secondary",styles=style({"width":"full","min_height":"18"})),
     row(@[menuButton(store,busy),
       leaf.button("服务器与选项",key="servers",variant="ghost",disabled=busy,
         onClick=action(store,model.openSettings())),themeButton(m,store)],
-      key="options",styles=style({"gap":"6","width":"full","align":"center","justify":"center"}))],
-    "login-form",style({"width": $clamp(m.width-32,300,380),"padding":"24",
-      "gap":(if m.room<590:"6" else:"11")}))
+      key="options",styles=style({"gap":"6","width":"full","align":"center","justify":"center"}))]
+  let form = formCard(fields,"login-form",style({"width": $clamp(m.width-32,300,380),
+    "padding":(if shortRegister:"14" else:"24"),
+    "gap":(if shortRegister:"3" elif m.room<590:"6" else:"11")}))
   column(@[form],key="login-page",styles=style({"width":"full","height": $(m.room-4),
     "align":"center","justify":"center"}))
 
@@ -273,8 +290,10 @@ proc returnToChat(store:Store):Node =
 proc roleList(m:Model,store:Store):seq[Node] =
   let createRole=action(store):
     if model.navigationLocked or model.phase!=idle:return
+    if model.panel in {modelSettings,sharedModels}: model.closeModelSettings()
     model.panel=home
     model.editingRole=true
+    model.clearRoleImport()
     model.note=""
   let global=action(store):
     if model.canShortcut and model.bound:
@@ -292,6 +311,8 @@ proc roleList(m:Model,store:Store):seq[Node] =
   let create=iconKey("新建角色","add-role",ButtonIcon.plus,createRole,
     m.navigationLocked or m.phase!=idle or m.editingRole or m.roles.len>=32,UiVariant.outline)
   result.add row(@[searchButton,create],key="actions",styles=style({"width":"full","gap":"8","px":"4","align":"center"}))
+  result.add leaf.button("群聊与邀请",key="groups",variant="outline",styles=style({"width":"full"}),
+    disabled=not m.bound or m.phase!=idle or m.navigationLocked,onClick=action(store,model.openGroups()))
   result.add divider("roles-rule")
   result.add text("聊天角色",key="recent-heading",variant="secondary",
     styles=style({"width":"full","px":"10","height":"20"}))
@@ -365,8 +386,8 @@ proc docNode(doc:Reading,store:Store,key:string,height:float64):Node =
 proc tool(label,key:string,click:Callback,off=false):Node =
   leaf.button(label,key=key,variant="ghost",styles=compact,disabled=off,onClick=click)
 
-proc back(store:Store):Node =
-  tool("返回","back",action(store,model.goBack()))
+proc back(store:Store,off=false):Node =
+  tool("返回","back",action(store,model.goBack()),off)
 
 when not defined(windows):
   proc abuLeaveConfirmation() {.importc,cdecl.}
@@ -636,8 +657,57 @@ proc roleEditor(m: Model, store: Store): Node =
     model.editingRole = false
     model.roleName = ""
     model.instructions = ""
+    model.clearRoleImport()
     model.note = ""
   let busy = m.phase != idle
+  if m.importingRole:
+    let back = action(store):
+      model.clearRoleImport()
+      inc model.reset
+      model.note = ""
+    let data = m.importedRole
+    var items = @[titleText("导入角色","import-title")]
+    if data.name == "":
+      items.add text("粘贴一整行 ABU-BOT-1 分享文本。",key="import-help",styles=bodyStyle())
+      items.add ui.textarea(m.importText,key="import-text",placeholder="ABU-BOT-1:",height=145,
+        disabled=busy,resetToken=m.reset,onChange=action(store,(
+          if not model.editingRole or not model.importingRole or model.phase!=idle: return
+          if e.value.len <= maxBotShareBytes:
+            model.importText=e.value
+            model.note=""
+          else:
+            model.importText=""
+            model.note="分享文本最多 64 KiB"
+            inc model.reset)))
+      items.add row(@[tool("返回","close-import",back,busy),
+        leaf.button("预览角色",key="preview-import",disabled=busy or m.importText=="",
+          onClick=action(store,model.previewRoleImport()))],key="import-actions",styles=line)
+    else:
+      let label = m.catalogItems.label(data.modelId)
+      let available = data.modelId == "" or label != ""
+      items.add row(@[portrait(Choice(id:"",label:data.name,face:data.avatar),"import-avatar",40),
+        text(data.name,key="import-name",styles=bodyStyle())],key="import-identity",styles=line)
+      items.add text("头像 " & data.avatar & " · 模型 " &
+        (if data.modelId == "":"服务默认" elif label != "":label else:data.modelId & "（不可用）"),
+        key="import-model",styles=bodyStyle())
+      items.add text("角色设定",key="import-instructions-label",variant="secondary")
+      if data.instructions == "":
+        items.add text("无角色设定",key="import-empty",styles=bodyStyle())
+      else:
+        items.add docNode(Reading(view:DocumentView(text:newlineText(data.instructions))),
+          store,"import-instructions",m.space(300))
+      if not available and not busy:
+        items.add tool("刷新模型目录","refresh-import",action(store,model.fetchModels()))
+      let retry = action(store):
+        model.importedRole=BotShare()
+        inc model.reset
+        model.note=""
+      items.add row(@[tool("返回粘贴","edit-import",retry,busy),
+        leaf.button("确认创建新角色",key="confirm-import",disabled=busy or not available,
+          onClick=action(store,model.confirmRoleImport()))],key="import-actions",styles=line)
+    items.add text(m.status,key="import-status",variant="secondary")
+    return column(@[ui.scrollArea(ui.scrollAreaContent(items,"import-content"),m.space(50),"import-scroll")],
+      key="role-import",styles=style({"width":"0","flex_grow":"1","padding":"18","gap":"8"}))
   column(@[
     (if m.compact:row(@[menuButton(store,m.navigationLocked),titleText("新建角色","title")],key="create-head",styles=line) else:titleText("新建角色","title")),
     text("名称", key="name-label", variant="secondary"),
@@ -647,6 +717,7 @@ proc roleEditor(m: Model, store: Store): Node =
     ui.textarea(m.instructions, key="instructions", height=220, disabled=busy,
       onChange=action(store, (model.instructions = e.value))),
     row(@[leaf.button("取消", key="cancel", variant="ghost", disabled=busy, onClick=cancel),
+      tool("粘贴导入","start-import",action(store,(model.importingRole=true;model.note="")),busy),
       leaf.button("创建角色", key="create", disabled=busy, onClick=action(store, model.newRole()))],
       key="controls", styles=line),
     text(m.status,key="status",variant="secondary")], key="role-form",
@@ -756,6 +827,8 @@ proc conversation(m:Model,store:Store):Node =
   column(@[header,divider("header-rule"),lane],key="chat",variant="primary",
     styles=style({"width":"0","flex_grow":"1","align":"center","height": $(m.room-3)}))
 
+include groups_view
+
 proc rootView(m:Model,store:Store):Node =
   if m.phase == restoring: return column(@[text("正在核对身份…",key="restore")],key="restoring")
   if m.token == "" and m.panel != settings: return loginForm(m,store)
@@ -764,6 +837,7 @@ proc rootView(m:Model,store:Store):Node =
   if m.editingRole:nodes.add roleEditor(m,store)
   elif m.panel in {servicesPanel,serviceMenu}:nodes.add servicePage(m,store)
   elif m.panel == documentsPanel:nodes.add documentScreen(m,store)
+  elif m.panel == groupsPanel:nodes.add groupScreen(m,store)
   elif m.panel in {home,navigation,historyPanel}:
     nodes.add conversation(m,store)
     if m.panel==historyPanel:nodes.add history(m,store)
@@ -788,8 +862,8 @@ let Desktop = defineComponent[int, Store]("Desktop",
       m.desk.form==overview and m.desk.image!="" and m.desk.control!=""))
     abuComposer(cint(m.token != "" and m.panel == home and not m.editingRole and not m.older),m.revision)
     var children = @[host(rootView(m,store))]
-    let watching=m.bound and m.ready and not m.syncDisabled and m.phase==idle and m.checkFrom==idle and
-        not m.editingRole and m.panel in {home,historyPanel}
+    let watching=m.bound and (m.panel==groupsPanel or (m.ready and not m.syncDisabled and m.phase==idle and m.checkFrom==idle and
+        not m.editingRole and m.panel in {home,historyPanel}))
     when defined(windows):
       if watching:children.add component(ChatWatch,store,key="chat-watch")
     else:

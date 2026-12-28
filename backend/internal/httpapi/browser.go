@@ -362,7 +362,7 @@ func (b *Browser) status(w http.ResponseWriter, r *http.Request) {
 		view.Session = b.sessionViewLocked(browserTemporaryIdentity)
 		views = append(views, view)
 	}
-	response := browserStatusView{Enabled: true, MaxSteps: b.cfg.MaxSteps, TimeoutSeconds: int(b.cfg.Timeout.Seconds()), ModelConfigured: b.provider != nil, Identities: views}
+	response := browserStatusView{Enabled: true, MaxSteps: b.cfg.MaxSteps, TimeoutSeconds: int(b.cfg.Timeout.Seconds()), ModelConfigured: model.Snapshot(b.provider) != nil, Identities: views}
 	b.mu.Unlock()
 	writeJSON(w, http.StatusOK, response)
 }

@@ -119,6 +119,22 @@ class ConnectionModelPreferencesTest {
     }
 
     @Test
+    fun existingEmptySessionsKeepTheirRoleModel() = runTest {
+        val seed = ConnectionModelChoice(ConnectionModelMode.SELECTED, "fast").sessionSeed()
+        val existing = ChatSessionInfo("custom", "abu", "旧对话", "2026-12-28T00:00:00Z", "")
+        assertEquals(SessionSnapshotGate.NOT_NEEDED, sessionSnapshotGate(seed, existing, false, true))
+        val result = ensureSessionForRequest(
+            seed = seed,
+            state = { SessionRequestState(null, false, true) },
+            loadHistory = { error("history is already loaded") },
+            writeSnapshot = { _, _ -> error("existing empty default session must remain unchanged") },
+            isStillCurrent = { true },
+            loadSessionInfo = { existing.copy(id = "default") },
+        )
+        assertEquals(SessionEnsureResult.NotNeeded, result)
+    }
+
+    @Test
     fun ensureLoadsColdHistoryThenWritesSnapshotBeforePost() = runTest {
         var loaded = false
         var hasMessages = false

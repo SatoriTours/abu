@@ -1,4 +1,6 @@
 # Included by abu.nim; the Leaf owner stays the sole writer.
+include model_settings_view
+
 proc route(store:Store,p:Panel):Callback =
   action(store):
     if model.navigationLocked or model.panel == documentsPanel: return
@@ -64,8 +66,7 @@ proc serverRow(store:Store,server:string,i:int):Node =
     if model.phase!=idle or model.token!="":return
     model.server = server
     model.username = ""
-    model.password = ""
-    inc model.reset
+    model.clearCredentials()
     model.goBack()
   tool(server.short(50),"server-" & $i,pick)
 
@@ -74,6 +75,8 @@ proc details(m:Model,store:Store):Node =
   let name = m.roles.label(m.scope.bot) & " / " & m.sessions.label(m.scope.session)
   let heading = case m.panel
     of settings: "设置与服务器"
+    of modelSettings: "模型设置"
+    of sharedModels: "模型设置"
     of management: "管理对话"
     of search: "查找消息"
     of exportPanel: "导出会话"
@@ -228,6 +231,7 @@ proc details(m:Model,store:Store):Node =
               model.note = "安全存储不可用，仅本次会话"
         items.add tool((if m.remember:"清除保存的登录和草稿" else:"记住登录和文字草稿"),"remember",toggle)
       addButton("角色、任务与服务", "tools",model.newDesk())
+      addButton("模型设置","model-settings",model.openModelSettings())
       addButton("注销后切换服务器","switch",model.logout())
     else:
       items.add text("最近使用的服务器",key="recent")
@@ -255,6 +259,10 @@ proc details(m:Model,store:Store):Node =
         styles=style({"width":"full","px":"8","py":"3"}))
     when defined(abuDistribution):
       items.add text("AbuDesktop.Release:" & version & " · 本地更新见包内 README.txt",key="version",variant="secondary")
+  of modelSettings:
+    items = modelPreferencesView(m,store)
+  of sharedModels:
+    items = sharedModelsView(m,store)
   of editForm:
     items.add ui.textarea(m.editText,key="edited",height=180,
       onChange=action(store,(model.editText=e.value)))
@@ -316,8 +324,8 @@ proc details(m:Model,store:Store):Node =
   if body == nil:
     if items.len == 0: items.add text("该消息已变化，请返回刷新。",key="gone")
     body = ui.scrollArea(ui.scrollAreaContent(items,"items"),m.space(148),"details-" & $m.panel)
-  var top = @[titleText(heading,"panel-heading",true),back(store)]
-  if m.compact or m.token == "": top.insert(menuButton(store),0)
+  var top = @[titleText(heading,"panel-heading",true),back(store,m.phase==savingModelConfig)]
+  if m.compact or m.token == "": top.insert(menuButton(store,m.phase==savingModelConfig),0)
   column(@[row(top,key="heading",styles=line),divider("heading-rule"),
     body,text(m.status,key="panel-status",variant="secondary")],
     key="panel",variant="primary",styles=style({"width":"0","flex_grow":"1","padding":"18","gap":"12"}))

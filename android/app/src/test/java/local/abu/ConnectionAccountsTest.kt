@@ -89,6 +89,8 @@ class ConnectionAccountsTest {
         )
         assertTrue(saved.hasAmbiguousLegacyKey(familyDevName))
         assertTrue(saved.hasAmbiguousLegacyKey(developer))
+        val onlyDeveloperSaved = SavedConnections(InMemorySavedConnectionsStorage(initial = listOf(developer)))
+        assertTrue(onlyDeveloperSaved.hasAmbiguousLegacyKey(familyDevName))
         // The stored pre-mode pointer is ambiguous, so it is not moved onto either identity.
         assertNotNull(saved.activeKey)
         assertTrue(saved.activeKey == familyDevName.accountKey || saved.activeKey == developer.accountKey)

@@ -17,14 +17,37 @@ type RoleModel struct {
 	Name   string `json:"name"`
 	Vision bool   `json:"vision"`
 }
-type catalogEntry struct {
+type CatalogEntry struct {
 	RoleModel
-	Model string `json:"model"`
+	Model    string `json:"model"`
+	provider *OpenAI
 }
 
 var modelKey = regexp.MustCompile(`^[a-zA-Z0-9_-]{1,64}$`)
 
-func parseCatalog(raw string) ([]catalogEntry, error) {
+// AddCatalogProvider adds routes before the default adapter is published to callers.
+func (c *OpenAI) AddCatalogProvider(id string, provider *OpenAI) error {
+	invalid := errors.New("invalid additional model provider")
+	if !modelKey.MatchString(id) || len(provider.catalog) == 0 || len(c.catalog)+len(provider.catalog) > 16 {
+		return invalid
+	}
+	for _, incoming := range provider.catalog {
+		for _, existing := range c.catalog {
+			if existing.ID == incoming.ID {
+				return invalid
+			}
+		}
+	}
+	routed := *provider
+	routed.providerID = id
+	for _, entry := range provider.catalog {
+		entry.provider = &routed
+		c.catalog = append(c.catalog, entry)
+	}
+	return nil
+}
+
+func ParseCatalog(raw string) ([]CatalogEntry, error) {
 	if raw == "" {
 		return nil, nil
 	}
@@ -32,20 +55,27 @@ func parseCatalog(raw string) ([]catalogEntry, error) {
 	if len(raw) > 8192 {
 		return nil, invalid
 	}
-	var entries []catalogEntry
+	var entries []CatalogEntry
 	d := json.NewDecoder(strings.NewReader(raw))
 	d.DisallowUnknownFields()
-	if d.Decode(&entries) != nil || d.Decode(new(any)) != io.EOF || entries == nil || len(entries) > 16 {
+	if d.Decode(&entries) != nil || d.Decode(new(any)) != io.EOF || !validCatalog(entries) {
 		return nil, invalid
+	}
+	return entries, nil
+}
+
+func validCatalog(entries []CatalogEntry) bool {
+	if entries == nil || len(entries) > 16 {
+		return false
 	}
 	seen := map[string]bool{}
 	for _, v := range entries {
 		if !modelKey.MatchString(v.ID) || seen[v.ID] || strings.TrimSpace(v.Name) == "" || utf8.RuneCountInString(v.Name) > 60 || strings.TrimSpace(v.Model) == "" || len(v.Model) > 256 {
-			return nil, invalid
+			return false
 		}
 		seen[v.ID] = true
 	}
-	return entries, nil
+	return true
 }
 
 type ModelOption struct {
@@ -66,6 +96,7 @@ func PreviewID(selected Completer, identity string) string {
 }
 
 func Options(p Completer) []ModelOption {
+	p = Snapshot(p)
 	out := []ModelOption{}
 	if p == nil {
 		return out
@@ -86,6 +117,7 @@ func Options(p Completer) []ModelOption {
 // Resolve never substitutes the default for a removed choice. The private identity
 // detects changed destinations when a saved attachment is used again after restart.
 func Resolve(p Completer, id string) (selected Completer, vision bool, identity string) {
+	p = Snapshot(p)
 	if p == nil {
 		return nil, false, ""
 	}
@@ -104,6 +136,9 @@ func Resolve(p Completer, id string) (selected Completer, vision bool, identity 
 		found := false
 		for _, v := range c.catalog {
 			if v.ID == id {
+				if v.provider != nil {
+					picked = *v.provider
+				}
 				picked.model = v.Model
 				vision = v.Vision
 				found = true
@@ -114,7 +149,11 @@ func Resolve(p Completer, id string) (selected Completer, vision bool, identity 
 			return nil, false, ""
 		}
 	}
-	return &picked, vision, fmt.Sprintf("%x", sha256.Sum256([]byte(picked.endpoint+"\x00"+picked.model+"\x00"+picked.key)))
+	destination := picked.endpoint + "\x00" + picked.model + "\x00" + picked.key
+	if picked.providerID != "" {
+		destination += "\x00" + picked.providerID
+	}
+	return &picked, vision, fmt.Sprintf("%x", sha256.Sum256([]byte(destination)))
 }
 
 func (m Message) MarshalJSON() ([]byte, error) {

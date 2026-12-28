@@ -92,10 +92,15 @@ import local.abu.ui.model.accountKeyOf
 import local.abu.ui.model.activeSavedConnection
 import local.abu.ui.model.InMemorySavedConnectionsStorage
 import local.abu.ui.model.ConnectionModelCatalog
+import local.abu.ui.model.ConnectionModelChoice
 import local.abu.ui.model.ConnectionModelPreferences
 import local.abu.ui.model.InMemoryConnectionModelStorage
 import local.abu.ui.model.InMemoryMiniappUsageStorage
-import local.abu.ui.model.SessionModelSeed
+import local.abu.ui.model.connectionModelChoiceLabel
+import local.abu.ui.model.modelSettingsConnection
+import local.abu.ui.model.ModelConfigEditor
+import local.abu.data.ModelConfigClient
+import local.abu.data.normalizeServerBaseUrl
 import local.abu.ui.model.effectiveSessionModelId
 import local.abu.ui.model.sessionSeed
 import local.abu.ui.model.buildProductionMiniappLauncher
@@ -191,6 +196,13 @@ internal fun AbuApp(
 
     var onUnauthorizedRef by remember { mutableStateOf<(String) -> Unit>({}) }
     val handleUnauthorized: (String) -> Unit = remember { { failedToken -> onUnauthorizedRef(failedToken) } }
+    val groupsClient = remember(sessionEpoch, activeServerUrl, activeToken) {
+        if (activeToken.isNotEmpty() && connection.authMode == AuthMode.ACCOUNT) {
+            runCatching { local.abu.data.GroupsClient(http, activeServerUrl, local.abu.BuildConfig.DEBUG) }.getOrNull()
+        } else null
+    }
+    var groupsOpen by remember(sessionEpoch, groupsClient) { mutableStateOf(false) }
+    var groupSeed by remember(sessionEpoch, groupsClient) { mutableStateOf<Bot?>(null) }
 
     val tasks = remember(http) {
         val client = TaskClient(http, baseUrl)
@@ -320,28 +332,14 @@ internal fun AbuApp(
     val miniAppUsage = remember(sessionEpoch, activeAccountKey, miniappUsageStorage) {
         MiniappUsage(miniappUsageStorage, activeAccountKey)
     }
-    fun modelChoice(accountKey: String): local.abu.ui.model.ConnectionModelChoice =
+    fun modelChoice(target: SavedConnection): ConnectionModelChoice =
         connectionModels.choice(
-            accountKey,
-            allowLegacyMigration = !savedConnections.hasAmbiguousLegacyKey(
-                savedConnections.connections.firstOrNull { it.accountKey == accountKey }
-                    ?: local.abu.ui.model.SavedConnection(activeServerUrl, "", connection.username, connection.authMode),
-            ),
+            target.accountKey,
+            allowLegacyMigration = !savedConnections.hasAmbiguousLegacyKey(target),
         )
 
-    val modelCatalog = remember(http) {
-        ConnectionModelCatalog { saved ->
-            BotsClient(http) { saved.serverUrl }.models(saved.token)
-        }
-    }
-    LaunchedEffect(navState.sidePage, navState.sidePageContext, savedConnections.connections) {
-        val page = navState.sidePage
-        if (page == SidePage.CONNECTION_DETAIL || page == SidePage.DEFAULT_MODEL) {
-            val key = navState.sidePageContext ?: return@LaunchedEffect
-            val saved = savedConnections.connections.firstOrNull { it.accountKey == key } ?: return@LaunchedEffect
-            modelCatalog.load(saved)
-        }
-    }
+    fun currentModelChoice() = activeSavedConnection(connection)?.let(::modelChoice) ?: ConnectionModelChoice()
+
     fun openInstalledMiniApp(id: String): Boolean {
         scope.launch {
             buildProductionMiniappLauncher(
@@ -427,12 +425,7 @@ internal fun AbuApp(
             chat = chat,
             token = { activeToken },
             identityEpoch = { sessionEpoch },
-            choice = {
-                modelChoice(
-                    savedConnections.activeKey
-                        ?: accountKeyOf(activeServerUrl, connection.username, connection.authMode),
-                )
-            },
+            choice = ::currentModelChoice,
             sessions = local.abu.ui.model.ConversationsPreviewPort(
                 conversations, chat, { activeToken }, handleUnauthorized,
             ),
@@ -737,6 +730,22 @@ internal fun AbuApp(
 
     val todoBack = navState.currentTab == NavTab.MINIAPPS && todoDirectory && navState.sidePage == null
     val generatedVisible = authorShortcut != null || navState.currentTab == NavTab.MINIAPPS && !todoDirectory
+    val activeModelConnection = activeSavedConnection(connection)
+    val modelTarget = when (navState.sidePage) {
+        SidePage.CONNECTION_DETAIL, SidePage.DEFAULT_MODEL -> navState.sidePageContext?.let { key ->
+            modelSettingsConnection(activeModelConnection, savedConnections.connections, key)
+        }
+        null -> activeModelConnection.takeIf { navState.currentTab == NavTab.SETTINGS }
+        else -> null
+    }
+    var modelRefresh by remember(sessionEpoch, modelTarget) { mutableIntStateOf(0) }
+    val modelCatalog = remember(http, sessionEpoch, modelTarget, modelRefresh) {
+        modelTarget?.let { target ->
+            ConnectionModelCatalog(target) { saved -> BotsClient(http) { saved.serverUrl }.models(saved.token) }
+        }
+    }
+    LaunchedEffect(modelCatalog) { modelCatalog?.load() }
+
     fun closeEditor() {
         if (bots.busy) return
         if (bots.dirty || bots.pendingCreate != null) discardBotEditor = true else bots.discardEditor()
@@ -1237,7 +1246,11 @@ internal fun AbuApp(
             }
             Box(Modifier.weight(1f)) {
                 val sidePage = navState.sidePage
-                if (sidePage == SidePage.BROWSER) {
+                if (groupsOpen && groupsClient != null) {
+                    local.abu.ui.components.GroupsScreen(groupsClient, activeToken, connection.username,
+                        bots.bots, groupSeed, lifecycle == Lifecycle.State.RESUMED, handleUnauthorized,
+                        onClose = { groupsOpen = false; groupSeed = null })
+                } else if (sidePage == SidePage.BROWSER) {
                     val browserContext = navState.sidePageContext.orEmpty()
                     val browserBot = browserContext.substringBefore("|").takeIf { it.isNotBlank() }
                     val browserSession = browserContext.substringAfter("|", "").takeIf { it.isNotBlank() && it != browserContext }
@@ -1315,12 +1328,11 @@ internal fun AbuApp(
                     val key = navState.sidePageContext
                     val saved = savedConnections.connections.firstOrNull { it.accountKey == key }
                     if (saved != null) {
-                        val choice = modelChoice(saved.accountKey)
                         ConnectionDetailScreen(
                             connection = saved,
                             activeKey = savedConnections.activeKey,
-                            choice = choice,
-                            models = modelCatalog.models.takeIf { modelCatalog.accountKey == saved.accountKey }.orEmpty(),
+                            choice = modelChoice(saved),
+                            models = modelCatalog?.models,
                             switching = auth.busy,
                             notice = auth.authError ?: auth.sessionNotice,
                             onBack = { navState.closeSidePage() },
@@ -1368,19 +1380,54 @@ internal fun AbuApp(
                         )
                     }
                 } else if (sidePage == SidePage.DEFAULT_MODEL) {
-                    val key = navState.sidePageContext
-                    val saved = savedConnections.connections.firstOrNull { it.accountKey == key }
-                    if (saved != null) {
-                        DefaultModelScreen(
-                            connection = saved,
-                            models = modelCatalog.models.takeIf { modelCatalog.accountKey == saved.accountKey }.orEmpty(),
-                            choice = modelChoice(saved.accountKey),
-                            loading = modelCatalog.loading,
-                            error = modelCatalog.error,
-                            onBack = { navState.closeSidePage() },
-                            onRetry = { sessionScope.launch { modelCatalog.load(saved, force = true) } },
-                            onSelect = { choice -> connectionModels.set(saved.accountKey, choice) },
-                        )
+                    if (modelTarget != null && modelCatalog != null) {
+                        val adminTarget = modelTarget.takeIf {
+                            it == activeModelConnection && auth.canManageFamilyAccount &&
+                                it.token == auth.token && it.serverUrl == auth.serverUrl && it.username == auth.username &&
+                                normalizeServerBaseUrl(it.serverUrl, allowCleartext = false) != null
+                        }
+                        val editor = remember(adminTarget, http, sessionEpoch) {
+                            adminTarget?.let { target ->
+                                val epoch = sessionEpoch
+                                ModelConfigEditor(
+                                    ModelConfigClient(http, target.serverUrl),
+                                    target.token,
+                                    isCurrent = {
+                                        sessionEpoch == epoch && auth.canManageFamilyAccount &&
+                                            activeSavedConnection(connection) == target &&
+                                            navState.sidePage == SidePage.DEFAULT_MODEL &&
+                                            navState.sidePageContext == target.accountKey
+                                    },
+                                    onUnauthorized = { auth.handleApiUnauthorized(target.token) },
+                                )
+                            }
+                        }
+                        var adminOpen by remember(editor) { mutableStateOf(false) }
+                        LaunchedEffect(editor) { editor?.load() }
+                        if (editor?.config != null && adminOpen) {
+                            ModelConfigScreen(editor, onBack = { adminOpen = false }, onSaved = {
+                                modelRefresh++
+                                sessionScope.launch { bots.refreshModels() }
+                            })
+                        } else {
+                            DefaultModelScreen(
+                                connection = modelTarget,
+                                models = modelCatalog.models,
+                                choice = modelChoice(modelTarget),
+                                loading = modelCatalog.loading,
+                                error = modelCatalog.error,
+                                onBack = { navState.closeSidePage() },
+                                onRefresh = { modelRefresh++ },
+                                onSelect = { choice -> connectionModels.set(modelTarget.accountKey, choice) },
+                                sharedSettings = if (editor != null) ({
+                                    ModelConfigAccess(editor, onOpen = { adminOpen = true })
+                                }) else if (modelTarget == activeModelConnection && auth.canManageFamilyAccount) ({
+                                    Text("使用 HTTPS 连接 Abu 服务器后可管理全局模型设置。", style = MaterialTheme.typography.bodySmall)
+                                }) else null,
+                            )
+                        }
+                    } else {
+                        SettingsPageHeader("模型设置", onBack = { navState.closeSidePage() })
                     }
                 } else if (generatedVisible) {
                     LaunchedEffect(navState.currentTab, authorShortcut, generated.route) {
@@ -1514,12 +1561,7 @@ internal fun AbuApp(
                                         },
                                         focusedHistory = focusedHistory,
                                         onCloseFocusedHistory = { focusedHistory = null },
-                                        sessionModelSeed = {
-                                            modelChoice(
-                                                savedConnections.activeKey
-                                                    ?: accountKeyOf(activeServerUrl, auth.username, auth.authMode),
-                                            ).sessionSeed()
-                                        },
+                                        sessionModelSeed = { currentModelChoice().sessionSeed() },
                                         onDistillMiniApp = { focusedMessageId ->
                                             val ctx = currentSessionDistillation()
                                             chatDistillation = ctx
@@ -1544,6 +1586,8 @@ internal fun AbuApp(
                                 conversations,
                                 onRefresh = { sessionScope.launch { bots.refresh() } },
                                 onChat = { id -> selectedChat = id; navState.openChatDetail() },
+                                onGroups = groupsClient?.let { { groupSeed = null; groupsOpen = true } },
+                                onInviteGroup = groupsClient?.let { { bot -> groupSeed = bot; groupsOpen = true } },
                             )
                         }
                     }
@@ -1558,6 +1602,12 @@ internal fun AbuApp(
                             activeConnectionKey = savedConnections.activeKey,
                             onOpenUpdates = if (updateState.supported) ({ updatePageOpen = true }) else null,
                             onOpenConnections = { navState.openSidePage(SidePage.CONNECTIONS) },
+                            modelChoiceLabel = activeModelConnection?.let {
+                                connectionModelChoiceLabel(modelChoice(it), modelCatalog?.models)
+                            },
+                            onOpenModelSettings = {
+                                activeModelConnection?.let { navState.openSidePage(SidePage.DEFAULT_MODEL, it.accountKey) }
+                            },
                             onCheckHealth = { scope.launch { auth.checkServerHealth(auth.serverUrl) } },
                             onLogout = { scope.launch { auth.logout() } },
                             onApplyDevToken = { auth.applyDevToken() },
@@ -1578,7 +1628,7 @@ internal fun AbuApp(
                     }
                 }
             }
-            if (!bots.editing && authorShortcut == null &&
+            if (!groupsOpen && !bots.editing && authorShortcut == null &&
                 (navState.currentTab != NavTab.MINIAPPS || !todoDirectory && generated.route == GeneratedRoute.Center) &&
                 navState.showsBottomBar(todo.viewing)
             ) {

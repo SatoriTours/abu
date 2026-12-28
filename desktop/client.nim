@@ -1,10 +1,10 @@
 ## State transitions run on the UI thread. A job is never retried implicitly.
-import std/[json, strutils, unicode, monotimes, times]
-import ./[protocol, transport, vault, features, alerts]
+import std/[json, strutils, unicode, monotimes, times, tables]
+import ./[protocol, transport, vault, features, alerts, model_config, model_preferences, bot_share]
 export startClient, closeClient
 
-proc request(m: var Model, phase: Phase, body = "", before = "", area=thisChat, target=Hit(), remoteSearch=false,retryDocument=Message()) =
-  if phase!=signingIn and not m.bound:
+proc request(m: var Model, phase: Phase, body = "", before = "", area=thisChat, target=Hit(), remoteSearch=false,retryDocument=Message(), groupCall=GroupCall()) =
+  if phase notin {signingIn,registering} and not m.bound:
     m.clearAccount()
     m.note="登录身份已变化，请重新登录"
     return
@@ -12,7 +12,7 @@ proc request(m: var Model, phase: Phase, body = "", before = "", area=thisChat, 
   m.phase = phase
   submit Job(phase:phase, epoch:m.epoch, scope:m.scope, server:m.server,
     username:m.username, binding:m.binding, token:m.token, body:body, before:before, area:area, target:target, remoteSearch:remoteSearch,
-    retryDocument:retryDocument,
+    retryDocument:retryDocument, group:groupCall,
     documentIds:(if phase==posting: m.documentPost.ids
       elif phase==streaming and m.page.rows.len>0:m.page.rows[^1].documentIds else: @[]),
     lookupTicket:(if phase==handoffWork: m.page.rows[^1].ticket else: LookupTicket()),
@@ -20,11 +20,22 @@ proc request(m: var Model, phase: Phase, body = "", before = "", area=thisChat, 
     documentTurn:(if phase == posting: m.documentPost.id
       elif phase == streaming and m.page.rows.len > 0: m.page.rows[^1].documentId else: ""))
 
-proc login*(m: var Model) =
-  if m.phase != idle or m.token != "": return
-  let password = m.password
+proc clearCredentials*(m: var Model) =
   m.password = ""
+  m.inviteCode = ""
   inc m.reset
+
+proc toggleRegistration*(m: var Model) =
+  if m.phase != idle or m.token != "" or m.panel != home: return
+  m.registerMode = not m.registerMode
+  m.clearCredentials()
+  m.note = ""
+
+proc authenticate(m: var Model, phase: Phase) =
+  if m.phase != idle or m.token != "" or m.panel != home: return
+  let password = m.password
+  let invite = if phase == registering: unicode.strip(m.inviteCode) else: ""
+  m.clearCredentials()
   m.note = ""
   try:
     m.server = origin(m.server, defined(abuLoopback))
@@ -32,12 +43,28 @@ proc login*(m: var Model) =
     m.note = when defined(abuLoopback): "测试版仅允许 127.0.0.1"
              else: "请填写完整 HTTPS 地址，不含路径"
     return
-  m.username = strutils.strip(m.username).toLowerAscii
-  if m.username.len notin 3..32 or not m.username.allCharsInSet({'a'..'z','_','-'} + Digits) or
-      password.len notin 8..128:
-    m.note = "账号需 3–32 位，密码需 8–128 字节"
+  m.username = unicode.strip(m.username).toLowerAscii
+  if m.username.len notin 3..32 or not m.username.allCharsInSet({'a'..'z','_','-'} + Digits):
+    m.note = "账号需为 3–32 位字母、数字、下划线或短横线"
     return
-  m.request(signingIn, $(%*{"username":m.username, "password":password}))
+  if password.len notin 8..128 or validateUtf8(password) != -1:
+    m.note = "密码需为 8–128 字节"
+    return
+  var body = %*{"username":m.username, "password":password}
+  if phase == registering:
+    if invite == "" or validateUtf8(invite) != -1:
+      m.note = "请输入家庭管理员提供的有效邀请码"
+      return
+    body["inviteCode"] = %invite
+  let payload = $body
+  # The auth API limits the entire JSON body, including escaping and other fields.
+  if phase == registering and payload.len > 4 * 1024:
+    m.note = "注册信息过长，请检查输入"
+    return
+  m.request(phase, payload)
+
+proc login*(m: var Model) = m.authenticate(signingIn)
+proc register*(m: var Model) = m.authenticate(registering)
 
 proc resumeLogin*(m:var Model) =
   if m.token == "" or m.phase != idle: return
@@ -102,30 +129,67 @@ proc refresh*(m: var Model) =
     m.request(loadingPage)
   else: m.loadPage()
 
-proc newRole*(m: var Model) =
-  if m.navigationLocked or m.phase != idle or m.token == "": return
-  let name = unicode.strip(m.roleName)
-  if name.runeLen notin 1..40 or m.instructions.runeLen > 4000:
+proc clearRoleImport*(m: var Model) =
+  m.importingRole = false
+  m.importText = ""
+  m.importedRole = BotShare()
+
+proc createRole(m: var Model, spec: BotShare) =
+  if m.navigationLocked or m.phase != idle or not m.bound: return
+  if not spec.valid:
     m.note = "名称需 1–40 字，角色设定最多 4000 字"
     return
-  m.request(creatingRole, $(%*{"id":newId(),"name":name,
-    "instructions":m.instructions,"avatar":"leaf"}))
+  var body = %*{"id":newId(),"name":spec.name,"instructions":spec.instructions,"avatar":spec.avatar}
+  if spec.modelId != "": body["modelId"] = %spec.modelId
+  let payload = $body
+  if payload.len > 32 * 1024:
+    m.note = "角色设定超出服务器请求大小，请缩短后再创建"
+    return
+  m.note = ""
+  m.request(creatingRole,payload)
+
+proc newRole*(m: var Model) =
+  m.createRole(BotShare(name:unicode.strip(m.roleName),avatar:"leaf",instructions:m.instructions))
+
+proc previewRoleImport*(m: var Model) =
+  if not m.editingRole or not m.importingRole or m.phase != idle or not m.bound: return
+  try:
+    m.importedRole = parseBotShare(m.importText)
+  except CatchableError:
+    m.note = "分享文本无效。请粘贴一整行 ABU-BOT-1 角色文本。"
+    return
+  m.note = ""
+  if m.importedRole.modelId != "":
+    m.catalogItems = @[]
+    m.request(loadingModels)
+
+proc confirmRoleImport*(m: var Model) =
+  if not m.editingRole or not m.importingRole or m.importedRole.name == "" or m.phase != idle: return
+  if m.importedRole.modelId != "" and m.catalogItems.label(m.importedRole.modelId) == "":
+    m.note = "此角色指定的模型不可用。请刷新目录或使用有效的分享文本。"
+    return
+  m.createRole(m.importedRole)
 
 proc fetchModels*(m:var Model) =
   if m.phase == idle and m.token != "":
     m.note = ""
     m.request(loadingModels)
 
+include model_settings_client
+include group_client
+
 proc newChat*(m:var Model,modelId="",source="") =
   if m.navigationLocked or m.phase != idle or m.sessions.len == 0 or m.token == "": return
   if m.sessions.len >= 50:
     m.note = "每个角色最多 50 个会话"
     return
+  let choice = if source == "" and modelId == "": m.newModel else: ModelPreference(source:source,id:modelId)
+  if not choice.valid: return
   m.selectChat(m.scope.bot,newId())
   var body = %*{"botId":m.scope.bot,"id":m.scope.session}
-  if source != "":
-    body["modelSource"] = %source
-    body["modelId"] = %modelId
+  if choice.source != "":
+    body["modelSource"] = %choice.source
+    body["modelId"] = %choice.id
   m.request(creating,$body)
 
 proc setModel*(m:var Model,id:string) =
@@ -507,8 +571,26 @@ proc recoverMissingChat(m:var Model,missing:MissingChat):bool =
     m.choose(m.scope.bot,"default")
     return true
 
+proc registrationFeedback(u: Update): string =
+  case u.status
+  of 400:
+    case u.code
+    of "invalid_username": "账号需为 3–32 位字母、数字、下划线或短横线"
+    of "invalid_password": "密码需为 8–128 字节"
+    else: "注册信息有误，请检查账号、密码和邀请码"
+  of 403:
+    if u.code == "registration_closed": "服务器已关闭注册，请联系家庭管理员"
+    else: "邀请码无效，请向家庭管理员确认"
+  of 409:
+    if u.code == "space_reserved": "此账号名已预留，请换一个"
+    else: "此账号名已被使用，请换一个或直接登录"
+  of 404,405: "当前服务器不支持家庭账号注册"
+  of 413: "注册信息过长，请检查输入"
+  of 429: "注册尝试过于频繁，请稍后再试"
+  else: "注册未确认，请检查连接后尝试登录"
+
 proc apply(m: var Model, u: Update) =
-  if m.phase!=signingOut and ((m.phase!=signingIn and not m.bound) or
+  if m.phase!=signingOut and ((m.phase notin {signingIn,registering} and not m.bound) or
       (u.delta=="" and u.lookup.len==0 and (m.server!=u.origin or m.username!=u.account))):
     m.clearAccount()
     m.note="身份核对未通过，请重新登录"
@@ -524,11 +606,20 @@ proc apply(m: var Model, u: Update) =
   if phase == signingOut:
     m.note = if u.status in [200,401]: "已注销" else: "已退出本机，服务端注销未确认"
     return
+  if phase == registering and u.status != 200:
+    m.note = registrationFeedback(u)
+    return
   if u.status == 401:
     let failed = m.remember and phase != signingIn and not forget()
     m.clearAccount()
     m.clearFailed = failed
     m.note = if phase == signingIn: "账号或密码不正确" else: "登录已过期，请重新登录"
+    return
+  if phase in {readingModelConfig,savingModelConfig}:
+    m.applyModelConfig(phase,u)
+    return
+  if phase == groupWork:
+    m.applyGroup(u)
     return
   if phase == documentWork:
     m.documentResult(u)
@@ -591,7 +682,9 @@ proc apply(m: var Model, u: Update) =
     of loadingSummary: m.note = if u.status in [404,405,501]:
       "服务器不支持早期摘录，或此会话已删除" else: "无法读取早期摘录，请重试"
     of changingModel: m.note = "模型已锁定或不可用，请用此模型新建对话"
-    of loadingModels: m.note = "无法读取模型目录，请重试"
+    of loadingModels:
+      if m.note == "": m.note = "无法读取模型目录，请重试"
+      else: m.note.add "；模型目录刷新失败，请重试"
     of editing,renaming,deleting,clearing,removing: m.note = "修改未确认，请刷新核对"
     of recovering:
       m.note = "无法恢复回复，请手动刷新"
@@ -599,20 +692,25 @@ proc apply(m: var Model, u: Update) =
     of restoring:
       m.clearAccount()
       m.note = "无法恢复登录，请重新登录"
-    of creatingRole: m.note = "新建角色未确认，请重新登录核对"
+    of creatingRole:
+      m.note = if u.code == "model_unavailable": "角色指定的模型已不可用，角色未创建"
+               else: "新建角色未确认，请重新登录核对"
     of creating:
       m.selectChat(m.scope.bot,"default")
-      m.note = "新建未确认，请刷新"
+      m.note = if u.code == "model_unavailable": "新会话所选模型已不可用，请到模型设置重新选择"
+               else: "新建未确认，请刷新"
       m.sessions = @[]
     else: m.note = "读取失败，请刷新"
     return
   case phase
-  of signingIn,restoring:
+  of signingIn,registering,restoring:
     m.bindVerified(u.token)
+    m.registerMode = false
+    m.newModel = m.loadModelPreference()
     if m.server notin m.servers:
       m.servers.insert(m.server,0)
       if m.servers.len > 8: m.servers.setLen(8)
-    if phase == signingIn and m.remember and not save(m):
+    if phase in {signingIn,registering} and m.remember and not save(m):
       m.remember = false
       m.storageFailed = true
     m.request(loadingRoles)

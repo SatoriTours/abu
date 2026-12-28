@@ -533,6 +533,7 @@ internal fun ChatDetailScreen(
         val capturedToken = token
         val capturedState = state
         val capturedSession = capturedState.sessionId
+        if (capturedSession != DEFAULT_SESSION_ID) return null
         val seed = sessionModelSeed()
         suspend fun loadHistory() = capturedState.refreshHistory(onUnauthorized = onUnauthorized, isStillCurrent = ::isCurrentConversation) {
             client.loadHistory(capturedToken, bot.id, sessionId = capturedSession, limit = CHAT_PAGE_LIMIT)
@@ -556,13 +557,22 @@ internal fun ChatDetailScreen(
             seed = seed,
             state = {
                 local.abu.ui.model.SessionRequestState(
-                    info = session.sessionsForBot(bot.id).firstOrNull { it.id == capturedSession },
+                    info = session.sessionInfo(bot.id, capturedSession),
                     hasMessages = capturedState.messages.isNotEmpty(),
                     historyLoaded = capturedState.historyLoaded,
                 )
             },
             loadHistory = { loadHistory() },
             writeSnapshot = { source, modelId -> writeSnapshot(source, modelId) },
+            loadSessionInfo = {
+                try {
+                    session.refreshDirectory(bot.id, client)
+                    checkNotNull(session.sessionInfo(bot.id, capturedSession))
+                } catch (e: Exception) {
+                    reportIfUnauthorized(e)
+                    throw e
+                }
+            },
             isStillCurrent = ::isCurrentConversation,
             isUnauthorized = {
                 (it as? ChatException)?.let { e -> e.statusCode == 401 || e.code == "unauthorized" } == true
@@ -919,7 +929,7 @@ internal fun ChatDetailScreen(
                 throw e
             } catch (e: Exception) {
                 if (reportIfUnauthorized(e)) return@launch
-                sessionError = (e as? ChatException)?.message ?: "新建会话失败，请重试"
+                sessionError = local.abu.ui.model.newSessionModelError(e, "新建会话失败，请重试")
             } finally {
                 sessionBusy = false
             }

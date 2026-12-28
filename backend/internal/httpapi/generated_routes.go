@@ -11,6 +11,8 @@ import (
 	"strings"
 	"time"
 	"unicode/utf8"
+
+	"abu.local/backend/internal/model"
 )
 
 func genBody(w http.ResponseWriter, r *http.Request) ([]byte, bool) {
@@ -136,7 +138,7 @@ func (g *Generated) createJob(w http.ResponseWriter, r *http.Request) {
 			genUnavailable(w)
 			return
 		}
-		if g.worker == nil || g.worker.workerCtx.Err() != nil || g.worker.provider == nil {
+		if g.worker == nil || g.worker.workerCtx.Err() != nil || model.Snapshot(g.worker.provider) == nil {
 			apiError(w, 503, "generation_unavailable")
 			return
 		}
@@ -199,7 +201,7 @@ func (g *Generated) jobs(w http.ResponseWriter, r *http.Request) {
 		g.missing(w)
 		return
 	}
-	writeJSON(w, 200, map[string]any{"jobs": out, "modelConfigured": g.worker != nil && g.worker.provider != nil && g.worker.workerCtx.Err() == nil})
+	writeJSON(w, 200, map[string]any{"jobs": out, "modelConfigured": g.worker != nil && model.Snapshot(g.worker.provider) != nil && g.worker.workerCtx.Err() == nil})
 }
 
 func (g *Generated) job(w http.ResponseWriter, r *http.Request) {

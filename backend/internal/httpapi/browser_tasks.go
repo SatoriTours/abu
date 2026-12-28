@@ -8,6 +8,8 @@ import (
 	"strings"
 	"time"
 	"unicode/utf8"
+
+	"abu.local/backend/internal/model"
 )
 
 const browserTaskGoogleFirstResult = "google_first_result"
@@ -78,7 +80,7 @@ func (b *Browser) createBrowserTask(w http.ResponseWriter, r *http.Request) {
 		apiError(w, http.StatusNotFound, "session_not_found")
 		return
 	}
-	if input.Kind != browserTaskGoogleFirstResult && input.Kind != browserTaskPublicPageRead && b.provider == nil {
+	if input.Kind != browserTaskGoogleFirstResult && input.Kind != browserTaskPublicPageRead && model.Snapshot(b.provider) == nil {
 		apiError(w, http.StatusServiceUnavailable, "model_not_configured")
 		return
 	}

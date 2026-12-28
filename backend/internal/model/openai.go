@@ -13,6 +13,8 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"slices"
+	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -133,7 +135,8 @@ type Config struct {
 
 type OpenAI struct {
 	previewEpoch string
-	catalog      []catalogEntry
+	providerID   string
+	catalog      []CatalogEntry
 	endpoint     string
 	// baseURL is the normalized configured service, kept so the one measured draft combination
 	// can be recognized without touching any other path.
@@ -163,6 +166,32 @@ var (
 
 // NewOpenAI supports non-streaming Chat Completions. It makes no network request.
 func NewOpenAI(cfg Config) (*OpenAI, error) {
+	catalog, err := ParseCatalog(cfg.Catalog)
+	if err != nil {
+		return nil, err
+	}
+	return newOpenAI(cfg, catalog)
+}
+
+// NewManagedOpenAI validates the stricter limits for client-managed settings.
+func NewManagedOpenAI(cfg Config, catalog []CatalogEntry) (*OpenAI, error) {
+	base, err := url.Parse(cfg.BaseURL)
+	if err != nil || base.Scheme != "https" || len(cfg.BaseURL) > 2048 ||
+		strings.ContainsAny(cfg.BaseURL, "#\\") || len(cfg.Model) > 256 ||
+		len(cfg.APIKey) > 4096 || strings.ContainsFunc(cfg.APIKey, func(r rune) bool { return r < ' ' || r == 127 }) ||
+		!validCatalog(catalog) {
+		return nil, errors.New("invalid managed model settings")
+	}
+	if port := base.Port(); port != "" || strings.HasSuffix(base.Host, ":") {
+		n, err := strconv.Atoi(port)
+		if err != nil || n < 1 || n > 65535 {
+			return nil, errors.New("invalid managed model settings")
+		}
+	}
+	return newOpenAI(cfg, slices.Clone(catalog))
+}
+
+func newOpenAI(cfg Config, catalog []CatalogEntry) (*OpenAI, error) {
 	base, err := url.Parse(cfg.BaseURL)
 	if err != nil || base.Hostname() == "" || base.User != nil || base.RawQuery != "" || base.ForceQuery || base.Fragment != "" {
 		return nil, errors.New("invalid model base URL")
@@ -181,10 +210,6 @@ func NewOpenAI(cfg Config) (*OpenAI, error) {
 	baseURL := base.Scheme + "://" + base.Host + path
 	base.Path = path + "/chat/completions"
 	base.RawPath = ""
-	catalog, e := parseCatalog(cfg.Catalog)
-	if e != nil {
-		return nil, e
-	}
 	return &OpenAI{catalog: catalog, previewEpoch: rand.Text(),
 		endpoint: base.String(), baseURL: baseURL, model: cfg.Model, key: cfg.APIKey,
 		client: &http.Client{Timeout: DefaultCompletionTimeout, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }},

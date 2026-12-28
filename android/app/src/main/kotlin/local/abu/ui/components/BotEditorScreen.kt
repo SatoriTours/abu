@@ -31,11 +31,22 @@ internal fun BotEditorScreen(
     val fields = state.fields
     val locked = state.busy || state.pendingCreate != null
     var confirmDelete by remember { mutableStateOf(false) }
+    var importOpen by remember { mutableStateOf(false) }
 
     LaunchedEffect(state.editing, state.modelsLoaded) {
         if (state.editing && !state.modelsLoaded && !state.modelsLoading) {
             onRefreshModels()
         }
+    }
+
+    if (importOpen && !state.editingExisting && !locked) {
+        BotImportDialog(
+            onPreview = {
+                state.previewImport(it)
+                importOpen = false
+            },
+            onDismiss = { importOpen = false },
+        )
     }
 
     if (confirmDelete && state.canDelete) {
@@ -82,6 +93,17 @@ internal fun BotEditorScreen(
             Modifier.weight(1f).verticalScroll(rememberScrollState()).padding(horizontal = 18.dp, vertical = 16.dp),
             verticalArrangement = Arrangement.spacedBy(16.dp),
         ) {
+            if (!state.editingExisting) {
+                OutlinedButton(enabled = !locked, onClick = { importOpen = true }) { Text("粘贴导入") }
+            }
+            if (state.importedDraft) {
+                Text("核对下方设定后，点击「创建角色」保存为新角色。", style = MaterialTheme.typography.bodySmall)
+                val modelName = state.modelFor(fields.modelId)?.name ?: fields.modelId.ifEmpty { "跟随默认配置" }
+                Text("${fields.avatar.label} · $modelName", style = MaterialTheme.typography.bodySmall)
+                if (fields.modelId.isNotEmpty() && !state.modelsLoaded) {
+                    Text("请先刷新模型目录以核对导入的模型，或主动选择其他模型。", style = MaterialTheme.typography.bodySmall)
+                }
+            }
             Surface(
                 shape = RoundedCornerShape(20.dp),
                 color = colors.surface,

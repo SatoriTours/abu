@@ -37,13 +37,14 @@ type GmailConfig struct {
 var gmailClientID = regexp.MustCompile(`^[A-Za-z0-9._-]{1,512}$`)
 var badGmailConfig = errors.New("invalid private Gmail configuration")
 
-func privateGmailFile(path string, max int64) ([]byte, error) {
+func readPrivateFile(path string, max int64) ([]byte, error) {
+	invalid := errors.New("invalid private file")
 	info, e := os.Lstat(path)
 	if e != nil {
 		return nil, e
 	}
 	if !info.Mode().IsRegular() || info.Mode().Perm()&0077 != 0 || info.Size() > max {
-		return nil, badGmailConfig
+		return nil, invalid
 	}
 	f, e := os.Open(path)
 	if e != nil {
@@ -52,11 +53,11 @@ func privateGmailFile(path string, max int64) ([]byte, error) {
 	defer f.Close()
 	actual, e := f.Stat()
 	if e != nil || !os.SameFile(info, actual) {
-		return nil, badGmailConfig
+		return nil, invalid
 	}
 	raw, e := io.ReadAll(io.LimitReader(f, max+1))
 	if e != nil || int64(len(raw)) > max {
-		return nil, badGmailConfig
+		return nil, invalid
 	}
 	return raw, nil
 }
@@ -67,7 +68,7 @@ func LoadGmailConfig(path string) (*GmailConfig, error) {
 	if path == "" {
 		return nil, nil
 	}
-	raw, e := privateGmailFile(path, 8192)
+	raw, e := readPrivateFile(path, 8192)
 	if e != nil || exactTodoObject(raw, "clientId", "clientSecret", "redirectUri", "encryptionKey") == nil {
 		return nil, badGmailConfig
 	}
@@ -162,7 +163,7 @@ func (g *gmailService) load(name string) (gmailCredential, error) {
 	if e != nil {
 		return v, e
 	}
-	b, e := privateGmailFile(path, 16384)
+	b, e := readPrivateFile(path, 16384)
 	if errors.Is(e, os.ErrNotExist) {
 		return v, nil
 	}

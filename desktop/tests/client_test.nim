@@ -1,5 +1,5 @@
 import std/[os, monotimes, times, strutils]
-import ../[protocol, client]
+import ../[protocol, client, vault]
 
 var m = Model(server:paramStr(1))
 template until(condition: bool) =
@@ -138,5 +138,57 @@ try:
   m.logout()
   settle()
   doAssert m.token == "" and m.page.rows.len == 0 and m.draft == ""
+
+  m.toggleRegistration()
+  doAssert m.registerMode
+  m.password = "test-only"
+  m.inviteCode = "fixture-invite"
+  m.toggleRegistration()
+  doAssert not m.registerMode and m.password == "" and m.inviteCode == ""
+  m.toggleRegistration()
+  m.username = "new-member"
+  m.password = "密碼"  # Six UTF-8 bytes.
+  m.inviteCode = "fixture-invite"
+  m.register()
+  doAssert m.phase == idle and "8–128" in m.note and m.password == "" and m.inviteCode == ""
+  m.password = " test-only "
+  m.register()
+  doAssert m.phase == idle and "邀请码" in m.note
+  m.password = " test-only "
+  m.inviteCode = repeat('i',4096)
+  m.register()
+  doAssert m.phase == idle and "过长" in m.note
+  for (user, expected) in [
+    ("reg-invite","邀请码无效"), ("reg-closed","关闭注册"),
+    ("reg-taken","已被使用"), ("reg-reserved","已预留"),
+    ("reg-password","8–128"), ("reg-limited","过于频繁"),
+    ("reg-error","注册未确认"), ("reg-reset","注册未确认"),
+    ("reg-status","注册未确认"), ("reg-identity","注册未确认")]:
+    m.username = user
+    m.password = " test-only "
+    m.inviteCode = if user == "reg-invite": "wrong-invite" else: "fixture-invite"
+    m.register()
+    settle()
+    doAssert m.registerMode and not m.bound and not m.ready
+    doAssert m.password == "" and m.inviteCode == ""
+    doAssert expected in m.note and "fixture-invite" notin m.note, m.note
+  m.username = " New-Member "
+  m.password = " test-only "
+  m.inviteCode = " " & repeat('i',257) & " "
+  m.register()
+  doAssert m.phase == registering and m.navigationLocked
+  doAssert m.password == "" and m.inviteCode == ""
+  let epoch = m.epoch
+  m.register()
+  m.login()
+  m.toggleRegistration()
+  doAssert m.epoch == epoch and m.registerMode
+  settle()
+  doAssert m.bound and m.canSend and m.username == "new-member" and not m.registerMode
+  let saved = m.snapshot()
+  doAssert "fixture-new-member" in saved and "test-only" notin saved and "fixture-invite" notin saved
+  m.logout()
+  settle()
+  echo "registration errors, duplicate submission, verified chat and secret-free credential fields OK"
 finally:
   closeClient()

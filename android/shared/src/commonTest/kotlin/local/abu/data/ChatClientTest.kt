@@ -572,6 +572,15 @@ class ChatClientTest {
         }
     }
 
+    @Test fun rejectsADifferentModelInTheSessionWriteResponse() = runBlocking<Unit> {
+        val wrong = """{"id":"work","botId":"abu","title":"工作","createdAt":"","updatedAt":"","modelSource":"selected","modelId":"other"}"""
+        HttpClient(MockEngine { respond(wrong, HttpStatusCode.OK, jsonHeaders) }).use { http ->
+            val client = ChatClient(http)
+            assertFailsWith<ChatException> { client.createSession("t", "work", null, "abu", "selected", "fast") }
+            assertFailsWith<ChatException> { client.setSessionModel("t", "work", "selected", "fast", "abu") }
+        }
+    }
+
     @Test fun loadHistorySendsPagingAndParsesTheCursor() = runBlocking {
         var query: Parameters? = null
         HttpClient(MockEngine { request ->

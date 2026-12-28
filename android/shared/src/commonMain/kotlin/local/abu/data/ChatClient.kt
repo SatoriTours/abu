@@ -258,7 +258,7 @@ class ChatClient(
         return request(token, HttpMethod.Post, "sessions", payload, acceptCreated = true) { root ->
             parseSession(root).also {
                 require(it.id == id && (botId == null || it.botId == botId))
-                require(modelSource == null || it.modelSource == modelSource)
+                require(modelSource == null || (it.modelSource == modelSource && it.modelId == modelId.orEmpty()))
             }
         }
     }
@@ -277,7 +277,9 @@ class ChatClient(
         }
         return request(token, HttpMethod.Put,
             "sessions/" + sessionId.encodeURLPathPart() + "/model", payload) { root ->
-            parseSession(root).also { require(it.id == sessionId && it.modelSource == modelSource) }
+            parseSession(root).also {
+                require(it.id == sessionId && it.modelSource == modelSource && it.modelId == modelId)
+            }
         }
     }
 

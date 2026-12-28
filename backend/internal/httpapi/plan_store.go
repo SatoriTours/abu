@@ -10,6 +10,8 @@ import (
 	"sync/atomic"
 	"time"
 	_ "time/tzdata"
+
+	"abu.local/backend/internal/model"
 )
 
 // Scheduling is enabled only inside an authenticated household space. Cold startup may
@@ -248,7 +250,7 @@ func (s *TaskAPI) due() (time.Duration, bool) {
 				ev.Kind = "reminder"
 				ev.Status = "reminded"
 				ev.Content = p.Content
-			case s.provider == nil:
+			case model.Snapshot(s.provider) == nil:
 				ev.Status = "model_not_configured"
 			default:
 				var n int

@@ -55,18 +55,6 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
-	cfg, enabled, err := model.LoadConfig(*modelEnv)
-	if err != nil {
-		log.Fatal(err)
-	}
-	var provider model.Completer
-	if enabled {
-		provider, err = model.NewOpenAI(cfg)
-		if err != nil {
-			log.Fatal(err)
-		}
-		log.Print("model configured")
-	}
 	tls, err := tlsFiles(os.Getenv("ABU_TLS_CERT"), os.Getenv("ABU_TLS_KEY"))
 	if err != nil {
 		log.Fatal(err)
@@ -82,13 +70,14 @@ func main() {
 		log.Printf("browser feature disabled: %s", browserCfg.Reason)
 	}
 	srv, err := newServer(serverConfig{
-		gmail:    gmail,
-		browser:  browserCfg,
-		devToken: os.Getenv("ABU_DEV_TOKEN"),
-		dataDir:  os.Getenv("ABU_DATA_DIR"),
-		invite:   os.Getenv("ABU_HOUSEHOLD_INVITE"),
-		provider: provider,
-		tls:      tls,
+		gmail:      gmail,
+		browser:    browserCfg,
+		devToken:   os.Getenv("ABU_DEV_TOKEN"),
+		dataDir:    os.Getenv("ABU_DATA_DIR"),
+		invite:     os.Getenv("ABU_HOUSEHOLD_INVITE"),
+		modelEnv:   modelEnv,
+		modelAdmin: os.Getenv("ABU_MODEL_ADMIN"),
+		tls:        tls,
 	})
 	if err != nil {
 		log.Fatal(err)
@@ -152,14 +141,16 @@ type tlsFilesPair struct {
 }
 
 type serverConfig struct {
-	gmail    *httpapi.GmailConfig
-	devToken string
-	dataDir  string
-	invite   string
-	provider model.Completer
-	now      func() time.Time
-	tls      *tlsFilesPair
-	browser  *httpapi.BrowserConfig
+	gmail      *httpapi.GmailConfig
+	devToken   string
+	dataDir    string
+	invite     string
+	provider   model.Completer
+	modelEnv   *string
+	modelAdmin string
+	now        func() time.Time
+	tls        *tlsFilesPair
+	browser    *httpapi.BrowserConfig
 }
 
 // server is the assembled HTTP surface: the legacy development space (only with a token) and the
@@ -189,11 +180,20 @@ func newServer(cfg serverConfig) (*server, error) {
 	if err != nil {
 		return nil, err
 	}
+	settings, err := httpapi.OpenModelSettings(dir, accounts, cfg.modelAdmin, cfg.modelEnv, cfg.provider)
+	if err != nil {
+		return nil, err
+	}
+	provider := &settings.Provider
+	if model.Snapshot(provider) != nil {
+		log.Print("model configured")
+	}
 	var legacy http.Handler
 	var legacySpace *httpapi.Space
+	var legacyTasks *httpapi.TaskAPI
 	var legacyRecoveryBlocked bool
 	if strings.TrimSpace(cfg.devToken) != "" {
-		space, err := httpapi.NewSpaceWithBrowser(dir, cfg.devToken, cfg.provider, cfg.browser, true)
+		space, err := httpapi.NewSpaceWithBrowser(dir, cfg.devToken, provider, cfg.browser, true)
 		switch {
 		case errors.Is(err, httpapi.ErrPendingDeleteWithoutTasks):
 			// This root's private writes are unsafe. Independent account directories
@@ -204,10 +204,12 @@ func newServer(cfg serverConfig) (*server, error) {
 			return nil, err
 		default:
 			legacy, legacySpace = space.Handler, space
+			legacyTasks = space.Tasks
 		}
 	}
 	household, private, err := httpapi.NewHousehold(httpapi.HouseholdConfig{
-		Gmail: cfg.gmail, Dir: dir, Now: now, Accounts: accounts, Provider: cfg.provider, Legacy: legacy, DevToken: cfg.devToken, LegacyRecoveryBlocked: legacyRecoveryBlocked, Browser: cfg.browser,
+		Gmail: cfg.gmail, Dir: dir, Now: now, Accounts: accounts, Provider: provider, ModelSettings: settings,
+		Legacy: legacy, LegacyTasks: legacyTasks, DevToken: cfg.devToken, LegacyRecoveryBlocked: legacyRecoveryBlocked, Browser: cfg.browser,
 	})
 	if err != nil {
 		return nil, err

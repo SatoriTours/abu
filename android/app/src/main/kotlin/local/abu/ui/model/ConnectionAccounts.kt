@@ -334,9 +334,9 @@ internal class SavedConnections(
     /** True when a pre-mode key could belong to more than one saved identity. */
     fun hasAmbiguousLegacyKey(connection: SavedConnection): Boolean {
         val legacy = legacyAccountKeyOf(connection.serverUrl, connection.username, connection.authMode)
-        return connections.count {
-            legacyAccountKeyOf(it.serverUrl, it.username, it.authMode) == legacy
-        } > 1
+        return connections.any {
+            it.accountKey != connection.accountKey && legacyAccountKeyOf(it.serverUrl, it.username, it.authMode) == legacy
+        }
     }
 
     init {

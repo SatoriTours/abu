@@ -53,6 +53,8 @@ internal fun SettingsScreen(
     connections: List<SavedConnection> = emptyList(),
     activeConnectionKey: String? = null,
     onOpenConnections: () -> Unit = {},
+    modelChoiceLabel: String?,
+    onOpenModelSettings: () -> Unit,
     onOpenUpdates: (() -> Unit)? = null,
     onCheckHealth: () -> Unit,
     onLogout: () -> Unit,
@@ -105,6 +107,9 @@ internal fun SettingsScreen(
                 subtitle = serverLine,
                 onClick = onOpenConnections,
             )
+            modelChoiceLabel?.let {
+                SettingsEntryRow("模型设置", "新会话默认模型 · $it", onOpenModelSettings)
+            }
             SettingsEntryRow(
                 title = "外观",
                 subtitle = "外观主题 · " + when (theme.mode) {

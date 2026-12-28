@@ -84,7 +84,17 @@ Windows 原生机用 `py -3 release.py build --target windows --out D:\abu-build
 
 ## 使用与边界
 
-填写自己信任的 HTTPS 根地址（如 `https://abu.example.com:8443`，域名或 IPv4，无子路径）。用家庭账号登录，登录和恢复时均先向 `/api/auth/me` 核对身份。Linux OpenSSL 和 Windows Schannel 分别校验证书及主机，不跟随重定向。不要把令牌填入地址。正式发送、编辑重发或重新生成会调用服务端模型，可能产生费用。
+填写自己信任的 HTTPS 根地址（如 `https://abu.example.com:8443`，域名或 IPv4，无子路径）。已有家庭账号可直接登录。新成员在首屏点「注册」，填写账号、8–128 UTF-8 字节的密码和家庭管理员提供的邀请码，再点「注册并进入」。关闭注册时仍可用已有账号登录。注册结果未确认时可切回登录检查，客户端不会自动重发。
+
+注册、登录和恢复均先向同一服务器的 `/api/auth/me` 核对身份，再打开聊天。密码与邀请码使用原生掩码输入，提交或切换表单时清除。勾选「记住登录和草稿」只沿用系统安全存储保存会话和文字草稿，密码与邀请码不会保存。Linux OpenSSL 和 Windows Schannel 分别校验证书及主机，不跟随重定向。不要把令牌填入地址。正式发送、编辑重发或重新生成会调用服务端模型，可能产生费用。
+
+### 模型设置
+
+- 「设置 → 模型设置」可为当前服务器上的账号选择新会话默认模型。跟随角色是初始选项，也可跟随服务器默认或指定目录中的模型。「新开对话」和 Ctrl+N 使用此偏好。会话自己的选模入口仍可用。已打开的对话保留各自原有的设置；如果所选模型后来下架，可以回到模型设置改选。主窗口把该偏好保存到本机，按服务器及账号分别保存。独立窗口的变更仅限本次使用。
+- 「配置模型」由服务端 `ABU_MODEL_ADMIN` 指定的管理员操作，变更应用于整个 Abu 服务。默认提供商配置 HTTPS OpenAI 兼容地址、默认模型和 API Key。可添加最多 7 个提供商，各有独立地址、密钥和至少一个模型。目录合计最多 16 项，模型 ID 全局唯一，可分别开启看图能力。保留同一提供商和地址时可留空保留已配置密钥，新增或更换地址须重新输入。
+- 客户端核对账号后，通过 HTTPS 调用 `/api/admin/model-config` 保存。编辑目录和移除提供商先应用到草稿，确认保存时可核对上游地址和密钥变更。已存密钥不会返回，新密钥使用原生掩码框，提交或离开时清除。保存不会请求上游，完成后刷新可选目录。遇到版本冲突或结果未确认，重新读取配置再处理。普通成员和旧服务仍可选用已有模型。
+
+### 聊天
 
 - 单一左栏显示角色，点头像、名称或摘要可回到该账号在此角色上次选用的对话。首次或目标已不可见时进入默认对话。预览只取当前进程中已经加载的本账号消息，不为列表额外读取聊天内容。右上角「历史」按需打开，支持按标题筛选、切换独立会话和新开对话；Esc、回当前或点遮罩收起。宽度不足 880 个逻辑像素时用「Abu · 菜单」弹出角色列表。支持深浅外观；四个头像编入程序。右上角「更多」可刷新、翻页、回到最新、重命名、清空、删除非默认会话。未锁定的空会话可选模型；已有内容或已指定模型时，用目标模型新建。
 - GTK 和 Win32 共用 Leaf Neutral 浅深色及原生输入控件。聊天标题同时显示角色和当前会话。420px 窗口保留会话标题、消息输入及操作，发送按钮用图标并保留原生名称和悬停提示。账号栏的月亮或太阳切换外观，窄屏也可在设置中切换。
@@ -110,6 +120,7 @@ Windows 原生机用 `py -3 release.py build --target windows --out D:\abu-build
 聊天右上方「工作区工具」进入以下页面。返回聊天保留文字草稿。编辑表单、授权码和控制权不会进入登录快照；离开工具前请主动交还或关闭受控浏览器。离开页面不等于撤回已提交的操作。
 
 - **角色与记忆**：编辑名称、头像、设定和模型，管理角色的记忆、共享标记和自动记忆。删除角色不可撤销。消息的「详情」也可选取记忆或协作材料。
+- **分享角色**：打开此角色的「工作区工具 → 角色设置 → 分享」，确认后复制一行 `ABU-BOT-1:` 开头的文本。Android 与桌面可在「新建角色 → 粘贴导入」预览名称、头像、设定和模型，再确认创建独立角色。分享文本只包含上述四项。指定模型不可用时需恢复该模型或使用指定可用模型的分享文本。
 - **会话协作**：先开启当前会话的协作，再填指令。定向发送须同时选择材料和其他角色，核对问题、回复、关联材料、模型及目的地后确认。不选材料和目标则由模型自动分派。可查看步骤、结果和取消在途协作；协作可能产生模型费用。
 - **任务和计划**：按当前会话或整个角色查看，支持后台任务、结果、取消、显式重建、一次或每周的提醒与定时任务、暂停/恢复、删除和历史计划。新任务绑定当前会话。切回窗口时刷新未编辑的列表或详情，也可手动刷新。普通后台任务在 POST 前将 ID 和原文原子保存到用户配置目录 `AbuDesktop/task-receipts`。待确认记录按服务、已核实账号、角色和会话隔离，只保存必要字段，不含令牌。重开后到原会话的「任务」核对原任务；没有查到仍可能已提交。手动确认按原 ID 和正文重试，可能开始计费，服务若已保存则返回原任务。也可确认移除本机记录。明确重新创建已终止的任务才分配新 ID。
 - **网页监控**在计划页选「新建每日网页监控」，核对固定公开 HTTPS 目标、监控范围（1–300 个 Unicode 码点）、每日执行时间和所选时区后确认。使用当前角色及会话的授权。首轮建立基线，变化时可能调用服务默认模型；无变化不调用模型。可查看状态与最近结果、暂停、恢复或删除。连续失败三次由服务暂停；客户端不自动重试。
@@ -151,6 +162,8 @@ python3 -B tests/fixture.py --daily ./build/daily_test
 nim c -d:ssl -d:sslVersion=3 -d:abuLoopback -o:build/client_test tests/client_test.nim
 python3 -B tests/fixture.py ./build/client_test
 python3 -B tests/tls_fixture.py ./build/client_test
+nim c -d:ssl -d:sslVersion=3 -d:abuLoopback -o:build/model_config_test tests/model_config_test.nim
+python3 -B tests/model_config_fixture.py ./build/model_config_test
 nim c -d:ssl -d:sslVersion=3 -d:abuLoopback -o:build/documents_test tests/documents_test.nim
 python3 -B tests/documents_fixture.py ./build/documents_test
 nim c -r -o:build/services_test tests/services_test.nim
@@ -159,7 +172,7 @@ nim c -d:ssl -d:sslVersion=3 -d:abuLoopback -o:build/integrations_test tests/int
 python3 -B tests/service_fixture.py --tls ./build/integrations_test
 ```
 
-覆盖身份不一致、401 与再次登录、重定向、证书信任与错主机、角色和会话创建、历史游标、中文分块增量、done/error/断流、错误运行 ID、停止、旧响应隔离和不重复 POST。Windows 下去掉 `-d:ssl` 和 `-d:sslVersion=3`（不包含仅 Linux 的 GdkPixbuf 夹具）、测试程序加 `.exe`，Python 命令用 `py -3`。
+覆盖注册的 201 回执、身份核对、邀请码错误、账号冲突、注册关闭、限速、异常和不重复 POST，以及 401 与再次登录、重定向、证书信任与错主机、角色和会话创建、历史游标、中文分块增量、done/error/断流、错误运行 ID、停止和旧响应隔离。Windows 下去掉 `-d:ssl` 和 `-d:sslVersion=3`（不包含仅 Linux 的 GdkPixbuf 夹具）、测试程序加 `.exe`，Python 命令用 `py -3`。
 
 全历史工作流夹具通过两个进程核对普通任务原 ID 回执，并模拟检索游标、精确读、取消导出、SSE 真实来源字段、专属身份校验及监控计划管理。文档夹具检查上传原字节、PDF 按页预览、混合作用域有序多选、完整长文比较、源段回看、旧服务提示、撤销预览与历史重试核对。不替代实窗检查：用隔离家庭桩分别在 GTK 和原生 Windows 确认文件选择取消及确认前无上传、临时/个人范围、分页与定位、全部入选原文可滚读、切后台后旧预览不能发送、输入焦点/未读、来源回看、旧材料和 PDF 单页。Linux 上的 Windows `nim check` / `--compileOnly` 只是跨平台分支检查，不能代替 Windows 原生链接与交互。
 
@@ -212,6 +225,11 @@ python -B desktop/release.py test --target linux --leaf leaf --out native \
 GSK_RENDERER=cairo GTK_A11Y=none timeout 45 xvfb-run -a python3 -B tests/gtk_regression.py ./build/abu-local
 # 两个独立回环端口；延迟身份回执和消息提交回执，验证请求归属与次数
 GSK_RENDERER=cairo GTK_A11Y=none timeout 45 xvfb-run -a python3 -B tests/gtk_security.py ./build/abu-local
+# 420px 窗口注册；需要上文的 ABU_GTK_PROBE
+GSK_RENDERER=cairo GTK_A11Y=none timeout 45 xvfb-run -a python3 -B tests/gtk_registration.py ./build/abu-local
+# 420px 窗口的提供商设置、新会话偏好和角色分享；使用同一 ABU_GTK_PROBE
+GSK_RENDERER=cairo GTK_A11Y=none timeout 55 xvfb-run -a python3 -B tests/gtk_model_config.py ./build/abu-local
+GSK_RENDERER=cairo GTK_A11Y=none timeout 55 xvfb-run -a python3 -B tests/gtk_bot_share.py ./build/abu-local
 # 手动测试
 python3 -B tests/fixture.py --ui ./build/abu-local
 ```

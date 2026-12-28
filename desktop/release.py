@@ -182,7 +182,7 @@ def sync_integration(gui, probe):
 
 
 def test():
-    for name in ["layout","protocol","local","reading","services","system","client","daily","search","chat_workflow","documents","document_limits","integrations"]:
+    for name in ["layout","protocol","local","reading","services","system","client","model_config","bot_share","daily","search","chat_workflow","documents","document_limits","integrations"]:
         if win and name=="integrations":
             continue  # The isolated JPEG fixture uses the Linux GdkPixbuf ABI.
         binary=nim(local,name,"tests/"+name+"_test.nim","-d:abuLoopback")
@@ -191,6 +191,8 @@ def test():
         if name=="client":
             fixture("fixture")
             fixture("tls_fixture")
+        elif name=="model_config":
+            fixture("model_config_fixture")
         elif name=="chat_workflow":
             fixture("chat_workflow_fixture")
         elif name=="documents":
@@ -223,7 +225,7 @@ def test():
         probe=local/"doc-viewport.so"
         run("gcc","-shared","-fPIC","tests/gtk_document_viewport.c",*gtk,"-o",probe)
         env=dict(os.environ,GSK_RENDERER="cairo",GTK_A11Y="none",ABU_GTK_PROBE=str(probe))
-        for case in ["gtk_regression","gtk_security","gtk_documents","gtk_workspace"]:
+        for case in ["gtk_regression","gtk_security","gtk_registration","gtk_model_config","gtk_bot_share","gtk_documents","gtk_workspace"]:
             run("xvfb-run","-a",sys.executable,"-B","tests/"+case+".py",gui,env=env,timeout=55)
         run("xvfb-run","-a",sys.executable,"-B","tests/gtk_document_layout.py",gui,probe,"1120",env=env,timeout=55)
         run("xvfb-run","-a",sys.executable,"-B","tests/gtk_rows.py",gui,probe,env=env,timeout=65)

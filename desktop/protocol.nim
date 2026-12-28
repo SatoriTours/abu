@@ -1,4 +1,6 @@
-import std/[json, strutils, sets, unicode, sysrand, uri, base64]
+import std/[json, strutils, sets, unicode, sysrand, uri, base64, tables]
+import ./group_wire
+export group_wire
 
 type
   Operation* = enum
@@ -10,7 +12,7 @@ type
     mailStatus, mailStart, mailConfirm, mailCancel, mailInbox, mailRead, mailDisconnect,
     webStatus, webEnsure, webGrant, webOpen, webClaim, webRelease, webClose, webInput,
     webScreen, webTasks, webStart, webCancel, webResume
-  Form* = enum overview, roleForm, memoryForm, teamForm, taskForm, planForm, todoForm, confirmForm, taskDiscardForm
+  Form* = enum overview, roleForm, memoryForm, teamForm, taskForm, planForm, todoForm, confirmForm, taskDiscardForm, shareRoleForm
   Desk* = object
     view*, op*, confirm*: Operation
     form*, prior*: Form
@@ -26,6 +28,29 @@ type
   Choice* = object
     id*, label*, modelId*, source*, destination*, face*: string
     vision*: bool
+  ModelPreference* = object
+    source*, id*: string
+  ProviderModel* = object
+    id*, name*, model*: string
+    vision*: bool
+  ModelProvider* = object
+    id*, name*, baseUrl*: string
+    keyConfigured*: bool
+    catalog*: seq[ProviderModel]
+  ModelConfig* = object
+    baseUrl*, model*, revision*: string
+    keyConfigured*: bool
+    catalog*: seq[ProviderModel]
+    providers*: seq[ModelProvider]
+  ModelEditor* = object
+    loaded*, draft*: ModelConfig
+    item*: ProviderModel
+    apiKey*: string
+    providerKeys*: Table[string,string]
+    provider*, editing*, removing*: int
+    review*, stale*, pickingProvider*, removeProvider*: bool
+  BotShare* = object
+    name*, avatar*, instructions*, modelId*: string
   Material* = object
     name*, mime*, data*, modelId*, destination*: string
   Draft* = object
@@ -87,7 +112,8 @@ type
     preview*: DocumentPreview
     name*, raw*: string
   Panel* = enum home, servicesPanel, serviceMenu, navigation, historyPanel, management, rename, catalog, search, reading, settings, editForm,
-    attachment, confirmDelete, confirmClear, confirmRemove, confirmRetry, confirmSend, confirmLink, documentsPanel, exportPanel, summaryPanel, handoffPanel
+    attachment, confirmDelete, confirmClear, confirmRemove, confirmRetry, confirmSend, confirmLink, documentsPanel, exportPanel, summaryPanel, handoffPanel,
+    modelSettings, sharedModels, groupsPanel
   LookupTicket* = object
     id*, url*: string
     revision*, expires*: int64
@@ -114,9 +140,10 @@ type
   ChatSnapshot* = object
     cursor*, directory*:string
     sessions*:seq[ChatRevision]
-  Phase* = enum idle, signingIn, loadingRoles, creatingRole, loadingSessions, creating, loadingPage,
+  Phase* = enum idle, signingIn, registering, loadingRoles, creatingRole, loadingSessions, creating, loadingPage,
     posting, streaming, stopping, checking, signingOut, loadingModels, renaming, deleting,
-    clearing, removing, changingModel, editing, searching, locating, rendering, restoring, recovering, business, observing, following, documentWork, exporting, loadingSummary, handoffWork
+    clearing, removing, changingModel, editing, searching, locating, rendering, restoring, recovering, business, observing, following, documentWork, exporting, loadingSummary, handoffWork,
+    readingModelConfig, savingModelConfig, groupWork
   Binding* = object
     server, username, token:string
   DocumentGrant* = object
@@ -157,7 +184,8 @@ type
     binding*:Binding
     desk*: Desk
     epoch*, reset*, tail*: uint64
-    server*, username*, password*, token*, draft*, note*: string
+    server*, username*, password*, inviteCode*, token*, draft*, note*: string
+    registerMode*: bool
     scope*: Scope
     exportPath*, earlySummary*: string
     exportChooser*: uint64
@@ -165,6 +193,9 @@ type
     autoLookup*, lookupPost*: bool
     handoffTarget*: LookupTicket
     roles*, sessions*, catalogItems*: seq[Choice]
+    newModel*: ModelPreference
+    modelEditor*: ModelEditor
+    groups*: GroupDesk
     drafts*: seq[Draft]
     recents*: seq[Recent]
     hits*: seq[Hit]
@@ -184,6 +215,9 @@ type
     phase*, checkFrom*: Phase
     dark*, ready*, older*, editingRole*, asChat*: bool
     roleName*, instructions*: string
+    importingRole*: bool
+    importText*: string
+    importedRole*: BotShare
   Frame* = object
     kind*: string
     data*: JsonNode
@@ -582,7 +616,8 @@ proc reminderIntent*(m:Model):bool =
       if ("提醒我" & verb) in t:return true
 
 proc navigationLocked*(m:Model):bool =
-  m.phase in {signingIn,restoring,signingOut,posting,editing,checking,stopping,exporting} or
+  m.phase in {signingIn,registering,restoring,signingOut,posting,editing,checking,stopping,exporting,
+    savingModelConfig} or (m.phase==groupWork and m.groups.call.action notin {groupDirectory,groupRead}) or
     (m.phase == documentWork and m.documents.work.kind in {docUpload,docCopy,docDelete}) or
     m.checkFrom in {posting,editing,streaming}
 
@@ -641,6 +676,7 @@ proc selectChat*(m: var Model, bot, session: string) =
   m.rememberChat()
   inc m.revision
   m.desk = Desk()
+  m.modelEditor = ModelEditor()
   m.documents = DocumentDesk()
   m.documentPost = DocumentPost()
   m.documentReceiptHold = false
@@ -681,6 +717,9 @@ proc selectChat*(m: var Model, bot, session: string) =
   m.sourceListPage = 0
   m.locate = ""
   m.editingRole = false
+  m.importingRole = false
+  m.importText = ""
+  m.importedRole = BotShare()
   m.roleName = ""
   m.instructions = ""
   m.note = ""

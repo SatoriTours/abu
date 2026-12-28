@@ -27,7 +27,7 @@ internal fun ConnectionDetailScreen(
     connection: SavedConnection,
     activeKey: String?,
     choice: ConnectionModelChoice,
-    models: List<RoleModel>,
+    models: List<RoleModel>?,
     switching: Boolean,
     notice: String?,
     onBack: () -> Unit,
@@ -188,13 +188,14 @@ internal fun ConnectionDetailScreen(
 @Composable
 internal fun DefaultModelScreen(
     connection: SavedConnection,
-    models: List<RoleModel>,
+    models: List<RoleModel>?,
     choice: ConnectionModelChoice,
     loading: Boolean,
     error: String?,
     onBack: () -> Unit,
-    onRetry: () -> Unit,
+    onRefresh: () -> Unit,
     onSelect: (ConnectionModelChoice) -> Unit,
+    sharedSettings: (@Composable () -> Unit)? = null,
 ) {
     val colors = MaterialTheme.colorScheme
     Column(
@@ -210,30 +211,42 @@ internal fun DefaultModelScreen(
             verticalAlignment = Alignment.CenterVertically,
         ) {
             TextButton(onClick = onBack) { Text("返回") }
-            Text("新会话默认模型", fontSize = 20.sp, fontWeight = FontWeight.SemiBold)
+            Text("模型设置", Modifier.weight(1f), fontSize = 20.sp, fontWeight = FontWeight.SemiBold)
+            TextButton(onClick = onRefresh, enabled = !loading) { Text(if (error == null) "刷新目录" else "重试") }
         }
         Text(
-            "只影响在 " + connection.origin + " 新建的会话；已有会话与角色的模型选择保持不变。",
+            "${connection.origin} · ${connection.displayName}",
             modifier = Modifier.padding(horizontal = 20.dp, vertical = 4.dp),
             style = MaterialTheme.typography.bodySmall,
             color = colors.onSurfaceVariant,
         )
-        if (loading) {
-            Text("正在读取该服务器的模型目录…", Modifier.padding(20.dp), style = MaterialTheme.typography.bodySmall)
-        }
-        error?.let {
-            Text(it, Modifier.padding(horizontal = 20.dp, vertical = 8.dp), style = MaterialTheme.typography.bodySmall, color = colors.error)
-            TextButton(onClick = onRetry) { Text("重试") }
+        val namedModels = models.orEmpty().filter { it.id.isNotBlank() }
+        val notice = when {
+            loading -> "正在读取该服务器的模型目录…"
+            error != null -> error
+            models?.isEmpty() == true -> "服务器尚未配置模型。配置完成后请刷新目录。"
+            models != null && namedModels.isEmpty() -> "服务器目前只提供默认模型。"
+            else -> null
         }
         LazyColumn(
             Modifier.fillMaxSize(),
             contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
+            sharedSettings?.let { content -> item { content() } }
+            item {
+                Text("新会话默认模型", style = MaterialTheme.typography.titleMedium)
+            }
+            notice?.let {
+                item {
+                    Text(it, Modifier.padding(horizontal = 4.dp, vertical = 4.dp), style = MaterialTheme.typography.bodySmall,
+                        color = if (error != null) colors.error else colors.onSurfaceVariant)
+                }
+            }
             item {
                 ModelChoiceRow(
-                    title = "未设置",
-                    subtitle = "新会话跟随角色自己的模型设置（旧行为）",
+                    title = "跟随角色",
+                    subtitle = "新会话使用该角色的模型设置",
                     selected = choice.mode == ConnectionModelMode.UNSET,
                     onClick = { onSelect(ConnectionModelChoice()) },
                 )
@@ -241,24 +254,31 @@ internal fun DefaultModelScreen(
             item {
                 ModelChoiceRow(
                     title = "跟随服务器默认",
-                    subtitle = "新会话使用该服务器当前默认模型，不锁定具体模型",
+                    subtitle = if (models != null && models.none { it.id.isEmpty() }) {
+                        "服务器尚未提供默认模型。配置后此选择生效。"
+                    } else {
+                        "新会话跟随服务器的默认模型设置"
+                    },
                     selected = choice.mode == ConnectionModelMode.FOLLOW_SERVER_DEFAULT,
                     onClick = { onSelect(ConnectionModelChoice(ConnectionModelMode.FOLLOW_SERVER_DEFAULT)) },
                 )
             }
             val missingSelected = choice.mode == ConnectionModelMode.SELECTED &&
-                models.none { it.id == choice.modelId }
+                namedModels.none { it.id == choice.modelId }
             if (missingSelected) {
                 item {
                     ModelChoiceRow(
-                        title = "已下架（" + choice.modelId + "）",
-                        subtitle = "该模型已不在服务器目录，新建会话会被服务器拒绝；请改选可用模型。",
+                        title = connectionModelChoiceLabel(choice, models),
+                        subtitle = if (models == null) {
+                            "等待目录加载成功后确认此模型是否可用。"
+                        } else {
+                            "新建会话前，请改选可用模型或跟随设置。"
+                        },
                         selected = true,
-                        onClick = {},
                     )
                 }
             }
-            items(models.filter { it.id.isNotBlank() }, key = { it.id }) { model ->
+            items(namedModels, key = { it.id }) { model ->
                 ModelChoiceRow(
                     title = model.name,
                     subtitle = if (model.vision) "支持图片材料" else "文本模型",
@@ -275,7 +295,7 @@ private fun ModelChoiceRow(
     title: String,
     subtitle: String,
     selected: Boolean,
-    onClick: () -> Unit,
+    onClick: (() -> Unit)? = null,
 ) {
     val colors = MaterialTheme.colorScheme
     Surface(
@@ -283,7 +303,7 @@ private fun ModelChoiceRow(
             .fillMaxWidth()
             .heightIn(min = 60.dp)
             .clip(RoundedCornerShape(16.dp))
-            .clickable(onClick = onClick),
+            .then(if (onClick == null) Modifier else Modifier.clickable(onClick = onClick)),
         shape = RoundedCornerShape(16.dp),
         color = colors.surface,
         border = BorderStroke(0.75.dp, if (selected) colors.primary else colors.outlineVariant),

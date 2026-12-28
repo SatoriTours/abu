@@ -433,7 +433,7 @@ func (s *TaskAPI) submit(bot Bot, id, content, sessionID string) (taskResponse, 
 		return taskResponse{}, http.StatusServiceUnavailable, "storage_unavailable"
 	case s.workerCtx.Err() != nil:
 		return taskResponse{}, http.StatusServiceUnavailable, "shutting_down"
-	case s.provider == nil:
+	case model.Snapshot(s.provider) == nil:
 		return taskResponse{}, http.StatusServiceUnavailable, "model_not_configured"
 	}
 	var active int
@@ -530,7 +530,7 @@ func (s *TaskAPI) readOrCancel(botID, id, sessionID string, cancel bool) (taskRe
 }
 
 func (s *TaskAPI) availability() taskAvailability {
-	return taskAvailability{s.provider != nil, !s.storageFailed}
+	return taskAvailability{model.Snapshot(s.provider) != nil, !s.storageFailed}
 }
 
 // CheckBotDeletable refuses a role whose tasks are still queued or running, and reports a
@@ -583,6 +583,7 @@ func (s *TaskAPI) PurgeBot(botID string) (func() error, int, string) {
 		return nil
 	}, 0, ""
 }
+
 var errAmbiguousTask = errors.New("task ID requires a session")
 
 func (s *TaskAPI) get(bot, id string) (storedTask, error) {
@@ -665,11 +666,13 @@ func (s *TaskAPI) notify() {
 
 func (s *TaskAPI) run() {
 	for s.workerCtx.Err() == nil && (s.plans == nil || s.plans.active()) {
-		text := s.runNext()
-		delivered := s.deliverPending()
-		generated := (s.plans == nil || s.plans.foreground.Load() && s.plans.active()) && s.generated.runNext(s.workerCtx, s.provider, s.timeout, s.draftTimeout)
-		if text || delivered || generated {
-			continue
+		if provider := model.Snapshot(s.provider); provider != nil {
+			text := s.runNext(provider)
+			delivered := s.deliverPending()
+			generated := (s.plans == nil || s.plans.foreground.Load() && s.plans.active()) && s.generated.runNext(s.workerCtx, model.Snapshot(s.provider), s.timeout, s.draftTimeout)
+			if text || delivered || generated {
+				continue
+			}
 		}
 		select {
 		case <-s.workerCtx.Done():
@@ -679,7 +682,10 @@ func (s *TaskAPI) run() {
 	}
 }
 
-func (s *TaskAPI) runNext() bool {
+func (s *TaskAPI) runNext(provider model.Completer) bool {
+	if provider == nil {
+		return false
+	}
 	s.mu.Lock()
 	if s.storageFailed || s.workerCtx.Err() != nil || s.plans != nil && !s.plans.active() {
 		s.mu.Unlock()
@@ -711,12 +717,12 @@ func (s *TaskAPI) runNext() bool {
 		err = context.Canceled
 	}
 	if row.WebMonitor || row.MonitorBirth != "" {
-		check = s.checkMonitor(ctx, row)
+		check = s.checkMonitor(ctx, row, provider)
 		if check.release != nil {
 			defer check.release()
 		}
 	} else if err == nil {
-		output, err = s.provider.Complete(ctx, append(rolePrompt(row.Instructions), model.Message{Role: "user", Content: row.Content}))
+		output, err = provider.Complete(ctx, append(rolePrompt(row.Instructions), model.Message{Role: "user", Content: row.Content}))
 	}
 	timedOut := errors.Is(ctx.Err(), context.DeadlineExceeded) || errors.Is(err, context.DeadlineExceeded)
 

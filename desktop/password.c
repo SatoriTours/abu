@@ -17,6 +17,8 @@ static LRESULT CALLBACK mask(int code, WPARAM wp, LPARAM lp) {
         abuWindow(msg);
         if (msg->message == EM_SETCUEBANNER && msg->lParam &&
             (!wcscmp((LPCWSTR)msg->lParam, L"\u5bb6\u5ead\u8d26\u53f7\u5bc6\u7801") ||
+             !wcscmp((LPCWSTR)msg->lParam, L"\u5bb6\u5ead\u9080\u8bf7\u7801") ||
+             !wcscmp((LPCWSTR)msg->lParam, L"\u6a21\u578b API Key") ||
              !wcscmp((LPCWSTR)msg->lParam, L"\u516b\u4f4d\u786e\u8ba4\u7801") ||
              !wcscmp((LPCWSTR)msg->lParam, L"\u53d7\u63a7\u9875\u9762\u8f93\u5165")))
             SendMessageW(msg->hwnd, EM_SETPASSWORDCHAR, 0x25cf, 0);
@@ -41,6 +43,8 @@ static void mask(GtkEntry *entry, GParamSpec *unused, gpointer data) {
     if (!g_strcmp0(gtk_entry_get_placeholder_text(entry), "输入关键词并按回车"))
         g_idle_add_full(G_PRIORITY_DEFAULT_IDLE,focusSearch,g_object_ref(entry),g_object_unref);
     if (!g_strcmp0(gtk_entry_get_placeholder_text(entry), "家庭账号密码") ||
+        !g_strcmp0(gtk_entry_get_placeholder_text(entry), "家庭邀请码") ||
+        !g_strcmp0(gtk_entry_get_placeholder_text(entry), "模型 API Key") ||
         !g_strcmp0(gtk_entry_get_placeholder_text(entry), "八位确认码") ||
         !g_strcmp0(gtk_entry_get_placeholder_text(entry), "受控页面输入")) {
         gtk_entry_set_visibility(entry, FALSE);

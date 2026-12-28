@@ -127,7 +127,7 @@ func automaticMemoryID(messageID string) string {
 func (s *chatStore) armAutoMemoryLocked(m Message) {
 	key := [2]string{m.BotID, m.SessionID}
 	delete(s.autoArmed, key)
-	if _, ok := s.provider.(limitedMemoryModel); !ok || s.closing || !safeMemoryPreference.MatchString(m.Content) {
+	if _, ok := model.Snapshot(s.provider).(limitedMemoryModel); !ok || s.closing || !safeMemoryPreference.MatchString(m.Content) {
 		return
 	}
 	g, err := s.autoGrant(m.BotID)

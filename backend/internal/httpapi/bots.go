@@ -3,6 +3,7 @@ package httpapi
 import (
 	"abu.local/backend/internal/model"
 	"bytes"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -37,6 +38,7 @@ type Bot struct {
 type storedBot struct {
 	Bot
 	CreationHash string `json:"creationHash,omitempty"`
+	Birth        string `json:"birth,omitempty"`
 }
 
 // BotDeleteHook is a store that owns records scoped to one role. Every hook is asked to
@@ -168,8 +170,10 @@ func loadBots(path string) ([]storedBot, error) {
 			fields = append(fields, "creationHash")
 		}
 		var b storedBot
-		if (exactTodoObject(entry, fields...) == nil && exactTodoObject(entry, append(fields, "modelId")...) == nil) || json.Unmarshal(entry, &b) != nil || !validBot(b.Bot) ||
+		properties, ok := scopedBody(entry, fields, []string{"modelId", "birth"})
+		if !ok || properties["botId"] != nil || json.Unmarshal(entry, &b) != nil || !validBot(b.Bot) ||
 			b.Revision < 1 || b.Revision > maxBotRevision || ids[b.ID] || (i == 0) != (b.ID == defaultBotID) ||
+			(properties["birth"] != nil && (i == 0 || !taskIDPattern.MatchString(b.Birth))) ||
 			(i != 0 && !validCreationHash(b.CreationHash)) {
 			return nil, errors.New("invalid bot record")
 		}
@@ -516,7 +520,7 @@ func (s *Bots) save(b Bot, creating bool) (Bot, int, string) {
 		if len(next) >= botCapacity {
 			return Bot{}, 409, "bot_limit"
 		}
-		next = append(next, storedBot{b, fingerprint})
+		next = append(next, storedBot{Bot: b, CreationHash: fingerprint, Birth: rand.Text()})
 		status = 201
 	} else {
 		if i < 0 {
