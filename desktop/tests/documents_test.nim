@@ -1,29 +1,29 @@
 import std/[os,monotimes,times,strutils]
 import ../[client,protocol]
 
-var m = Model(server:paramStr(1))
-let sample = paramStr(2)
-let pdf = paramStr(3)
-let tooLarge = paramStr(4)
-template settle() =
-  block:
-    let deadline = getMonoTime()+initDuration(seconds=8)
-    while m.phase != idle:
-      if getMonoTime() > deadline: raise newException(IOError,"timed out in " & $m.phase)
-      sleep(15)
-      discard m.drain()
 proc signIn(m:var Model,name:string) =
   m.username = name
   m.password = "test-only"
   m.login()
-template pick(path:string) =
-  let serial = m.startDocumentPicker()
-  doAssert serial != 0
-  m.pickedDocument(serial,path)
-  settle()
 
-startClient()
-try:
+proc exerciseDocuments() =
+  var m = Model(server:paramStr(1))
+  let sample = paramStr(2)
+  let pdf = paramStr(3)
+  let tooLarge = paramStr(4)
+  template settle() =
+    block:
+      let deadline = getMonoTime()+initDuration(seconds=8)
+      while m.phase != idle:
+        if getMonoTime() > deadline: raise newException(IOError,"timed out in " & $m.phase)
+        sleep(15)
+        discard m.drain()
+  template pick(path:string) =
+    let serial = m.startDocumentPicker()
+    doAssert serial != 0
+    m.pickedDocument(serial,path)
+    settle()
+
   m.signIn("old")
   settle()
   m.openDocuments()
@@ -296,6 +296,11 @@ try:
   m.documentRange(libraryDocs)
   settle()
   doAssert m.documents.list.len == 0 and m.documents.grant.preview.selection == ""
-  echo "document upload receipt, pagination, confirmation, scope and source regression OK"
+
+startClient()
+try:
+  # Release the model and its received values before joining the client workers.
+  exerciseDocuments()
 finally:
   closeClient()
+echo "document upload receipt, pagination, confirmation, scope and source regression OK"
