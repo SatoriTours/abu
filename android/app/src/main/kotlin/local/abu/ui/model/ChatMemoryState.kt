@@ -32,6 +32,7 @@ internal data class RememberCandidate(
 internal data class PendingMemoryCreate(
     val id: String,
     val text: String,
+    val sourceRef: String = "",
 )
 
 private val BARE_TRAILING_PUNCTUATION = setOf('。', '！', '!', '？', '?', '.', '，', ',')
@@ -63,7 +64,7 @@ internal fun extractRememberCandidates(
 ): List<RememberCandidate> {
     val result = ArrayList<RememberCandidate>()
     for (msg in messages.asReversed()) {
-        if (msg.isDocumentTurn) continue
+        if (msg.isDocumentTurn || msg.usesSource || msg.quoteId.isNotEmpty() || msg.materialName.isNotEmpty() || msg.forwarded) continue
         if (msg.reply.isNotBlank()) {
             result += RememberCandidate(
                 key = "reply:${msg.id}",
@@ -93,10 +94,10 @@ internal fun extractRememberCandidates(
  */
 internal class PendingMemoryStore(root: File, server: String, username: String, token: String) {
     private val slots = PendingSendStore(root, server, username, token)
-    private fun PendingMemoryCreate.record() = PendingSend(id, text)
+    private fun PendingMemoryCreate.record() = PendingSend(id, text, quoteId = sourceRef)
 
     // Role-owned, not session-owned. The memory store has a separate root from ordinary sends.
-    fun read(bot: String) = slots.read(bot, "memories")?.let { PendingMemoryCreate(it.id, it.text) }
+    fun read(bot: String) = slots.read(bot, "memories")?.let { PendingMemoryCreate(it.id, it.text, it.quoteId) }
     fun replace(bot: String, expected: PendingMemoryCreate?, next: PendingMemoryCreate?) =
         slots.replace(bot, "memories", expected?.record(), next?.record())
     fun removeBot(bot: String) = slots.removeBot(bot)
@@ -279,6 +280,7 @@ internal class ChatMemoryState(
         rawText: String = "",
         retryOriginal: Boolean = false,
         onUnauthorized: () -> Unit = {},
+        sourceRef: String = "",
         post: suspend (PendingMemoryCreate) -> BotMemory,
     ): Boolean {
         if (busy || pendingStorageUnavailable) return false
@@ -296,7 +298,7 @@ internal class ChatMemoryState(
                 return false
             }
             try {
-                PendingMemoryCreate(newId(), trimmed).also(::replacePending)
+                PendingMemoryCreate(newId(), trimmed, sourceRef).also(::replacePending)
             } catch (_: Exception) {
                 error = "无法写入本机待确认记录，已暂停保存。"
                 return false

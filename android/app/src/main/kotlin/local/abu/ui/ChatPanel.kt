@@ -347,6 +347,7 @@ internal class ChatState(
         startReply: suspend (String) -> Unit,
         loadReplyHistory: (suspend () -> ChatHistory)? = null,
         isStillCurrent: () -> Boolean = { true },
+        routingRevision: String = "",
     ) {
         if (busy || loadingOlder || replyActivity != null || remoteReply != null || pendingStorageUnavailable || !isStillCurrent()) return
         val ticket = if (retryOriginal) {
@@ -368,6 +369,7 @@ internal class ChatState(
                 draftRevision = draftState.revision,
                 quoteId = quoteId,
                 reminder = reminder,
+                routingRevision = routingRevision,
             ).also(::replacePending)
         }
         busy = true
@@ -384,6 +386,11 @@ internal class ChatState(
                     replacePending(null)
                     if (quotedMessage?.id == ticket.quoteId) quotedMessage = null
                     error = "引用的原消息已删除或不属于当前会话，已取消引用，请确认后再发送。"
+                    return
+                }
+                if (e.code == "session_model_changed" || e.code == "session_archived") {
+                    replacePending(null)
+                    error = e.message
                     return
                 }
                 if (memoryCommandBody(ticket.text) == null) throw e
@@ -565,6 +572,7 @@ internal class ChatState(
         regenerate: Boolean = false,
         lookup: Boolean = false,
         resumeLookup: String? = null,
+        fallback: local.abu.data.ReplyFallbackPreview? = null,
     ) {
         val turn = messages.firstOrNull { it.id == id }
         val documentIds = turn?.let { message ->
@@ -573,13 +581,14 @@ internal class ChatState(
         if (documentIds.isNotEmpty() && (lookup || resumeLookup != null)) {
             throw ChatException("文档回复不使用联网或自动查询", "document_source_conflict")
         }
-        val runId = startStreaming(id)
+        val runId = if (fallback == null) startStreaming(id) else startStreaming(id, fallback.runId)
         currentCoroutineContext()[Job]?.let { bindReplyJob(runId, it) }
         try {
             val reply = client.replyStream(
                 token, id, retry, botId, runId, regenerate, sessionId, autoLookup = lookup, resumeLookup = resumeLookup,
                 onLookup = { if (activeReplyRunId == runId) streamingLookup = it },
                 expectedDocumentIds = documentIds,
+                routingRevision = fallback?.routingRevision ?: turn?.routingRevision.orEmpty(), fallback = fallback,
             ) { delta -> appendDelta(id, delta, runId) }
             currentCoroutineContext().ensureActive()
             if (activeReplyRunId == runId) acceptReply(reply)

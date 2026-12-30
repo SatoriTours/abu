@@ -79,6 +79,7 @@ import local.abu.data.CollaborationRun
 import local.abu.data.DEFAULT_SESSION_ID
 import local.abu.data.DocumentScope
 import local.abu.data.DocumentSelection
+import local.abu.data.ReplyFallbackPreview
 import local.abu.data.TaskScheduleClient
 import local.abu.data.reminderDraft
 import local.abu.data.summary
@@ -140,6 +141,7 @@ internal fun ChatDetailScreen(
     onLocateHistory: (ChatMessage) -> Unit = {},
     focusedHistory: ChatMessage? = null,
     onCloseFocusedHistory: () -> Unit = {},
+    loadForwardGroups: (suspend () -> List<local.abu.data.GroupItem>)? = null,
     onApps: () -> Unit,
 ) {
     val listState = rememberLazyListState()
@@ -152,6 +154,14 @@ internal fun ChatDetailScreen(
     var composerMenuOpen by remember { mutableStateOf(false) }
     var pendingPickerMimeHint by remember { mutableStateOf<String?>(null) }
     var messageMenuId by remember { mutableStateOf<String?>(null) }
+    var bookmarksOpen by remember { mutableStateOf(false) }
+    var forwardMessage by remember { mutableStateOf<String?>(null) }
+    var branchPoint by remember { mutableStateOf<Pair<ChatMessage, String>?>(null) }
+    var versionMessage by remember { mutableStateOf<ChatMessage?>(null) }
+    var modelPicker by remember { mutableStateOf(false) }
+    var modelChoice by remember { mutableStateOf<local.abu.data.RoleModel?>(null) }
+    var titlePermission by remember { mutableStateOf(false) }
+    var modelTool by remember { mutableStateOf("") }
     var confirmClear by remember { mutableStateOf(false) }
     var pendingDelete by remember { mutableStateOf<ChatMessage?>(null) }
     var editingMessage by remember { mutableStateOf<ChatMessage?>(null) }
@@ -214,6 +224,22 @@ internal fun ChatDetailScreen(
     fun isCurrentConversation() = attached && session.activeSessionId(bot.id) == state.sessionId
 
     val sessions = session.sessionsForBot(bot.id)
+    val sessionRow = sessions.firstOrNull { it.id == state.sessionId }
+    val archivedSession = sessionRow?.archived == true
+    val routingRevision = sessionRow?.routingRevision.orEmpty()
+    val temporaryChat = sessionRow?.temporary == true
+    var promptLibrary by remember(state, token) { mutableStateOf(false) }
+    var confirmTemporary by remember(state, token) { mutableStateOf(false) }
+    fun appendChatDraft(text: String) {
+        val updated = listOf(state.draft, text).filter { it.isNotEmpty() }.joinToString("\n")
+        if (updated.codePointCount(0, updated.length) <= 4000) state.draft = updated
+        else state.error = "加入后草稿超过 4000 字，请先缩短草稿。"
+    }
+    var voiceNotice by remember(state, token) { mutableStateOf<String?>(null) }
+    val (voice, listenToDraft) = useChatVoice(state, token, ::appendChatDraft) { voiceNotice = it }
+    if (promptLibrary) ChatPromptDialog(client, token, ::appendChatDraft) { promptLibrary = false }
+
+    var fallbackMessage by remember(state, token, routingRevision) { mutableStateOf<ChatMessage?>(null) }
     val revisions = session.snapshot(bot.id)?.sessions
     val unread = revisions.orEmpty().filterValues { it.unread }.keys
     val revision = revisions?.get(state.sessionId)
@@ -276,14 +302,14 @@ internal fun ChatDetailScreen(
             onDismiss = { collabReminderTarget = null },
         )
     }
-    memoryPage?.let { page ->
+    memoryPage?.takeUnless { temporaryChat }?.let { page ->
         val memory = remember(session, state) { session.memory(bot.id) }
-        ChatMemoryDialog(client, token, bot, state.messages, memory, page, onUnauthorized, onSaved = {
+        ChatMemoryDialog(client, token, bot, state.sessionId, state.messages, memory, page, onUnauthorized, onSaved = {
             if (rememberPrompt != null && state.draft == rememberPrompt) state.draft = ""
             rememberPrompt = null
         }) { memoryPage = null; rememberPrompt = null }
     }
-    if (historySearchOpen) {
+    if (historySearchOpen || bookmarksOpen) {
         ChatHistorySearch(
             client, token, bot, bots, state.sessionId, searchQuery,
             sessionTitle = { role, id ->
@@ -293,11 +319,20 @@ internal fun ChatDetailScreen(
             onUnauthorized = onUnauthorized,
             onLocate = { original ->
                 historySearchOpen = false
+                bookmarksOpen = false
                 searchOpen = false
                 searchQuery = ""
                 onLocateHistory(original)
             },
-        ) { historySearchOpen = false }
+            bookmarks = bookmarksOpen,
+        ) { historySearchOpen = false; bookmarksOpen = false }
+    }
+    forwardMessage?.let { id ->
+        ChatForwardDialog(client, token, bot, state.sessionId, state.messages, id, bots, loadForwardGroups,
+            ::documentOwnerCurrent, onUnauthorized) { sent ->
+            forwardMessage = null
+            if (sent) state.noteDocumentStatus("已合并转发")
+        }
     }
     ChatExportAction(exportRequested, client, token, bot.id, state.sessionId, activeSessionTitle,
         ::documentOwnerCurrent, onUnauthorized) { exportRequested = false }
@@ -599,6 +634,7 @@ internal fun ChatDetailScreen(
         val currentBot = botsState.bots.firstOrNull { it.id == state.botId } ?: return null
         val info = session.sessionsForBot(state.botId).firstOrNull { it.id == state.sessionId } ?: return null
         return freezeRouteTarget(state.botId, botsState.bots, botsState.models, effectiveSessionModelId(currentBot, info))
+            ?.copy(routingRevision = info.routingRevision)
     }
 
     suspend fun prepareDocumentRoute(): FrozenRouteTarget {
@@ -629,7 +665,7 @@ internal fun ChatDetailScreen(
 
     fun submitReviewedDocument(content: String, selection: DocumentSelection, route: FrozenRouteTarget) {
         if (!showDocuments || !documentOwnerCurrent() || !documentForeground() ||
-            documentRoute() != route || !state.canSendDocumentTurn) return
+            documentRoute() != route || !state.canSendDocumentTurn || archivedSession) return
         val id = UUID.randomUUID().toString()
         showDocuments = false
         documentOrigin = null
@@ -638,7 +674,7 @@ internal fun ChatDetailScreen(
             try {
                 state.submitDocumentTurn(
                     id, content,
-                    post = { client.send(token, id, content, state.botId, state.sessionId, document = selection) },
+                    post = { client.send(token, id, content, state.botId, state.sessionId, document = selection, routingRevision = route.routingRevision) },
                     startReply = {
                         replyStarted = true
                         state.requestReply(client, token, id, retry = false)
@@ -691,7 +727,11 @@ internal fun ChatDetailScreen(
     }
 
     fun send(retryOriginal: Boolean = false) {
-        if (token.isBlank()) return
+        if (token.isBlank() || archivedSession || sessionBusy) return
+        if (!retryOriginal && temporaryChat && classifyMemoryCommand(state.draft) != MemoryCommandKind.NONE) {
+            state.error = "临时聊天禁用长期记忆。"
+            return
+        }
         if (!retryOriginal && classifyMemoryCommand(state.draft) == MemoryCommandKind.BARE_REMEMBER_PROMPT) {
             keyboard?.hide()
             rememberPrompt = state.draft
@@ -721,6 +761,7 @@ internal fun ChatDetailScreen(
                             sessionId = state.sessionId,
                             quoteId = pending.quoteId.ifEmpty { null },
                             reminder = pending.reminder,
+                            routingRevision = pending.routingRevision,
                         )
                     },
                     startReply = { id ->
@@ -731,6 +772,7 @@ internal fun ChatDetailScreen(
                         client.loadHistory(token, state.botId, sessionId = state.sessionId, limit = CHAT_PAGE_LIMIT)
                     },
                     isStillCurrent = ::isCurrentConversation,
+                    routingRevision = routingRevision,
                 )
             } catch (e: CancellationException) {
                 if (replyStarted && scope.isActive) scope.launch { refreshAfterError() }
@@ -775,8 +817,9 @@ internal fun ChatDetailScreen(
         }
     }
 
-    fun retryReply(msg: ChatMessage, regenerate: Boolean = false, resume: String? = null) {
-        if (state.busy || token.isBlank()) return
+    fun retryReply(msg: ChatMessage, regenerate: Boolean = false, resume: String? = null, fallback: ReplyFallbackPreview? = null) {
+        if (state.busy || token.isBlank() || archivedSession || state.messages.lastOrNull() != msg) return
+        if ((fallback?.routingRevision ?: msg.routingRevision) != routingRevision) return
         if (msg.isDocumentTurn && (resume != null || !documentOwnerCurrent() || !documentForeground() ||
                 !state.syncIdle || state.remoteReply != null)) return
         state.busy = true
@@ -798,6 +841,7 @@ internal fun ChatDetailScreen(
                 state.requestReply(
                     client, token, msg.id, retry = !regenerate && msg.replyStatus.isNotEmpty(),
                     regenerate = regenerate, lookup = resume != null, resumeLookup = resume,
+                    fallback = fallback,
                 )
             } catch (e: CancellationException) {
                 if (scope.isActive) {
@@ -815,9 +859,22 @@ internal fun ChatDetailScreen(
         }
     }
 
+    fallbackMessage?.takeIf { !archivedSession && it == state.messages.lastOrNull() }?.let { message ->
+        ReplyFallbackDialog(client, token, message, routingRevision, ::reportIfUnauthorized,
+            close = { fallbackMessage = null },
+            confirm = { preview ->
+                fallbackMessage = null
+                retryReply(message, fallback = preview)
+            })
+    }
+
     fun editAndResend(msg: ChatMessage, updatedText: String) {
-        if (msg.isDocumentTurn || state.busy || token.isBlank()) return
+        if (msg.isDocumentTurn || msg.forwarded || archivedSession || msg.routingRevision != routingRevision || state.busy || token.isBlank()) return
         val content = updatedText.takeIf { chatMessageError(it) == null } ?: return
+        if (temporaryChat && classifyMemoryCommand(content) != MemoryCommandKind.NONE) {
+            state.error = "临时聊天禁用长期记忆。"
+            return
+        }
         if (classifyMemoryCommand(content) == MemoryCommandKind.BARE_REMEMBER_PROMPT) {
             keyboard?.hide()
             memoryPage = MemoryPage.Choose
@@ -902,7 +959,7 @@ internal fun ChatDetailScreen(
         }
     }
 
-    fun createNewSession(rawTitle: String? = null) {
+    fun createNewSession(rawTitle: String? = null, temporary: Boolean = false) {
         if (token.isBlank() || sessionBusy) return
         val title = (rawTitle ?: newSessionTitle).trim().takeIf { it.isNotEmpty() }
         if (title != null && title.codePointCount(0, title.length) > 60) {
@@ -915,7 +972,7 @@ internal fun ChatDetailScreen(
             try {
                 val seed = sessionModelSeed()
                 val created = client.createSession(
-                    token, UUID.randomUUID().toString(), title, bot.id, seed.source, seed.modelId,
+                    token, UUID.randomUUID().toString(), title, bot.id, seed.source, seed.modelId, temporary = temporary,
                 )
                 currentCoroutineContext().ensureActive()
                 session.upsertSession(bot.id, created)
@@ -936,6 +993,11 @@ internal fun ChatDetailScreen(
         }
     }
 
+    if (confirmTemporary) AlertDialog(onDismissRequest = { confirmTemporary = false },
+        title = { Text("新建临时聊天") },
+        text = { Text("本会话不使用或保存长期记忆，也不自动提炼。聊天、草稿和附件按普通历史保存，直至你删除相应记录。") },
+        confirmButton = { TextButton(onClick = { confirmTemporary = false; createNewSession("临时聊天", true) }) { Text("创建临时聊天") } },
+        dismissButton = { TextButton(onClick = { confirmTemporary = false }) { Text("取消") } })
     fun commitRenameSession(target: ChatSessionInfo, rawTitle: String) {
         val title = rawTitle.trim()
         if (token.isBlank() || sessionBusy || title.isEmpty() || title.codePointCount(0, title.length) > 60) return
@@ -955,6 +1017,42 @@ internal fun ChatDetailScreen(
                 sessionError = (e as? ChatException)?.message ?: "重命名失败，请重试"
             } finally {
                 sessionBusy = false
+            }
+        }
+    }
+
+    fun organize(target: ChatSessionInfo, field: String, enabled: Boolean) {
+        if (sessionBusy || token.isBlank()) return
+        sessionBusy = true
+        sessionError = null
+        scope.launch {
+            try {
+                val updated = client.updateSession(token, bot.id, target.id, field, enabled)
+                if (isCurrentConversation()) session.upsertSession(bot.id, updated)
+                refreshAfterSessionWrite()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                if (!reportIfUnauthorized(e)) sessionError = (e as? ChatException)?.message ?: "会话更新失败"
+            } finally {
+                sessionBusy = false
+            }
+        }
+    }
+
+    fun changeTurn(operation: suspend () -> ChatMessage) {
+        if (state.busy || token.isBlank() || !isCurrentConversation()) return
+        state.busy = true
+        scope.launch {
+            try {
+                val updated = operation()
+                if (isCurrentConversation()) state.update(updated)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                if (!reportIfUnauthorized(e)) state.error = (e as? ChatException)?.message ?: "消息更新失败"
+            } finally {
+                state.busy = false
             }
         }
     }
@@ -1119,6 +1217,113 @@ internal fun ChatDetailScreen(
         state.stopping -> "正在停止…"
         isStreaming -> "正在生成回复…"
         else -> null
+    }
+    branchPoint?.let { (message, part) ->
+        val id = remember(message.id, part) { UUID.randomUUID().toString() }
+        AlertDialog(onDismissRequest = { if (!sessionBusy) branchPoint = null },
+            title = { Text("从此" + if (part == "answer") "回答建立分支" else "提问建立分支") },
+            text = { Text("分支使用截至所选位置的普通文字和已选回答。附件、受限消息及协作权限需要在分支中重新选择。") },
+            confirmButton = {
+                TextButton(enabled = !sessionBusy, onClick = {
+                    sessionBusy = true
+                    scope.launch {
+                        try {
+                            val row = client.branch(token, bot.id, state.sessionId, id, message.id, part, message.answerId.takeIf { part == "answer" }.orEmpty())
+                            if (isCurrentConversation()) {
+                                branchPoint = null
+                                session.upsertSession(bot.id, row)
+                                session.selectSession(bot.id, row.id)
+                            }
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (e: Exception) {
+                            if (!reportIfUnauthorized(e)) state.error = (e as? ChatException)?.message ?: "无法创建分支"
+                            branchPoint = null
+                        } finally {
+                            sessionBusy = false
+                        }
+                    }
+                }) { Text("建立分支") }
+            },
+            dismissButton = { TextButton(enabled = !sessionBusy, onClick = { branchPoint = null }) { Text("取消") } },
+        )
+    }
+    versionMessage?.let { message ->
+        AlertDialog(onDismissRequest = { versionMessage = null },
+            title = { Text("回答版本") },
+            text = {
+                LazyColumn(Modifier.heightIn(max = 330.dp)) {
+                    item { Text("选定的回答用于后续对话。已有消息保留。") }
+                    itemsIndexed(message.answers) { index, answer ->
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            RadioButton(message.answerId == answer.id, {
+                                versionMessage = null
+                                changeTurn { client.selectAnswer(token, message, answer.id) }
+                            })
+                            Text("版本 ${index + 1} · " + answer.model.ifEmpty { "模型未记录" })
+                        }
+                    }
+                }
+            },
+            confirmButton = { TextButton(onClick = { versionMessage = null }) { Text("关闭") } },
+        )
+    }
+    when (modelTool) {
+        "usage" -> ModelUsageDialog(client, token, bot.id, state.sessionId) { modelTool = "" }
+        "inference" -> RoleInferenceDialog(client, token, bot.id) { modelTool = "" }
+        "compare" -> ModelComparisonDialog(client, token, bot.id, state.sessionId, botsState.models) { modelTool = "" }
+    }
+    if (modelPicker) {
+        AlertDialog(onDismissRequest = { if (!sessionBusy) modelPicker = false },
+            title = { Text("切换会话模型") },
+            text = {
+                LazyColumn(Modifier.heightIn(max = 330.dp)) {
+                    item { Text("后续新消息使用选定模型。现有文字上下文继续使用。旧问题、材料和部分回答需由你重新确认。") }
+                    items(botsState.models) { choice ->
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            RadioButton(modelChoice == choice, { modelChoice = choice }, enabled = !sessionBusy)
+                            Text(choice.name + if (choice.vision) " · 支持图文" else " · 文字")
+                        }
+                    }
+                    sessionError?.let { item { Text(it, color = colors.error) } }
+                }
+            },
+            confirmButton = {
+                TextButton(enabled = modelChoice != null && !sessionBusy && !state.busy && state.pending == null,
+                    onClick = {
+                        val choice = modelChoice ?: return@TextButton
+                        sessionBusy = true
+                        sessionError = null
+                        scope.launch {
+                            try {
+                                val updated = client.setSessionModel(token, state.sessionId,
+                                    if (choice.id.isEmpty()) "default" else "selected", choice.id, bot.id, routingRevision, choice.destinationId)
+                                if (isCurrentConversation()) {
+                                    session.upsertSession(bot.id, updated)
+                                    state.invalidateReplyModel()
+                                    modelPicker = false
+                                    refreshAfterSessionWrite()
+                                }
+                            } catch (e: CancellationException) {
+                                throw e
+                            } catch (e: Exception) {
+                                if (!reportIfUnauthorized(e)) sessionError = (e as? ChatException)?.message ?: "切换模型失败"
+                            } finally {
+                                sessionBusy = false
+                            }
+                        }
+                    }) { Text("确认切换") }
+            },
+            dismissButton = { TextButton(enabled = !sessionBusy, onClick = { modelPicker = false }) { Text("取消") } },
+        )
+    }
+    if (titlePermission && sessionRow != null) {
+        AlertDialog(onDismissRequest = { titlePermission = false },
+            title = { Text("开启本会话的 AI 标题") },
+            text = { Text("一次成功的普通文字回复后，当前模型会收到该提问的前 240 字来生成标题。额外调用一次，可能计费。可随时关闭，手动标题优先。") },
+            confirmButton = { TextButton(onClick = { titlePermission = false; organize(sessionRow, "aiTitle", true) }) { Text("开启") } },
+            dismissButton = { TextButton(onClick = { titlePermission = false }) { Text("取消") } },
+        )
     }
     val canMutateHistory = token.isNotBlank() && !state.busy && !isStreaming
 
@@ -1299,6 +1504,7 @@ internal fun ChatDetailScreen(
             contentPadding = PaddingValues(horizontal = 16.dp, vertical = 18.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp),
         ) {
+            if (temporaryChat) item(key = "__temporary") { Text("临时聊天 · 不使用长期记忆 · 历史保留至手动删除") }
             if (state.hasMore) {
                 item(key = "__load_older__") {
                     Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
@@ -1459,6 +1665,17 @@ internal fun ChatDetailScreen(
                                 expanded = messageMenuId == msg.id,
                                 onDismissRequest = { messageMenuId = null },
                             ) {
+                                DropdownMenuItem(text = { Text(if (msg.bookmarked) "取消收藏消息" else "收藏消息") },
+                                    enabled = canMutateHistory && (msg.bookmarked || msg.canShareText()),
+                                    onClick = { messageMenuId = null; changeTurn { client.bookmark(token, msg) } })
+                                DropdownMenuItem(text = { Text("从提问建立分支…") }, enabled = canMutateHistory,
+                                    onClick = { messageMenuId = null; branchPoint = msg to "question" })
+                                if (msg.replyStatus == "completed") DropdownMenuItem(text = { Text("从回答建立分支…") },
+                                    enabled = canMutateHistory, onClick = { messageMenuId = null; branchPoint = msg to "answer" })
+                                if (msg.answers.size > 1) DropdownMenuItem(text = { Text("选择回答版本…") },
+                                    enabled = canMutateHistory, onClick = { messageMenuId = null; versionMessage = msg })
+                                DropdownMenuItem(text = { Text("合并转发…") }, enabled = canMutateHistory && msg.canShareText(),
+                                    onClick = { messageMenuId = null; forwardMessage = msg.id })
                                 if (!msg.isDocumentTurn) DropdownMenuItem(
                                     text = { Text("引用此消息") },
                                     onClick = {
@@ -1483,15 +1700,15 @@ internal fun ChatDetailScreen(
                                         copyText(msg.content, userCopyKey)
                                     },
                                 )
-                                if (!msg.isDocumentTurn) DropdownMenuItem(text = { Text("保存消息为长期记忆") }, onClick = {
+                                if (!temporaryChat && !msg.isDocumentTurn && !msg.usesSource && msg.quoteId.isEmpty() && msg.materialName.isEmpty()) DropdownMenuItem(text = { Text("保存消息为长期记忆") }, onClick = {
                                     messageMenuId = null
                                     memoryPage = MemoryPage.Compose(RememberCandidate("user:${msg.id}", "来自你的消息", msg.content, false))
                                 })
-                                if (!msg.isDocumentTurn && msg.reply.isNotBlank()) DropdownMenuItem(text = { Text("保存回复为长期记忆") }, onClick = {
+                                if (!temporaryChat && !msg.isDocumentTurn && !msg.usesSource && msg.reply.isNotBlank()) DropdownMenuItem(text = { Text("保存回复为长期记忆") }, onClick = {
                                     messageMenuId = null
                                     memoryPage = MemoryPage.Compose(RememberCandidate("reply:${msg.id}", "来自 ${bot.name} 的回复", msg.reply, true))
                                 })
-                                if (!msg.isDocumentTurn && canMutateHistory && index == state.messages.lastIndex) {
+                                if (!archivedSession && !msg.forwarded && !msg.isDocumentTurn && msg.routingRevision == routingRevision && canMutateHistory && index == state.messages.lastIndex) {
                                     DropdownMenuItem(
                                         text = { Text("编辑并重发") },
                                         onClick = {
@@ -1589,7 +1806,7 @@ internal fun ChatDetailScreen(
                         }
 
                         msg.replyStatus == "completed" -> {
-                            ReplyHeading(bot)
+                            ReplyHeading(bot, badge = msg.replyModel.ifEmpty { "模型未记录" })
                             if (msg.isDocumentTurn) Text(msg.reply) else MarkdownContent(
                                 text = msg.reply,
                                 onCopyCode = { copyText(it) },
@@ -1754,7 +1971,8 @@ internal fun ChatDetailScreen(
                             }
                         }
 
-                        state.modelConfigured && msg.reminderPlanId.isEmpty() && index == state.messages.lastIndex -> {
+                        state.modelConfigured && !archivedSession && !msg.forwarded && msg.routingRevision == routingRevision &&
+                            msg.reminderPlanId.isEmpty() && index == state.messages.lastIndex -> {
                             if (msg.replyStatus.isNotEmpty()) {
                                 Text(
                                     "上次回复失败或中断；重试可能再次计费。",
@@ -1767,6 +1985,15 @@ internal fun ChatDetailScreen(
                                 onClick = { retryReply(msg) },
                                 contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
                             ) { Text(if (msg.replyStatus.isEmpty()) "生成回复" else "重试回复") }
+                        }
+                    }
+                    if (msg.fallbackFrom.isNotEmpty()) {
+                        Text("原回复失败 · ${msg.fallbackFrom}", color = colors.onSurfaceVariant,
+                            style = MaterialTheme.typography.labelSmall)
+                    }
+                    if (msg.fallbackAllowed && !archivedSession && index == state.messages.lastIndex) {
+                        TextButton(enabled = !state.busy, onClick = { fallbackMessage = msg }) {
+                            Text("用备用模型重试…")
                         }
                     }
                 }
@@ -1963,6 +2190,9 @@ internal fun ChatDetailScreen(
                 }
             }
 
+            if (voice.listening || voice.speaking) {
+                TextButton(onClick = { voice.stop() }) { Text("停止本地语音") }
+            }
             // Documents, task monitoring and automatic lookup stay available from the
             // composer menu so the reading surface remains calm by default.
             val draftCodePoints = state.draft.codePointCount(0, state.draft.length)
@@ -1976,7 +2206,18 @@ internal fun ChatDetailScreen(
             }
         }
 
-        val canSend = token.isNotBlank() && state.pending == null && !state.pendingStorageUnavailable &&
+        voiceNotice?.let { notice ->
+            Row(
+                Modifier.fillMaxWidth().background(colors.errorContainer).padding(start = 16.dp, end = 6.dp)
+                    .semantics { liveRegion = LiveRegionMode.Polite },
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(notice, Modifier.weight(1f), color = colors.onErrorContainer, style = MaterialTheme.typography.bodyMedium)
+                TextButton(onClick = { voiceNotice = null }) { Text("关闭") }
+            }
+        }
+
+        val canSend = token.isNotBlank() && !archivedSession && !sessionBusy && state.pending == null && !state.pendingStorageUnavailable &&
             !state.loadingOlder && !state.busy && !isStreaming && draftError == null
         var focused by remember { mutableStateOf(false) }
         val composerShape = RoundedCornerShape(12.dp)
@@ -2199,7 +2440,7 @@ internal fun ChatDetailScreen(
     if (showDocuments && token.isNotBlank()) {
         ChatDocumentsDialog(
             client, token, DocumentScope.Temporary(state.botId, state.sessionId), bot.name, activeSessionTitle,
-            origin = documentOrigin, isCurrent = ::documentOwnerCurrent, canSend = { state.canSendDocumentTurn },
+            origin = documentOrigin, isCurrent = ::documentOwnerCurrent, canSend = { !archivedSession && state.canSendDocumentTurn },
             currentRoute = ::documentRoute, prepareRoute = ::prepareDocumentRoute,
             onUnauthorized = { if (documentOwnerCurrent()) onUnauthorized() },
             onClose = { showDocuments = false; documentOrigin = null },
@@ -2255,6 +2496,7 @@ internal fun ChatDetailScreen(
                     renamingSession = item
                 },
                 onDelete = { item -> deletingSession = item },
+                onOrganize = ::organize,
             )
         }
     }
@@ -2279,6 +2521,55 @@ internal fun ChatDetailScreen(
                             showSessionList = true
                         },
                     ),
+                    ChatDetailAction(label = "新建临时聊天", enabled = token.isNotBlank(), onClick = {
+                        showActions = false; confirmTemporary = true
+                    }),
+                    ChatDetailAction(label = if (voice.listening) "停止语音输入" else "本地语音输入到草稿",
+                        secondary = "仅用系统离线识别，文字可编辑", enabled = !archivedSession, onClick = {
+                            showActions = false
+                            voiceNotice = null
+                            listenToDraft()
+                        }),
+                    ChatDetailAction(label = if (voice.speaking) "停止朗读" else "本地朗读当前回答",
+                        enabled = voice.speaking || state.messages.lastOrNull()?.reply?.isNotBlank() == true, onClick = {
+                            showActions = false
+                            voiceNotice = null
+                            if (voice.speaking) voice.stop()
+                            else state.messages.lastOrNull()?.reply?.let { voice.read(context.applicationContext, it) { error -> voiceNotice = error } }
+                        }),
+                    ChatDetailAction(label = "常用提示词与快捷指令", enabled = token.isNotBlank() && !archivedSession,
+                        onClick = { showActions = false; promptLibrary = true }),
+                    ChatDetailAction(label = "切换会话模型", enabled = token.isNotBlank() && !archivedSession &&
+                        !sessionBusy && !state.busy && state.pending == null, onClick = {
+                        showActions = false
+                        modelChoice = null
+                        sessionError = null
+                        modelPicker = true
+                        scope.launch { botsState.refreshModels() }
+                    }),
+                    ChatDetailAction(label = "模型用量与上下文", enabled = token.isNotBlank(), onClick = {
+                        showActions = false; modelTool = "usage"
+                    }),
+                    ChatDetailAction(label = "角色推理参数", enabled = token.isNotBlank(), onClick = {
+                        showActions = false; modelTool = "inference"
+                    }),
+                    ChatDetailAction(label = "多模型对比", enabled = token.isNotBlank() && !state.busy, onClick = {
+                        showActions = false; modelTool = "compare"; scope.launch { botsState.refreshModels() }
+                    }),
+                    ChatDetailAction(label = "消息收藏夹", enabled = token.isNotBlank(), onClick = {
+                        showActions = false
+                        bookmarksOpen = true
+                    }),
+                    if (sessionRow != null) ChatDetailAction(
+                        label = if (sessionRow.aiTitle) "关闭 AI 标题" else "开启 AI 标题",
+                        secondary = if (sessionRow.manualTitle) "使用手动标题" else "仅当前会话",
+                        enabled = !sessionBusy && !sessionRow.manualTitle && !archivedSession,
+                        onClick = {
+                            if (sessionRow.aiTitle) organize(sessionRow, "aiTitle", false) else titlePermission = true
+                        },
+                    ) else null,
+                    if (archivedSession && sessionRow != null) ChatDetailAction(label = "恢复已归档会话",
+                        enabled = !sessionBusy, onClick = { organize(sessionRow, "archived", false) }) else null,
                     if (familyAccountEnabled) ChatDetailAction(
                         label = "任务与网页监控",
                         secondary = "本会话的任务、提醒与每日计划",
@@ -2290,7 +2581,8 @@ internal fun ChatDetailScreen(
                     ) else null,
                     ChatDetailAction(
                         label = "角色长期记忆",
-                        secondary = "查看与管理这个角色跨会话的记忆",
+                        secondary = if (temporaryChat) "临时聊天禁用长期记忆" else "查看与管理这个角色跨会话的记忆",
+                        enabled = !temporaryChat,
                         onClick = {
                             showActions = false
                             keyboard?.hide()
@@ -2300,6 +2592,7 @@ internal fun ChatDetailScreen(
                     ChatDetailAction(
                         label = "会话协作与材料交接",
                         secondary = "只在本会话内授权其他角色协作",
+                        enabled = !temporaryChat,
                         onClick = {
                             showActions = false
                             keyboard?.hide()

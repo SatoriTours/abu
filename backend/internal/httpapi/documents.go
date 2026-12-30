@@ -30,6 +30,7 @@ type documentInfo struct {
 	CreatedAt    string `json:"createdAt"`
 	SegmentCount int    `json:"segmentCount"`
 	TextBytes    int    `json:"textBytes"`
+	FolderID     string `json:"folderId,omitempty"`
 }
 type savedDocument struct {
 	documentInfo
@@ -66,6 +67,11 @@ func startDocumentWork(w http.ResponseWriter) bool {
 }
 
 func (s *chatStore) registerDocuments(mux *http.ServeMux) {
+	mux.HandleFunc("GET /api/chat/documents/folders", s.documentFolders)
+	mux.HandleFunc("POST /api/chat/documents/folders", s.documentFolders)
+	mux.HandleFunc("PUT /api/chat/documents/folders/{id}", s.documentFolders)
+	mux.HandleFunc("DELETE /api/chat/documents/folders/{id}", s.documentFolders)
+	mux.HandleFunc("PUT /api/chat/documents/folder-moves/{id}", s.moveDocument)
 	mux.HandleFunc("GET /api/chat/documents", s.listDocuments)
 	mux.HandleFunc("POST /api/chat/documents", s.importDocument)
 	mux.HandleFunc("GET /api/chat/documents/search", s.searchDocuments)
@@ -149,7 +155,7 @@ func (s *chatStore) document(scope documentScope, id string, withParts bool) (sa
 }
 
 func (s *chatStore) listDocuments(w http.ResponseWriter, r *http.Request) {
-	scope, _, ok := documentQuery(w, r)
+	scope, q, ok := documentQuery(w, r, "folder")
 	if !ok {
 		return
 	}
@@ -162,6 +168,9 @@ func (s *chatStore) listDocuments(w http.ResponseWriter, r *http.Request) {
 		}
 		out = make([]documentInfo, 0, len(rows))
 		for _, row := range rows {
+			if folder := q.Get("folder"); folder != "" && row.FolderID != folder {
+				continue
+			}
 			out = append(out, row.documentInfo)
 		}
 	})
@@ -257,7 +266,7 @@ func (s *chatStore) persistDocument(w http.ResponseWriter, key string, scope doc
 }
 
 func (s *chatStore) importDocument(w http.ResponseWriter, r *http.Request) {
-	scope, q, ok := documentQuery(w, r, "uploadId", "name")
+	scope, q, ok := documentQuery(w, r, "uploadId", "name", "folder", "ocr")
 	if !ok {
 		return
 	}
@@ -271,6 +280,12 @@ func (s *chatStore) importDocument(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	format := strings.ToLower(strings.TrimPrefix(path.Ext(name), "."))
+	folder, ocr := q.Get("folder"), q.Get("ocr")
+	if folder != "" && (scope.bot != "" || !taskIDPattern.MatchString(folder)) ||
+		ocr != "" && (format != "pdf" || ocr != "eng" && ocr != "chi_sim" && ocr != "eng+chi_sim") {
+		apiError(w, 400, "invalid_document_request")
+		return
+	}
 	switch format {
 	case "markdown":
 		format = "md"
@@ -308,6 +323,9 @@ func (s *chatStore) importDocument(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	fingerprint := documentFingerprint("upload", name, string(raw))
+	if folder != "" || ocr != "" {
+		fingerprint = documentFingerprint("library-intake", fingerprint, folder, ocr)
+	}
 	// Completed retries need not parse a file again (including across restarts).
 	proceed := false
 	s.withDocumentScope(w, scope, func() {
@@ -316,7 +334,7 @@ func (s *chatStore) importDocument(w http.ResponseWriter, r *http.Request) {
 	if !proceed {
 		return
 	}
-	parts, err := parseDocument(r.Context(), format, raw)
+	parts, err := parseDocumentOCR(r.Context(), format, raw, ocr)
 	if err != nil {
 		var reason documentError
 		if !errors.As(err, &reason) {
@@ -333,6 +351,9 @@ func (s *chatStore) importDocument(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.withDocumentScope(w, scope, func() {
+		if r.Context().Err() != nil || !s.checkDocumentFolder(w, folder) {
+			return
+		}
 		if scope.bot != "" {
 			live, err := s.documentEpoch(scope, false)
 			if errors.Is(err, sql.ErrNoRows) || err == nil && live != epoch {
@@ -345,7 +366,7 @@ func (s *chatStore) importDocument(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		s.persistDocument(w, key, scope, savedDocument{documentInfo: documentInfo{
-			Name: name, Format: format, SegmentCount: len(parts.parts), TextBytes: parts.bytes,
+			Name: name, Format: format, SegmentCount: len(parts.parts), TextBytes: parts.bytes, FolderID: folder,
 		}, Fingerprint: fingerprint, Parts: parts.parts})
 	})
 }

@@ -50,10 +50,12 @@ proc endpoint*(op:Operation,s:Scope,id,cursor,control:string,scoped=true):tuple[
   of roleRead: ("bots",HttpGet)
   of roleWrite: ("bots/" & id,HttpPut)
   of roleDelete: ("bots/" & id,HttpDelete)
-  of memoryList: ("chat/memories?botId=" & s.bot,HttpGet)
+  of memoryList: ("chat/memories" & session,HttpGet)
   of memoryAdd: ("chat/memories",HttpPost)
   of memoryEdit: ("chat/memories/" & id,HttpPut)
   of memoryDelete: ("chat/memories/" & id,HttpDelete)
+  of memoryMerge: ("chat/memories/" & id & "/merge",HttpPost)
+  of memorySource: ("chat/memories/" & id & "/source" & session,HttpGet)
   of autoRead: ("chat/memory-settings?botId=" & s.bot,HttpGet)
   of autoSet: ("chat/memory-settings",HttpPut)
   of teamRead: ("chat/collaboration" & session & before,HttpGet)
@@ -149,7 +151,7 @@ proc validate*(op:Operation,s:Scope,id:string,b,j:JsonNode,scoped=true) =
     owner(row)
     row.bounded("text",512)
     discard row.flag("shared")
-    require(row.revision>0 and row.opt("source") in ["","manual","automatic"])
+    require(row.revision>0 and row.opt("source") in ["","manual","automatic","message"])
   proc run(row:JsonNode) =
     session(row)
     row.bounded("task",1600)
@@ -207,6 +209,12 @@ proc validate*(op:Operation,s:Scope,id:string,b,j:JsonNode,scoped=true) =
     require(j.field("id")==id and j.field("text")==b.field("text"))
     if op==memoryEdit: require(j.revision==b.revision+1 and j.flag("shared")==b.flag("shared"))
     else: require(not j.flag("shared"))
+  of memoryMerge:
+    memory(j)
+    require(j.field("id")==id and j.revision==b.revision+1)
+  of memorySource:
+    owner(j)
+    j.bounded("content",4000)
   of autoRead,autoSet:
     owner(j)
     discard j.flag("atCapacity")

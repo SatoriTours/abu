@@ -15,6 +15,10 @@ internal data class PendingSend(
     val draftRevision: String = "",
     val quoteId: String = "",
     val reminder: Boolean = false,
+    val attachment: String = "",
+    val askBot: String = "",
+    val askTarget: String = "",
+    val routingRevision: String = "",
 )
 
 // The server exposes a verified username for accounts, but only a bearer token for dev mode.
@@ -35,20 +39,27 @@ internal class PendingSendStore(root: File, server: String, username: String, to
             val marker = input.read()
             val quoteId: String
             val reminder: Boolean
+            var attachment = ""
+            var askBot = ""
+            var askTarget = ""
+            var routingRevision = ""
             when (marker) {
                 -1 -> {
                     quoteId = ""
                     reminder = false
                 }
-                1 -> {
+                1, 2, 3, 4 -> {
                     quoteId = input.readUTF()
                     reminder = input.readBoolean()
+                    if (marker >= 2) { attachment = input.readUTF(); askBot = input.readUTF() }
+                    if (marker >= 3) askTarget = input.readUTF()
+                    if (marker == 4) routingRevision = input.readUTF()
                     if (input.read() != -1) throw IOException("Invalid pending record")
                 }
                 else -> throw IOException("Invalid pending record")
             }
-            val ticket = PendingSend(id, text, rev, quoteId, reminder)
-            if (ticket.id.isBlank() || ticket.text.isBlank()) throw IOException("Invalid pending record")
+            val ticket = PendingSend(id, text, rev, quoteId, reminder, attachment, askBot, askTarget, routingRevision)
+            if (ticket.id.isBlank() || ticket.text.isBlank() && ticket.attachment.isBlank()) throw IOException("Invalid pending record")
             ticket
         }
     }
@@ -70,10 +81,21 @@ internal class PendingSendStore(root: File, server: String, username: String, to
                 out.writeUTF(next.id)
                 out.writeUTF(next.text)
                 out.writeUTF(next.draftRevision)
-                if (next.quoteId.isNotEmpty() || next.reminder) {
-                    out.write(1)
+                val material = next.attachment.isNotEmpty() || next.askBot.isNotEmpty()
+                if (next.routingRevision.isNotEmpty()) {
+                    out.write(4)
                     out.writeUTF(next.quoteId)
                     out.writeBoolean(next.reminder)
+                    out.writeUTF(next.attachment)
+                    out.writeUTF(next.askBot)
+                    out.writeUTF(next.askTarget)
+                    out.writeUTF(next.routingRevision)
+                } else if (material || next.quoteId.isNotEmpty() || next.reminder) {
+                    out.write(if (next.askTarget.isNotEmpty()) 3 else if (material) 2 else 1)
+                    out.writeUTF(next.quoteId)
+                    out.writeBoolean(next.reminder)
+                    if (material) { out.writeUTF(next.attachment); out.writeUTF(next.askBot) }
+                    if (next.askTarget.isNotEmpty()) out.writeUTF(next.askTarget)
                 }
                 out.flush()
                 fileOut.fd.sync()

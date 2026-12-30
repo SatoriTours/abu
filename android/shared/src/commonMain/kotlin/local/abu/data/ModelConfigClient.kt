@@ -93,7 +93,7 @@ class ModelConfigClient(private val http: HttpClient, serverUrl: String) {
         require(http.pluginOrNull(HttpRedirect) == null)
     }
 
-    suspend fun load(token: String): ModelConfig = request(token, HttpMethod.Get)
+    suspend fun load(token: String): ModelConfig = request(token, HttpMethod.Get, decode = ::parseConfig)
 
     suspend fun save(
         token: String, original: ModelConfig, edit: ModelConfig, apiKey: String, providerKeys: Map<String, String> = emptyMap(),
@@ -114,12 +114,34 @@ class ModelConfigClient(private val http: HttpClient, serverUrl: String) {
                     putCatalog(provider.catalog)
                 }
             }
-        })
+        }, decode = ::parseConfig)
     }
 
-    private suspend fun request(token: String, method: HttpMethod, body: JsonObject? = null): ModelConfig = try {
+    suspend fun probe(token: String, revision: String, provider: String, baseUrl: String,
+        model: String, apiKey: String, operation: String): List<String> =
+        request(token, HttpMethod.Post, buildJsonObject {
+            put("revision", revision)
+            put("providerId", provider)
+            put("baseUrl", baseUrl)
+            put("model", model)
+            put("apiKey", apiKey)
+            put("operation", operation)
+            put("confirm", true)
+        }, "/probe") { root ->
+            require(root.strictBoolean("ok"))
+            root["models"]?.jsonArray?.map { it.jsonPrimitive.content } ?: emptyList()
+        }
+
+    suspend fun finance(token: String, edits: JsonObject? = null): JsonObject =
+        request(token, if (edits == null) HttpMethod.Get else HttpMethod.Put, edits, finance = true) { it }
+
+    suspend fun financeUsage(token: String): JsonObject =
+        request(token, HttpMethod.Get, suffix = "/usage", finance = true) { it }
+
+    private suspend fun <T> request(token: String, method: HttpMethod, body: JsonObject? = null,
+        suffix: String = "", finance: Boolean = false, decode: (JsonObject) -> T): T = try {
         require(isValidSessionToken(token))
-        http.prepareRequest(endpoint) {
+        http.prepareRequest((if (finance) endpoint.removeSuffix("model-config") + "model-finance" else endpoint) + suffix) {
             this.method = method
             expectSuccess = false
             bearerAuth(token)
@@ -129,7 +151,7 @@ class ModelConfigClient(private val http: HttpClient, serverUrl: String) {
             }
         }.execute { response ->
             val status = response.status.value
-            val bound = if (status == 200) 96L * 1024 else 4096L
+            val bound = if (status != 200) 4096L else if (finance && suffix == "/usage") 512L * 1024 else 96L * 1024
             val buffer = response.bodyAsChannel().readBuffer(bound + 1)
             val bytes = buffer.readByteArray()
             if (status != 200) {
@@ -149,7 +171,7 @@ class ModelConfigClient(private val http: HttpClient, serverUrl: String) {
                 throw ModelConfigException(error)
             }
             require(bytes.size <= bound)
-            parseConfig(parseAppJson(bytes))
+            decode(parseAppJson(bytes))
         }
     } catch (e: CancellationException) {
         throw e

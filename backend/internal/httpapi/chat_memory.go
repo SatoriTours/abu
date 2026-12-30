@@ -11,23 +11,32 @@ import (
 	"net/http"
 	"slices"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"abu.local/backend/internal/model"
 )
 
 type BotMemory struct {
-	ID       string `json:"id"`
-	BotID    string `json:"botId"`
-	Text     string `json:"text"`
-	Shared   bool   `json:"shared"`
-	Revision int64  `json:"revision"`
-	Source   string `json:"source,omitempty"`
+	ID            string   `json:"id"`
+	BotID         string   `json:"botId"`
+	Text          string   `json:"text"`
+	Shared        bool     `json:"shared"`
+	Revision      int64    `json:"revision"`
+	Source        string   `json:"source,omitempty"`
+	Category      string   `json:"category,omitempty"`
+	Tags          []string `json:"tags,omitempty"`
+	ExpiresAt     int64    `json:"expiresAt,omitempty"`
+	SourceSession string   `json:"sourceSession,omitempty"`
+	SourceMessage string   `json:"sourceMessage,omitempty"`
+	SourceCreated string   `json:"sourceCreated,omitempty"`
+	Conflicts     []string `json:"conflicts,omitempty"`
 }
 
 type savedMemory struct {
 	BotMemory
 	CreationHash string `json:"creationHash,omitempty"`
+	MergeReceipt string `json:"mergeReceipt,omitempty"`
 }
 
 const memoryLimit = 64
@@ -51,19 +60,18 @@ func rememberCommand(content string) (string, bool) {
 
 const liveMemoryCountSQL = "SELECT count(*) FROM records INDEXED BY live_memories WHERE kind='memory' AND bot=? AND json_extract(data,'$.text')!=''"
 
-func createMemory(tx *sql.Tx, bot, id, text string) (BotMemory, int, string) {
-	return createMemoryWithSource(tx, bot, id, text, "")
-}
-
-func createMemoryWithSource(tx *sql.Tx, bot, id, text, source string) (BotMemory, int, string) {
-	if !boundedText(text, 512) || !taskIDPattern.MatchString(id) {
+func createMemoryEntry(tx *sql.Tx, value BotMemory) (BotMemory, int, string) {
+	if !boundedText(value.Text, 512) || !taskIDPattern.MatchString(value.ID) || !validMemoryMetadata(value) {
 		return BotMemory{}, 400, "invalid_memory"
 	}
-	sum := sha256.Sum256([]byte(text))
+	sum := sha256.Sum256([]byte(value.Text))
 	fingerprint := hex.EncodeToString(sum[:])
-	m, e := readOne[savedMemory](tx, "kind='memory' AND bot=? AND id=? AND session=''", bot, id)
+	if value.Category != "" || len(value.Tags) != 0 || value.ExpiresAt != 0 || value.Source == "message" {
+		fingerprint = documentFingerprint(fingerprint, string(eventJSON(value)))
+	}
+	m, e := readOne[savedMemory](tx, "kind='memory' AND bot=? AND id=? AND session=''", value.BotID, value.ID)
 	if e == nil {
-		if m.CreationHash == fingerprint && m.Source == source {
+		if m.Text != "" && m.CreationHash == fingerprint && m.Source == value.Source {
 			return m.BotMemory, 200, ""
 		}
 		return BotMemory{}, 409, "id_conflict"
@@ -72,21 +80,22 @@ func createMemoryWithSource(tx *sql.Tx, bot, id, text, source string) (BotMemory
 		return BotMemory{}, 503, "storage_unavailable"
 	}
 	var n int
-	if err := tx.QueryRow(liveMemoryCountSQL, bot).Scan(&n); err != nil {
+	if err := tx.QueryRow(liveMemoryCountSQL, value.BotID).Scan(&n); err != nil {
 		return BotMemory{}, 503, "storage_unavailable"
 	}
 	if n >= memoryLimit {
 		return BotMemory{}, 409, "memory_limit"
 	}
-	v := BotMemory{ID: id, BotID: bot, Text: text, Revision: 1, Source: source}
-	if e := putRow(tx, "memory", savedMemory{v, fingerprint}); e != nil {
+	value.Revision = 1
+	if e := putRow(tx, "memory", savedMemory{BotMemory: value, CreationHash: fingerprint}); e != nil {
 		return BotMemory{}, 503, "storage_unavailable"
 	}
-	return v, 201, ""
+	return value, 201, ""
 }
 
-const ownMemoryContext = "SELECT data FROM records INDEXED BY live_memories WHERE kind='memory' AND json_extract(data,'$.text')!='' AND bot=? ORDER BY seq DESC LIMIT ?"
-const sharedMemoryContext = "SELECT data FROM records INDEXED BY shared_memories WHERE kind='memory' AND json_extract(data,'$.text')!='' AND bot!=? AND json_extract(data,'$.shared')=1 ORDER BY seq DESC LIMIT ?"
+const currentMemory = " AND (coalesce(json_extract(data,'$.expiresAt'),0)=0 OR json_extract(data,'$.expiresAt')>unixepoch())"
+const ownMemoryContext = "SELECT data FROM records INDEXED BY live_memories WHERE kind='memory' AND json_extract(data,'$.text')!='' AND bot=?" + currentMemory + " ORDER BY seq DESC LIMIT ?"
+const sharedMemoryContext = "SELECT data FROM records INDEXED BY shared_memories WHERE kind='memory' AND json_extract(data,'$.text')!='' AND bot!=? AND json_extract(data,'$.shared')=1" + currentMemory + " ORDER BY seq DESC LIMIT ?"
 
 func (s *chatStore) memoryContext(bot string) ([]model.Message, error) {
 	var out []model.Message
@@ -118,6 +127,9 @@ func (h *chatHandler) cancelWorkers() {
 	s := h.store
 	s.mu.Lock()
 	s.closing = true
+	if s.cancelTitle != nil {
+		s.cancelTitle()
+	}
 	for bot := range s.syncWatches {
 		s.dropWatch(bot)
 	}
@@ -153,6 +165,9 @@ func (s *chatStore) registerExtras(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/chat/memories", s.memories)
 	mux.HandleFunc("PUT /api/chat/memories/{id}", s.memories)
 	mux.HandleFunc("DELETE /api/chat/memories/{id}", s.memories)
+	mux.HandleFunc("POST /api/chat/memories/{id}/merge", s.mergeMemory)
+	mux.HandleFunc("GET /api/chat/memories/{id}/source", s.memorySource)
+	s.registerPrompts(mux)
 	mux.HandleFunc("GET /api/chat/collaboration", s.collaboration)
 	mux.HandleFunc("PUT /api/chat/collaboration", s.collaboration)
 	mux.HandleFunc("POST /api/chat/collaboration/runs", s.startCollaboration)
@@ -213,12 +228,18 @@ func (s *chatStore) scoped(w http.ResponseWriter, bot, session string, fn func(B
 
 func (s *chatStore) memories(w http.ResponseWriter, r *http.Request) {
 	if r.Method == "GET" {
-		bot, _, ok := queryBotID(r, false)
-		if !ok {
+		bot, session, ok := memoryQuery(r)
+		q := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("q")))
+		tag := r.URL.Query().Get("tag")
+		if !ok || len(q) > 512 || len(tag) > 128 {
 			apiError(w, 400, "invalid_bot_id")
 			return
 		}
-		s.scoped(w, bot, "", func(Bot) {
+		s.scoped(w, bot, session, func(Bot) {
+			if s.isTemporarySession(bot, session) {
+				apiError(w, 409, "long_term_memory_disabled")
+				return
+			}
 			out := []BotMemory{}
 			rows, e := readRows[savedMemory](s, "kind='memory' AND bot=? AND json_extract(data,'$.text')!='' ORDER BY seq", bot)
 			if e != nil {
@@ -226,7 +247,19 @@ func (s *chatStore) memories(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			for _, m := range rows {
-				out = append(out, m.BotMemory)
+				if tag != "" && !slices.Contains(m.Tags, tag) ||
+					q != "" && !strings.Contains(strings.ToLower(m.Text+" "+m.Category+" "+strings.Join(m.Tags, " ")), q) {
+					continue
+				}
+				value := m.BotMemory
+				now := time.Now().Unix()
+				for _, other := range rows {
+					if other.ID != m.ID && (m.ExpiresAt == 0 || m.ExpiresAt > now) && (other.ExpiresAt == 0 || other.ExpiresAt > now) &&
+						(strings.EqualFold(m.Text, other.Text) || m.Category != "" && strings.EqualFold(m.Category, other.Category)) {
+						value.Conflicts = append(value.Conflicts, other.ID)
+					}
+				}
+				out = append(out, memoryForClient(r, value))
 			}
 			writeJSON(w, 200, map[string]any{"memories": out})
 		})
@@ -239,17 +272,44 @@ func (s *chatStore) memories(w http.ResponseWriter, r *http.Request) {
 	case "PUT":
 		fields = append(fields, "text", "shared")
 	}
-	in, ok := extensionBody(w, r, fields...)
-	if !ok {
+	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 8192))
+	optional := []string{"sessionId"}
+	if r.Method != "DELETE" {
+		optional = append(optional, "category", "tags", "expiresAt")
+	}
+	if r.Method == "POST" {
+		optional = append(optional, "sourceMessageId")
+	}
+	keys, ok := scopedBody(raw, fields, optional)
+	var in struct {
+		BotMemory
+		SessionID       string
+		SourceMessageID string
+	}
+	if err != nil || !ok || rejectBotQuery(w, r) || json.Unmarshal(raw, &in) != nil || in.Revision < 0 || !validMemoryMetadata(in.BotMemory) ||
+		keys["sessionId"] != nil && !taskIDPattern.MatchString(in.SessionID) || keys["sourceMessageId"] != nil && !taskIDPattern.MatchString(in.SourceMessageID) {
+		apiError(w, 400, "invalid_memory")
 		return
 	}
-	s.scoped(w, in.BotID, "", func(Bot) {
+	s.scoped(w, in.BotID, in.SessionID, func(Bot) {
+		if s.isTemporarySession(in.BotID, in.SessionID) {
+			apiError(w, 409, "long_term_memory_disabled")
+			return
+		}
 		if r.Method == "POST" {
+			if in.SourceMessageID != "" {
+				message, err := s.source(in.BotID, in.SessionID, in.SourceMessageID)
+				if err != nil || !shareableChat(message) {
+					apiError(w, 409, "memory_source_changed")
+					return
+				}
+				in.Source, in.SourceSession, in.SourceMessage, in.SourceCreated = "message", in.SessionID, message.ID, message.CreatedAt
+			}
 			var m BotMemory
 			var status int
 			var code string
 			e := transaction(s.DB, func(tx *sql.Tx) error {
-				m, status, code = createMemory(tx, in.BotID, in.ID, in.Text)
+				m, status, code = createMemoryEntry(tx, in.BotMemory)
 				if code != "" {
 					return errors.New(code)
 				}
@@ -263,7 +323,7 @@ func (s *chatStore) memories(w http.ResponseWriter, r *http.Request) {
 				apiError(w, 503, "storage_unavailable")
 				return
 			}
-			writeJSON(w, status, m)
+			writeJSON(w, status, memoryForClient(r, m))
 			return
 		}
 		id := r.PathValue("id")
@@ -294,9 +354,18 @@ func (s *chatStore) memories(w http.ResponseWriter, r *http.Request) {
 		}
 		// An empty tombstone keeps delayed creates from resurrecting deleted user data.
 		m.Text, m.Shared, m.Revision = in.Text, in.Shared, m.Revision+1
+		if keys["category"] != nil {
+			m.Category = in.Category
+		}
+		if keys["tags"] != nil {
+			m.Tags = in.Tags
+		}
+		if keys["expiresAt"] != nil {
+			m.ExpiresAt = in.ExpiresAt
+		}
 
 		if r.Method == "DELETE" {
-			m.CreationHash = ""
+			m = memoryTombstone(m)
 		}
 		if e := putRow(s, "memory", m); e != nil {
 			apiError(w, 503, "storage_unavailable")
@@ -306,6 +375,6 @@ func (s *chatStore) memories(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, 200, map[string]any{"deleted": true, "id": id})
 			return
 		}
-		writeJSON(w, 200, m.BotMemory)
+		writeJSON(w, 200, memoryForClient(r, m.BotMemory))
 	})
 }

@@ -35,12 +35,17 @@ const (
 	pdfEncrypted    documentError = "pdf_encrypted"
 	pdfNoText       documentError = "pdf_no_text"
 	pdfTimeout      documentError = "pdf_extraction_timeout"
+	pdfOCRMissing   documentError = "pdf_ocr_unavailable"
+	pdfOCREmpty     documentError = "pdf_ocr_no_text"
+	pdfOCRFailed    documentError = "pdf_ocr_failed"
+	pdfOCRLimit     documentError = "pdf_ocr_limit"
 )
 
 type documentPart struct {
 	Segment int    `json:"segment"`
 	Page    int    `json:"page,omitempty"`
 	Text    string `json:"text"`
+	OCR     bool   `json:"ocr,omitempty"`
 }
 
 func documentNameValid(name string) bool {
@@ -88,7 +93,7 @@ func (p *documentParts) add(s string, page int) error {
 		if len(p.parts) >= maxDocumentParts {
 			return documentLimit
 		}
-		p.parts = append(p.parts, documentPart{len(p.parts) + 1, page, s[:end]})
+		p.parts = append(p.parts, documentPart{Segment: len(p.parts) + 1, Page: page, Text: s[:end]})
 		s = s[end:]
 	}
 	return nil
@@ -123,6 +128,10 @@ func (p *documentParts) paragraphs(text string, page int) error {
 }
 
 func parseDocument(ctx context.Context, format string, raw []byte) (documentParts, error) {
+	return parseDocumentOCR(ctx, format, raw, "")
+}
+
+func parseDocumentOCR(ctx context.Context, format string, raw []byte, language string) (documentParts, error) {
 	var p documentParts
 	if len(raw) > maxDocumentUpload {
 		return p, documentLimit
@@ -158,13 +167,18 @@ func parseDocument(ctx context.Context, format string, raw []byte) (documentPart
 			return p, err
 		}
 	case "pdf":
-		pages, err := extractPDFTextPages(ctx, raw)
+		scans := map[int]bool{}
+		pages, err := extractPDFPages(ctx, raw, language, scans)
 		if err != nil {
 			return p, err
 		}
 		for i, text := range pages {
+			start := len(p.parts)
 			if err := p.paragraphs(text, i+1); err != nil {
 				return p, err
+			}
+			for j := start; scans[i+1] && j < len(p.parts); j++ {
+				p.parts[j].OCR = true
 			}
 		}
 	}

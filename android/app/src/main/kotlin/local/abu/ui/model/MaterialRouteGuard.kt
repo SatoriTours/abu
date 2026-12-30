@@ -15,6 +15,7 @@ internal data class FrozenRouteTarget(
     val modelName: String,
     val vision: Boolean,
     val destinationId: String,
+    val routingRevision: String = "",
 ) {
     val hasValidDestination: Boolean
         get() = destinationId.isNotBlank()
@@ -31,6 +32,7 @@ internal data class MaterialSendSlot(
     val sessionId: String,
     val modelId: String,
     val destinationId: String,
+    val routingRevision: String = "",
 )
 
 internal enum class RouteBlockReason {

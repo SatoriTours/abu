@@ -1,5 +1,6 @@
-import std/[strutils,os]
-import ./[client,protocol,materials,reading,features,layout]
+import std/[strutils,os,monotimes,times]
+import ./[client,protocol,materials,reading,features,layout,voice]
+export voice
 
 when defined(abuLoopback):
   {.passC:"-DABU_CHECK_SECONDS=2".}
@@ -12,7 +13,9 @@ proc abuNewWindow():cint {.importc,cdecl.}
 proc abuHide():cint {.importc,cdecl.}
 proc abuExit*() {.importc,cdecl.}
 proc abuWatch*(enabled:cint) {.importc,cdecl.}
-proc abuNotify():cint {.importc,cdecl.}
+proc abuNotify(group:cint):cint {.importc,cdecl.}
+proc abuClearGroupNotify() {.importc,cdecl.}
+proc abuChatForeground*():cint {.importc,cdecl.}
 proc abuCleanup*() {.importc,cdecl.}
 
 proc newWindow*(m:var Model) =
@@ -22,11 +25,30 @@ proc hideWindow*(m:var Model) =
   if abuHide()==0:m.note="当前桌面没有可用的托盘，窗口保持打开"
 
 proc checkAlerts*(m:var Model) =
-  if m.alerts.enabled and m.alerts.due:
+  if not m.alerts.enabled:
+    m.groupNoticesReady=false
+    m.groupNoticeActive=""
+    m.groupNoticeQueue.setLen(0)
+    abuClearGroupNotify()
+    return
+  if m.alerts.due:
     m.alerts.due=false
-    if abuNotify()==0:
+    m.groupNoticeActive=""
+    if abuNotify(0)==0:
       m.alerts=Alerts()
       m.note="系统通知不可用，请在任务中心查看"
+  if m.groupNoticeActive=="":abuClearGroupNotify()
+  let now=getMonoTime()
+  if m.alerts.enabled and now>=m.groupNoticeAt:
+    while m.groupNoticeQueue.len>0:
+      let notice=m.groupNoticeQueue[0]
+      m.groupNoticeQueue.delete(0)
+      if abuChatForeground()!=0 and m.panel==groupsPanel and m.groups.selected==notice.id and m.wantsGroupReceipt:continue
+      if abuNotify(if notice.special:2 else:1)!=0:
+        m.groupNoticeActive=notice.id
+        m.groupNoticeAt=now+initDuration(seconds=9)
+      break
+
 
 proc abuComposer*(enabled:cint,serial:uint32) {.importc,cdecl.}
 proc abuCommand():cint {.importc,cdecl.}
@@ -64,7 +86,21 @@ proc goBack*(m:var Model) =
     return
   if m.phase in {loadingSummary,handoffWork}: m.cancelChatTool()
   if m.navigationLocked:return
+  if m.panel==groupKnowledgePanel:
+    m.modelTools=ModelTools()
+    m.panel=groupsPanel
+    m.note=""
+    return
+  if m.panel==promptPanel:m.modelTools=ModelTools()
+  if m.panel in {modelUsagePanel,modelInferencePanel,modelComparePanel,modelFallbackPanel}:
+    m.modelTools = ModelTools()
+  if m.panel == modelFinancePanel:
+    m.modelTools = ModelTools()
+    m.panel = sharedModels
+    m.note = ""
+    return
   if m.panel in {modelSettings,sharedModels}:
+    m.modelTools = ModelTools()
     m.closeModelSettings()
     return
   m.exportChooser=0
@@ -93,6 +129,16 @@ proc chooseDocument*(m:var Model) =
   if serial != 0 and abuChooseDocument(serial,0) == 0:
     m.pickedDocument(serial,"")
     m.note = "无法打开本地文档选择器"
+
+proc chooseGroupFile*(m:var Model,saving=false) =
+  if not m.bound or m.panel!=groupsPanel or m.navigationLocked or m.groups.chooser!=0:return
+  m.cancelGroupRead()
+  if m.phase!=idle:return
+  inc m.epoch
+  m.groups.chooser=m.epoch
+  if abuChooseDocument(m.groups.chooser,if saving:3 else:2)==0:
+    m.groups.chooser=0
+    m.note="无法打开文件选择器"
 
 proc chooseExport*(m:var Model) =
   if m.phase!=idle or not m.bound or m.panel!=exportPanel or m.exportChooser!=0:return
@@ -152,6 +198,7 @@ proc bindMaterial*(m:var Model) =
   var bound = m.material
   bound.modelId = option.id
   bound.destination = option.destination
+  bound.routing = m.sessionChoice.routing
   try:
     discard bound.wire(option)
     m.material = bound
@@ -201,13 +248,14 @@ proc authorizeMail*(m:var Model) =
   else:m.note="回环测试不访问外部地址"
 
 var follower*:ChatFollower
-proc abuChatForeground*():cint {.importc,cdecl.}
 proc abuChatTail*():cint {.importc,cdecl.}
+proc abuGroupTail*():cint {.importc,cdecl.}
 proc syncWindow*(m:var Model):bool =
+  if m.finishVoice():return true
   let active=abuChatForeground()!=0
   if m.panel==groupsPanel:
     follower.pauseChat()
-    return m.tickGroups(active)
+    return m.tickGroups(active,active and abuGroupTail()!=0)
   let tail=active and m.wantsChatReceipt and abuChatTail()!=0
   follower.tickChat(m,active,tail)
 
@@ -227,6 +275,13 @@ proc menu*(m:var Model) =
     m.checkAlerts()
     m.observeTasks()
     return
+  if cmd==17:
+    let group=m.groupNoticeActive
+    m.groupNoticeActive=""
+    if m.bound and m.alerts.enabled and group!="":
+      m.cancelGroupRead()
+      m.openGroupFromList(group)
+    return
   if cmd==12:
     m.newWindow()
     return
@@ -241,6 +296,13 @@ proc menu*(m:var Model) =
         m.note=""
       elif picked!="": m.note="请选择尚不存在的本地文件"
       else: m.note="已取消选择目标"
+    elif serial!=0 and serial==m.groups.chooser and m.accepts(serial) and m.bound and m.panel==groupsPanel:
+      m.groups.chooser=0
+      if picked!="" and picked.isAbsolute:
+        if m.groups.preview.id!="":
+          m.groupOperation(GroupCall(action:groupReadFile,id:m.groups.selected,target:m.groups.preview.id,operation:"save"),picked)
+        else:
+          m.groupOperation(GroupCall(action:groupLoadFile,id:m.groups.selected),picked)
     else:
       m.pickedDocument(serial,picked)
     abuReleaseDocument()

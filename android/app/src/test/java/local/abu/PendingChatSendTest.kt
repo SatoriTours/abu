@@ -49,6 +49,23 @@ class PendingChatSendTest {
         assertNull(session().forSession("bot", "s").pending)
     }
 
+    @Test fun uncertainPostKeepsOriginalRoutingAcrossReopen() = runTest {
+        val state = session().forSession("bot", "s")
+        state.draft = "question"
+        assertFailsWith<IOException> {
+            state.submit(false, { throw IOException("unconfirmed") }, { fail() }, routingRevision = "before")
+        }
+        val recovered = session().forSession("bot", "s")
+        assertEquals("before", recovered.pending?.routingRevision)
+        recovered.draft = "keep this draft"
+        recovered.submit(true, { ticket ->
+            assertEquals("before", ticket.routingRevision)
+            throw local.abu.data.ChatException("model changed", "session_model_changed", 409)
+        }, { fail("stale request must not call a model") }, routingRevision = "after")
+        assertNull(recovered.pending)
+        assertEquals("keep this draft", recovered.draft)
+    }
+
     @Test fun scopeAndReceiptMustMatchBeforeClearing() = runTest {
         val state = session().forSession("bot", "s")
         state.draft = "original"

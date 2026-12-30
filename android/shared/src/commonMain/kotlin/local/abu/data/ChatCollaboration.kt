@@ -3,9 +3,13 @@ package local.abu.data
 import io.ktor.http.HttpMethod
 import kotlinx.serialization.json.*
 
+private fun JsonObject.optionalString(key: String) = this[key]?.jsonPrimitive?.contentOrNull
+
 data class BotMemory(
     val id: String, val botId: String, val text: String, val shared: Boolean, val revision: Long,
-    val source: String = "manual",
+    val source: String = "manual", val category: String = "", val tags: List<String> = emptyList(),
+    val expiresAt: Long = 0, val sourceSession: String = "", val sourceMessage: String = "",
+    val sourceCreated: String = "", val conflicts: List<String> = emptyList(),
 )
 data class AutoMemoryState(val botId: String, val enabled: Boolean, val revision: Long, val atCapacity: Boolean)
 data class CollaborationStep(val fromBotId: String, val toBotId: String, val instruction: String)
@@ -35,45 +39,52 @@ private fun payload(botId: String, sessionId: String, fields: JsonObjectBuilder.
 }
 
 private fun JsonObject.memory(bot: String): BotMemory {
-    val source = if ("source" in this) {
-        exact("id", "botId", "text", "shared", "revision", "source")
-        string("source").also { require(it == "manual" || it == "automatic") }
-    } else {
-        exact("id", "botId", "text", "shared", "revision")
-        "manual"
-    }
+    val source = optionalString("source").orEmpty().ifEmpty { "manual" }
+    require(source in setOf("manual", "automatic", "message"))
     require(string("botId") == bot && validText(string("text"), 512) && revision() > 0)
-    return BotMemory(validateBotId(string("id")), bot, string("text"), flag("shared"), revision(), source)
+    return BotMemory(validateBotId(string("id")), bot, string("text"), flag("shared"), revision(), source,
+        optionalString("category").orEmpty(), this["tags"]?.jsonArray.orEmpty().map { it.jsonPrimitive.content },
+        this["expiresAt"]?.jsonPrimitive?.longOrNull ?: 0, optionalString("sourceSession").orEmpty(),
+        optionalString("sourceMessage").orEmpty(), optionalString("sourceCreated").orEmpty(),
+        this["conflicts"]?.jsonArray.orEmpty().map { it.jsonPrimitive.content })
 }
 
-suspend fun ChatClient.listMemories(token: String, botId: String): List<BotMemory> =
-    request(token,HttpMethod.Get,"memories",query=listOf("botId" to validateBotId(botId)),limit=256*1024L) {
+suspend fun ChatClient.listMemories(token: String, botId: String, sessionId: String = ""): List<BotMemory> =
+    request(token,HttpMethod.Get,"memories",query=listOf("botId" to validateBotId(botId)) + sessionId.takeIf(String::isNotEmpty)?.let { listOf("sessionId" to validateBotId(it)) }.orEmpty(),limit=256*1024L) {
         it.exact("memories")
         val rows = it.getValue("memories").jsonArray
         require(rows.size <= 64)
         rows.map { row -> row.jsonObject.memory(botId) }.also { items -> require(items.distinctBy { m -> m.id }.size == items.size) }
     }
 
-suspend fun ChatClient.createMemory(token: String, botId: String, id: String, text: String): BotMemory {
+suspend fun ChatClient.createMemory(token: String, botId: String, id: String, text: String, sessionId: String = "", sourceId: String = ""): BotMemory {
     require(validText(text, 512))
-    val body = buildJsonObject { put("botId",validateBotId(botId)); put("id",validateBotId(id)); put("text",text) }
+    val body = buildJsonObject { put("botId",validateBotId(botId)); put("id",validateBotId(id)); put("text",text)
+        if (sessionId.isNotEmpty()) put("sessionId",sessionId)
+        if (sourceId.isNotEmpty()) put("sourceMessageId",sourceId)
+    }
     return request(token,HttpMethod.Post,"memories",body,acceptCreated=true) {
-        it.memory(botId).also { m -> require(m.id == id && m.source == "manual" && (m.revision > 1 || (m.text == text && !m.shared))) }
+        it.memory(botId).also { m -> require(m.id == id && m.source == (if (sourceId.isEmpty()) "manual" else "message") && (m.revision > 1 || (m.text == text && !m.shared))) }
     }
 }
-suspend fun ChatClient.updateMemory(token: String, memory: BotMemory): BotMemory {
+suspend fun ChatClient.updateMemory(token: String, memory: BotMemory, sessionId: String = "", metadata: Boolean = false): BotMemory {
     require(validText(memory.text,512) && memory.revision in 1 until maxVersion)
     val body = buildJsonObject {
         put("botId",validateBotId(memory.botId)); put("text",memory.text)
         put("shared",memory.shared); put("revision",memory.revision)
+        if (sessionId.isNotEmpty()) put("sessionId",sessionId)
+        if (metadata) {
+            put("category",memory.category); put("tags",buildJsonArray { memory.tags.forEach { add(it) } })
+            put("expiresAt",memory.expiresAt)
+        }
     }
     return request(token,HttpMethod.Put,"memories/"+validateBotId(memory.id),body) {
-        it.memory(memory.botId).also { m -> require(m == memory.copy(revision=memory.revision+1)) }
+        it.memory(memory.botId).also { m -> require(m == memory.copy(revision=memory.revision+1, conflicts=emptyList())) }
     }
 }
-suspend fun ChatClient.deleteMemory(token: String, memory: BotMemory) {
+suspend fun ChatClient.deleteMemory(token: String, memory: BotMemory, sessionId: String = "") {
     require(memory.revision in 1..maxVersion)
-    val body = buildJsonObject { put("botId",validateBotId(memory.botId)); put("revision",memory.revision) }
+    val body = buildJsonObject { put("botId",validateBotId(memory.botId)); put("revision",memory.revision); if (sessionId.isNotEmpty()) put("sessionId",sessionId) }
     request(token,HttpMethod.Delete,"memories/"+validateBotId(memory.id),body) {
         it.exact("deleted","id")
         require(it.flag("deleted") && it.string("id")==memory.id)
@@ -179,4 +190,17 @@ suspend fun ChatClient.startCollaboration(
 suspend fun ChatClient.cancelCollaboration(token: String, botId: String, sessionId: String, id: String): CollaborationRun =
     request(token,HttpMethod.Post,"collaboration/runs/"+validateBotId(id)+"/cancel",payload(botId,sessionId)) {
         it.runRecord(botId,sessionId).also { r -> require(r.id==id && r.status!="running") }
+    }
+
+suspend fun ChatClient.mergeMemories(token: String, session: String, target: BotMemory, source: BotMemory, text: String) =
+    request(token, HttpMethod.Post, "memories/${validateBotId(target.id)}/merge", payload(target.botId, session) {
+        put("sourceId", source.id); put("text", text)
+        put("revision", target.revision); put("sourceRevision", source.revision)
+    }) { it.memory(target.botId) }
+
+suspend fun ChatClient.memorySource(token: String, session: String, memory: BotMemory): ChatMessage =
+    request(token, HttpMethod.Get, "memories/${validateBotId(memory.id)}/source", query = scope(memory.botId, session)) {
+        require(it.string("id") == memory.sourceMessage && it.string("sessionId") == memory.sourceSession)
+        ChatMessage(memory.sourceMessage, it.string("content"), it.string("createdAt"),
+            reply = it.optionalString("reply").orEmpty(), botId = memory.botId, sessionId = memory.sourceSession)
     }

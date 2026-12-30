@@ -44,9 +44,38 @@ suite "local-only state":
     m.draft = "长".repeat(4001)
     expect ValueError: discard snapshot(m)
     expect ValueError: discard decodeSession(encoded.replace("https://home","http://unsafe"))
+  test "group draft vault restores the same pending payload and clears on identity change":
+    var m=Model(server:"https://home",username:"test")
+    m.bindVerified("token")
+    m.groupComposers= @[GroupComposer(id:"red",draft:" original ",pendingId:"send-id",pendingText:"original",
+      quote:42,attachment:"file",ask:"abu",askTarget:"original-model"),
+      GroupComposer(id:"blue",draft:"another")]
+    m.groupRows= @[GroupItem(id:"red",latest:GroupMessage(text:"never-save-preview"),unread:3)]
+    let raw=m.snapshot()
+    check "never-save-preview" notin raw
+    var restored=decodeSession(raw)
+    check restored.groupComposers==m.groupComposers
+    check restored.groupRows.len==0
+    restored.username="other"
+    restored.bindVerified("other-token")
+    check restored.groupComposers.len==0
   test "PDF renderer only requests the selected page":
     for page in [-1,0,10000]:
       expect ValueError: discard readMaterial("/input.pdf",page)
+  test "group PDF requests stay within the confirmed page count":
+    for pages in [0, 1, 2]:
+      check not groupPdfPageAllowed(0,pages)
+      check groupPdfPageAllowed(1,pages)
+      check groupPdfPageAllowed(2,pages)==(pages==2)
+      check not groupPdfPageAllowed(3,pages)
+    check not groupPdfPageAllowed((maxPdfPreviewPage+1).int64,maxPdfPreviewPage+1)
+  when not defined(windows):
+    test "Poppler metadata must report one valid page count":
+      check pdfInfoPageCount("Title: fixture\nPages:            2\nPage size: 480 x 280 pts\n")==2
+      check pdfInfoPageCount("Pages: 1\r\n")==1
+      for invalid in ["", "Pages: 0", "Pages: -2", "Pages: 2 pages", "Pages: 9999999999",
+          "Title: fixture\nPages: 1\nPages: 2", "Pages:\nPages: 2"]:
+        check pdfInfoPageCount(invalid)==0
   test "shortcut priority: composition filtered at native boundary; never bypass forms or account checks":
     var m=Model(username:"test",server:"https://home",ready:true)
     m.bindVerified("local")

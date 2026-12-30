@@ -46,18 +46,36 @@ data class ChatMessage(
     val documentId: String? = null,
     val documentSources: List<DocumentSource> = emptyList(),
     val documentIds: List<String> = emptyList(),
+    val replyModel: String = "",
+    val answerId: String = "",
+    val answers: List<ChatAnswerLabel> = emptyList(),
+    val bookmarked: Boolean = false,
+    val routingRevision: String = "",
+    val forwarded: Boolean = false,
+    val fallbackAllowed: Boolean = false,
+    val fallbackFrom: String = "",
 ) {
     val selectedDocumentIds get() = documentIds.ifEmpty { listOfNotNull(documentId) }
     val isDocumentTurn get() = documentId != null || documentIds.isNotEmpty() || documentSources.isNotEmpty()
 }
 
+data class ChatAnswerLabel(val id: String, val model: String)
+data class ChatForwardPreview(val target: String, val content: String, val confirmation: String)
+data class ReplyFallbackChoices(val original: String, val options: List<RoleModel>)
+data class ReplyFallbackPreview(
+    val target: RoleModel, val model: String, val question: String, val original: String,
+    val confirmation: String, val runId: String, val routingRevision: String,
+)
+
 data class ChatSearchFilter(
     val query: String, val botId: String, val sessionId: String? = null,
     val from: String? = null, val to: String? = null, val limit: Int = 20,
+    val allRoles: Boolean = false, val bookmarked: Boolean = false,
 )
 
 data class ChatSearchHit(
     val messageId: String, val sessionId: String, val createdAt: String, val match: String, val excerpt: String,
+    val botId: String = "",
 )
 
 data class ChatSearchPage(val hits: List<ChatSearchHit>, val nextCursor: String?)
@@ -78,6 +96,13 @@ data class ChatSessionInfo(
     val modelSource: String = "",
     /** Set only when modelSource is "selected"; "default" means the server default model. */
     val modelId: String = "",
+    val routingRevision: String = "",
+    val pinned: Boolean = false,
+    val favorite: Boolean = false,
+    val archived: Boolean = false,
+    val aiTitle: Boolean = false,
+    val manualTitle: Boolean = false,
+    val temporary: Boolean = false,
 ) {
     val followsRoleModel: Boolean get() = modelSource.isEmpty()
     val followsServerDefault: Boolean get() = modelSource == MODEL_SOURCE_DEFAULT
@@ -98,6 +123,24 @@ class ChatClient(
     // Resolved per request so a changed setting reaches the client that already exists.
     private val baseUrl: () -> String = { DEFAULT_SERVER_BASE_URL },
 ) {
+    suspend fun modelUsage(token: String, bot: String, session: String): JsonObject =
+        request(token, HttpMethod.Get, "model-usage", query = queryOf("botId" to bot, "sessionId" to session),
+            limit = 512L * 1024, apiRoot = true) { it }
+
+    suspend fun roleInference(token: String, bot: String, edit: JsonObject? = null): JsonObject =
+        request(token, if (edit == null) HttpMethod.Get else HttpMethod.Put, "bots/" + validateBotId(bot) + "/inference",
+            edit, apiRoot = true) { it }
+
+    suspend fun compareModels(token: String, bot: String, session: String, id: String, question: String,
+        models: List<RoleModel>): JsonObject =
+        request(token, HttpMethod.Post, "model-comparison", buildJsonObject {
+            put("botId", validateBotId(bot)); put("sessionId", validateSessionId(session))
+            put("id", validateRunId(id)); put("question", question); put("confirm", true)
+            putJsonArray("targets") { models.forEach { model -> addJsonObject {
+                put("id", model.id); put("destinationId", model.destinationId)
+            } } }
+        }, limit = 512L * 1024) { it }
+
     suspend fun history(token: String, botId: String? = null, sessionId: String? = null): List<ChatMessage> =
         loadHistory(token, botId, sessionId).messages
 
@@ -152,7 +195,8 @@ class ChatClient(
     }
 
     suspend fun searchHistory(token: String, filter: ChatSearchFilter, cursor: String? = null): ChatSearchPage {
-        if (filter.query.isBlank() || titleLength(filter.query) !in 1..120 || filter.query.any { it.isISOControl() }) {
+        if ((!filter.bookmarked || filter.query.isNotEmpty()) &&
+            (filter.query.isBlank() || titleLength(filter.query) !in 1..120 || filter.query.any { it.isISOControl() })) {
             throw ChatException("请输入 1 至 120 个字符的搜索词", "invalid_search")
         }
         validateBotId(filter.botId)
@@ -161,7 +205,8 @@ class ChatClient(
         val previous = cursor?.let(::searchCursor)
         val payload = buildJsonObject {
             put("query", filter.query)
-            put("botId", filter.botId)
+            if (filter.allRoles) put("allRoles", true) else put("botId", filter.botId)
+            if (filter.bookmarked) put("bookmarked", true)
             filter.sessionId?.let { put("sessionId", it) }
             filter.from?.let { put("from", it) }
             filter.to?.let { put("to", it) }
@@ -179,9 +224,10 @@ class ChatClient(
                     hit.string("createdAt").also { require(it.length in 1..48) },
                     hit.string("match").also { require(it == "content" || it == "reply") },
                     hit.string("excerpt").also { require(titleLength(it) in 1..120) },
+                    if (filter.allRoles) validateBotId(hit.string("botId")) else "",
                 ).also { require(responseSession == null || it.sessionId == responseSession) }
             }
-            require(hits.distinctBy { it.sessionId to it.messageId }.size == hits.size)
+            require(hits.distinctBy { Triple(it.botId, it.sessionId, it.messageId) }.size == hits.size)
             val next = if ("nextCursor" in root) root.string("nextCursor") else null
             require(root.booleanFlag("hasMore") == (next != null))
             if (next != null) {
@@ -241,7 +287,7 @@ class ChatClient(
 
     suspend fun createSession(
         token: String, id: String, title: String? = null, botId: String? = null,
-        modelSource: String? = null, modelId: String? = null,
+        modelSource: String? = null, modelId: String? = null, temporary: Boolean = false,
     ): ChatSessionInfo {
         validateSessionId(id)
         if (id == DEFAULT_SESSION_ID) throw ChatException("默认对话不能新建", "invalid_session")
@@ -250,6 +296,7 @@ class ChatClient(
         validateModelChoice(modelSource, modelId)
         val payload = buildJsonObject {
             put("id", id)
+            if (temporary) put("temporary", true)
             if (requested != null) put("title", requested)
             if (botId != null) put("botId", botId)
             if (modelSource != null) put("modelSource", modelSource)
@@ -257,7 +304,7 @@ class ChatClient(
         }
         return request(token, HttpMethod.Post, "sessions", payload, acceptCreated = true) { root ->
             parseSession(root).also {
-                require(it.id == id && (botId == null || it.botId == botId))
+                require(it.id == id && it.temporary == temporary && (botId == null || it.botId == botId))
                 require(modelSource == null || (it.modelSource == modelSource && it.modelId == modelId.orEmpty()))
             }
         }
@@ -266,6 +313,7 @@ class ChatClient(
     /** Snapshots the conversation's model choice, including the implicit default session. */
     suspend fun setSessionModel(
         token: String, sessionId: String, modelSource: String, modelId: String = "", botId: String? = null,
+        confirmRevision: String? = null, expectedDestination: String = "",
     ): ChatSessionInfo {
         validateSessionId(sessionId)
         botId?.let(::validateBotId)
@@ -273,6 +321,11 @@ class ChatClient(
         val payload = buildJsonObject {
             put("modelSource", modelSource)
             put("modelId", modelId)
+            if (confirmRevision != null) {
+                put("confirm", true)
+                put("routingRevision", confirmRevision)
+                if (expectedDestination.isNotEmpty()) put("destinationId", expectedDestination)
+            }
             if (botId != null) put("botId", botId)
         }
         return request(token, HttpMethod.Put,
@@ -280,6 +333,64 @@ class ChatClient(
             parseSession(root).also {
                 require(it.id == sessionId && it.modelSource == modelSource && it.modelId == modelId)
             }
+        }
+    }
+
+    suspend fun updateSession(token: String, botId: String, sessionId: String, field: String, enabled: Boolean): ChatSessionInfo {
+        require(field in setOf("pinned", "favorite", "archived", "aiTitle"))
+        val body = buildJsonObject { put("botId", validateBotId(botId)); put(field, enabled) }
+        return request(token, HttpMethod.Patch, "sessions/" + validateSessionId(sessionId), body) {
+            parseSession(it).also { row -> require(row.id == sessionId && row.botId == botId) }
+        }
+    }
+
+    suspend fun branch(token: String, botId: String, sessionId: String, id: String, messageId: String, part: String, answerId: String = ""): ChatSessionInfo {
+        require(part == "question" || part == "answer")
+        val body = buildJsonObject {
+            put("botId", validateBotId(botId))
+            put("id", validateSessionId(id))
+            put("messageId", validateMessageId(messageId))
+            put("part", part)
+            if (answerId.isNotEmpty()) put("answerId", validateRunId(answerId))
+        }
+        return request(token, HttpMethod.Post, "sessions/" + validateSessionId(sessionId) + "/branch", body, acceptCreated = true) {
+            parseSession(it).also { row -> require(row.id == id && row.botId == botId) }
+        }
+    }
+
+    suspend fun bookmark(token: String, message: ChatMessage): ChatMessage =
+        updateTurn(token, message, "bookmark", "bookmarked", JsonPrimitive(!message.bookmarked))
+
+    suspend fun selectAnswer(token: String, message: ChatMessage, answerId: String): ChatMessage =
+        updateTurn(token, message, "answer", "answerId", JsonPrimitive(validateRunId(answerId)))
+
+    private suspend fun updateTurn(token: String, message: ChatMessage, path: String, field: String, value: JsonPrimitive): ChatMessage {
+        val body = buildJsonObject {
+            put("botId", validateBotId(message.botId))
+            put("sessionId", validateSessionId(message.sessionId))
+            put(field, value)
+        }
+        return request(token, HttpMethod.Put, "messages/" + validateMessageId(message.id).encodeURLPathPart() + "/" + path,
+            body, limit = MESSAGE_RESPONSE_BYTES) { parse(it, message.botId, message.sessionId, message.id) }
+    }
+
+    suspend fun forward(
+        token: String, botId: String, sessionId: String, id: String, messages: List<String>,
+        botTarget: String?, sessionTarget: String?, groupTarget: String?, confirm: String? = null,
+    ): ChatForwardPreview? {
+        val body = buildJsonObject {
+            put("botId", validateBotId(botId))
+            put("sessionId", validateSessionId(sessionId))
+            put("id", validateSessionId(id))
+            put("messages", JsonArray(messages.map { JsonPrimitive(validateMessageId(it)) }))
+            botTarget?.let { put("botTarget", validateBotId(it)) }
+            sessionTarget?.let { put("sessionTarget", validateSessionId(it)) }
+            groupTarget?.let { put("groupTarget", validateSessionId(it)) }
+            confirm?.let { put("confirm", it) }
+        }
+        return request(token, HttpMethod.Post, "forward", body, acceptCreated = true) {
+            if (confirm == null) ChatForwardPreview(it.string("target"), it.string("content"), it.string("confirmation"))
+            else { require(it.booleanFlag("ok")); null }
         }
     }
 
@@ -329,7 +440,7 @@ class ChatClient(
     suspend fun send(
         token: String, id: String, content: String, botId: String? = null, sessionId: String? = null,
         material: ChatMaterial? = null, quoteId: String? = null, reminder: Boolean = false,
-        document: DocumentSelection? = null,
+        document: DocumentSelection? = null, routingRevision: String = "",
     ): ChatMessage {
         val scope = botId?.let(::validateBotId) ?: DEFAULT_BOT_ID
         val sessionScope = sessionId?.let(::validateSessionId)
@@ -339,6 +450,7 @@ class ChatClient(
         val payload = buildJsonObject {
             put("id", id)
             put("content", content)
+            if (routingRevision.isNotEmpty()) put("routingRevision", routingRevision)
             document?.let { put("document", it.wire(this@ChatClient, token, scope, sessionScope ?: DEFAULT_SESSION_ID, content)) }
             material?.let { put("material", it.wire()) }
             quoteId?.let { put("quoteId", validateMessageId(it)) }
@@ -349,7 +461,8 @@ class ChatClient(
         return request(token, HttpMethod.Post, "messages", payload,
             limit = if (document != null) MESSAGE_RESPONSE_BYTES else 64L * 1024) {
             parse(it, scope, sessionScope, id).also { m ->
-                require(m.materialName == material?.name.orEmpty() && m.quoteId == quoteId.orEmpty())
+                require(m.materialName == material?.name.orEmpty() && m.quoteId == quoteId.orEmpty() &&
+                    m.routingRevision == routingRevision)
                 require(m.reminderPlanId.isNotEmpty() == reminder && m.selectedDocumentIds == document?.ids.orEmpty())
                 if (document != null) require(m.usesSource && m.content == content)
             }
@@ -358,11 +471,11 @@ class ChatClient(
 
     suspend fun reply(
         token: String, messageId: String, retry: Boolean, botId: String? = null, runId: String? = null,
-        regenerate: Boolean = false, sessionId: String? = null,
+        regenerate: Boolean = false, sessionId: String? = null, routingRevision: String = "",
     ): ChatMessage {
         val scope = botId?.let(::validateBotId) ?: DEFAULT_BOT_ID
         val payload = replyBody(messageId, retry, botId, scope, runId, regenerate,
-            sessionId?.let(::validateSessionId))
+            sessionId?.let(::validateSessionId), routingRevision = routingRevision)
         return request(token, HttpMethod.Post, "replies", payload, limit = MESSAGE_RESPONSE_BYTES) { parse(it, scope, sessionId, messageId) }
     }
 
@@ -370,9 +483,11 @@ class ChatClient(
     private fun replyBody(
         messageId: String, retry: Boolean, botId: String?, scope: String, runId: String?,
         regenerate: Boolean, sessionId: String?, autoLookup: Boolean = false, resumeLookup: String? = null,
+        routingRevision: String = "", fallback: ReplyFallbackPreview? = null,
     ) = buildJsonObject {
         put("messageId", messageId)
         put("retry", retry)
+        if (routingRevision.isNotEmpty()) put("routingRevision", routingRevision)
         if (regenerate) put("regenerate", true)
         if (autoLookup) put("autoLookup", true)
         if (resumeLookup != null) {
@@ -382,6 +497,50 @@ class ChatClient(
         if (botId != null) put("botId", scope)
         if (runId != null) put("runId", validateRunId(runId))
         if (sessionId != null) put("sessionId", sessionId)
+        if (fallback != null) put("fallback", fallbackTarget(fallback.target, fallback.confirmation))
+    }
+
+    private fun fallbackTarget(target: RoleModel?, confirmation: String? = null) = buildJsonObject {
+        if (target != null) {
+            put("modelId", target.id)
+            put("destinationId", target.destinationId)
+        }
+        if (confirmation != null) put("confirm", confirmation)
+    }
+
+    private suspend fun fallbackPreview(
+        token: String, message: ChatMessage, run: String, revision: String, target: RoleModel?,
+    ): JsonObject {
+        val body = buildJsonObject {
+            put("botId", validateBotId(message.botId))
+            put("sessionId", validateSessionId(message.sessionId))
+            put("messageId", validateMessageId(message.id))
+            put("runId", validateRunId(run))
+            put("routingRevision", revision)
+            put("fallback", fallbackTarget(target))
+        }
+        return request(token, HttpMethod.Post, "replies/fallback", body) { it }
+    }
+
+    suspend fun fallbackChoices(token: String, message: ChatMessage, run: String, revision: String): ReplyFallbackChoices =
+        fallbackPreview(token, message, run, revision, null).let { result ->
+            ReplyFallbackChoices(result.string("original"), result.getValue("models").jsonArray
+                .also { require(it.size <= 17) }.map { item ->
+                    val row = item.jsonObject
+                    RoleModel(row.string("id"), row.string("name"), row.booleanFlag("vision"), row.string("destinationId"))
+                })
+        }
+
+    suspend fun previewFallback(
+        token: String, message: ChatMessage, run: String, revision: String, target: RoleModel,
+    ): ReplyFallbackPreview = fallbackPreview(token, message, run, revision, target).let { result ->
+        val confirmation = result.string("confirm")
+        if (result.string("scope") != "question_only" || result.string("question") != message.content ||
+            result.booleanFlag("vision") != target.vision || !confirmation.matches(Regex("[0-9a-f]{64}"))) {
+            throw ChatException("备用模型预览已变化，请刷新并重新核对", "reply_fallback_preview_changed")
+        }
+        ReplyFallbackPreview(target, result.string("model"), message.content, result.string("original"),
+            confirmation, run, revision)
     }
 
     suspend fun handoff(
@@ -435,11 +594,12 @@ class ChatClient(
         token: String, messageId: String, retry: Boolean, botId: String? = null, runId: String? = null,
         regenerate: Boolean = false, sessionId: String? = null, autoLookup: Boolean = false,
         resumeLookup: String? = null, onLookup: (List<LookupStep>) -> Unit = {},
-        expectedDocumentId: String? = null, expectedDocumentIds: List<String> = listOfNotNull(expectedDocumentId), onDelta: (String) -> Unit,
+        expectedDocumentId: String? = null, expectedDocumentIds: List<String> = listOfNotNull(expectedDocumentId),
+        routingRevision: String = "", fallback: ReplyFallbackPreview? = null, onDelta: (String) -> Unit,
     ): ChatMessage {
         val scope = botId?.let(::validateBotId) ?: DEFAULT_BOT_ID
         val payload = replyBody(messageId, retry, botId, scope, runId, regenerate,
-            sessionId?.let(::validateSessionId), autoLookup, resumeLookup)
+            sessionId?.let(::validateSessionId), autoLookup, resumeLookup, routingRevision, fallback)
         if (expectedDocumentIds.isNotEmpty() && (autoLookup || resumeLookup != null)) {
             throw ChatException("文档回复不使用联网或自动查询", "document_source_conflict")
         }
@@ -589,7 +749,8 @@ class ChatClient(
     }
 
     private fun parseSession(value: JsonObject): ChatSessionInfo {
-        val allowed = setOf("id", "botId", "title", "createdAt", "updatedAt", "modelSource", "modelId")
+        val allowed = setOf("id", "botId", "title", "createdAt", "updatedAt", "modelSource", "modelId",
+            "routingRevision", "pinned", "favorite", "archived", "aiTitle", "manualTitle", "titleAttempted", "branchKey", "temporary")
         require(value.keys.all { it in allowed })
         val id = validateSessionId(value.string("id"))
         val botId = validateBotId(value.string("botId"))
@@ -604,6 +765,13 @@ class ChatClient(
         }
         return ChatSessionInfo(
             id, botId, title, value.string("createdAt"), value.string("updatedAt"), modelSource, modelId,
+            value.optionalString("routingRevision").orEmpty(),
+            "pinned" in value && value.booleanFlag("pinned"),
+            "favorite" in value && value.booleanFlag("favorite"),
+            "archived" in value && value.booleanFlag("archived"),
+            "aiTitle" in value && value.booleanFlag("aiTitle"),
+            "manualTitle" in value && value.booleanFlag("manualTitle"),
+            "temporary" in value && value.booleanFlag("temporary"),
         )
     }
 
@@ -688,9 +856,9 @@ class ChatClient(
     internal suspend fun <T> request(
         token: String, method: HttpMethod, path: String, body: JsonObject? = null,
         query: List<Pair<String, String>> = emptyList(), limit: Long = 64L * 1024,
-        acceptCreated: Boolean = false, rawBody: ByteArray? = null, parse: (JsonObject) -> T,
+        acceptCreated: Boolean = false, rawBody: ByteArray? = null, apiRoot: Boolean = false, parse: (JsonObject) -> T,
     ): T = try {
-        val server = endpoint()
+        val server = if (apiRoot) endpoint().removeSuffix("chat/") else endpoint()
         val summaryRead = method == HttpMethod.Get && path == "summary"
         val searchRead = path == "search" || method == HttpMethod.Get && path.startsWith("messages/")
         val statement = client.prepareRequest(server + path) {
@@ -698,6 +866,8 @@ class ChatClient(
             expectSuccess = false
             bearerAuth(token)
             header("Abu-Chat-Workflows","1")
+            header("Abu-Chat-Organization", "1")
+            header("Abu-Chat-Knowledge", "1")
             for ((name, value) in query) parameter(name, value)
             if (body != null) {
                 contentType(ContentType.Application.Json)
@@ -814,6 +984,17 @@ class ChatClient(
             documentIds.singleOrNull(),
             value.documentSources(),
             if (value["document"]?.jsonObject?.containsKey("documentIds") == true) documentIds else emptyList(),
+            value.optionalString("replyModel").orEmpty(),
+            value.optionalString("answerId").orEmpty(),
+            value["answers"]?.jsonArray?.also { require(it.size <= 32) }?.map { answer ->
+                val row = answer.jsonObject
+                ChatAnswerLabel(validateRunId(row.string("id")), row.optionalString("model").orEmpty())
+            }.orEmpty(),
+            "bookmarked" in value && value.booleanFlag("bookmarked"),
+            value.optionalString("routingRevision").orEmpty(),
+            "forwarded" in value && value.booleanFlag("forwarded"),
+            "fallbackAllowed" in value && value.booleanFlag("fallbackAllowed"),
+            value.optionalString("fallbackFrom").orEmpty(),
         ).also { m ->
             require(m.sessionId == (session ?: DEFAULT_SESSION_ID) && (id == null || m.id == id))
             if (m.isDocumentTurn) require(m.usesSource && m.lookup.isEmpty() && m.materialName.isEmpty() &&
@@ -839,6 +1020,17 @@ class ChatClient(
     }
 
     private fun fail(status: Int, code: String): Nothing = throw ChatException(documentErrorMessage(code) ?: when (code) {
+        "session_model_changed", "reply_model_changed" -> "会话模型已变化，请刷新后核对发送内容。原消息不会改投。"
+        "reply_fallback_unavailable" -> "此消息目前不能用备用模型重试，请刷新核对"
+        "reply_fallback_target_changed", "reply_fallback_preview_changed" -> "备用模型目标或消息状态已变化，请重新预览"
+        "session_archived" -> "请先恢复已归档的会话"
+        "manual_title_in_use" -> "正使用手动标题"
+        "chat_forward_changed" -> "原消息或目标已变化，请重新预览"
+        "chat_forward_too_long" -> "合并内容超出目标长度限制，请减少所选消息"
+        "message_cannot_be_forwarded", "message_cannot_be_bookmarked" -> "该消息有受限来源或仍在生成"
+        "answer_version_limit" -> "此消息的回答版本已达上限"
+        "answer_not_available" -> "所选回答已不可用"
+        "group_not_found" -> "群聊不可用或已退出"
         "stale_lookup_handoff" -> "接管请求已过期、已取消或角色授权已变更，请刷新会话"
         "reply_limit" -> "当前账号正在生成的回复过多，请稍候再试"
         "material_limit" -> "账号的聊天材料已满，请先删除不再需要的材料消息"
@@ -883,7 +1075,10 @@ class ChatClient(
         const val MAX_SESSIONS = 50
         const val MAX_TITLE_LENGTH = 60
         val sessionIdPattern = Regex("[A-Za-z0-9_-]{1,128}")
-        val serverErrors = setOf("reply_limit","material_limit","vision_not_supported","model_unavailable","session_model_unavailable","material_model_changed","invalid_material","source_not_found","invalid_plan","unauthorized", "invalid_bot_id", "bot_not_found", "invalid_message",
+        val serverErrors = setOf("session_model_changed", "reply_model_changed", "session_archived", "manual_title_in_use",
+            "reply_fallback_unavailable", "reply_fallback_target_changed", "reply_fallback_preview_changed",
+            "chat_forward_changed", "chat_forward_too_long", "message_cannot_be_forwarded", "message_cannot_be_bookmarked",
+            "answer_version_limit", "answer_not_available", "group_not_found", "reply_limit","material_limit","vision_not_supported","model_unavailable","session_model_unavailable","material_model_changed","invalid_material","source_not_found","invalid_plan","unauthorized", "invalid_bot_id", "bot_not_found", "invalid_message",
             "stale_lookup_handoff", "invalid_reply_request", "message_not_found", "id_conflict", "reply_in_progress", "history_limit",
             "invalid_memory", "invalid_request", "memory_not_found", "memory_limit", "storage_unavailable",
             "revision_conflict", "collaboration_disabled", "no_recipient", "collaboration_busy",

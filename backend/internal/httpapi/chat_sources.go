@@ -26,10 +26,11 @@ type chatMaterial struct {
 }
 type savedMaterial struct {
 	chatMaterial
-	BotID       string `json:"botId"`
-	SessionID   string `json:"sessionId"`
-	ID          string `json:"id"`
-	Destination string `json:"destination"`
+	BotID           string `json:"botId"`
+	SessionID       string `json:"sessionId"`
+	ID              string `json:"id"`
+	Destination     string `json:"destination"`
+	RoutingRevision string `json:"routingRevision,omitempty"`
 }
 
 const maxAccountMaterials = 128 // <86 MiB of inline data, separate from normal text history
@@ -235,7 +236,10 @@ func (s *chatStore) replySources(w http.ResponseWriter, b Bot, history []Message
 	if sourceError(w, e) {
 		return nil, false, false
 	}
-	if a.Destination != dest || a.ModelID != modelID {
+	if a.Destination != dest || a.ModelID != modelID || a.RoutingRevision != m.RoutingRevision {
+		if materialID == "" && m.RoutingRevision != "" {
+			return out, sensitive, true
+		}
 		apiError(w, 409, "material_model_changed")
 		return nil, false, false
 	}

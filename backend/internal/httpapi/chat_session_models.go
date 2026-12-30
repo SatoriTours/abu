@@ -115,14 +115,25 @@ func (s *chatStore) setSessionModel(w http.ResponseWriter, r *http.Request) {
 	}
 	id := r.PathValue("id")
 	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 4096))
-	fields, ok := scopedBody(raw, []string{"modelSource"}, []string{"modelId"})
+	fields, ok := scopedBody(raw, []string{"modelSource"}, []string{"modelId", "confirm", "routingRevision", "destinationId"})
 	var input struct {
 		ModelSource string `json:"modelSource"`
 		ModelID     string `json:"modelId"`
+		Confirm     bool   `json:"confirm"`
+		Revision    string `json:"routingRevision"`
+		Destination string `json:"destinationId"`
 	}
 	if err != nil || !ok || json.Unmarshal(raw, &input) != nil ||
 		!taskIDPattern.MatchString(id) || !validSessionModelChoice(input.ModelSource, input.ModelID) {
 		apiError(w, 400, "invalid_session_model")
+		return
+	}
+	if fields["confirm"] != nil || fields["routingRevision"] != nil || fields["destinationId"] != nil {
+		if !input.Confirm || fields["routingRevision"] == nil || input.ModelSource == "" {
+			apiError(w, 400, "model_switch_confirmation_required")
+			return
+		}
+		s.switchSessionModel(w, bodyBotID(fields), id, input.Revision, input.ModelSource, input.ModelID, input.Destination)
 		return
 	}
 	if status, code := s.bots.withBotReadLock(bodyBotID(fields), func(bot Bot) {
@@ -137,7 +148,7 @@ func (s *chatStore) setSessionModel(w http.ResponseWriter, r *http.Request) {
 		if index := s.findSessionLocked(bot.ID, id); index >= 0 {
 			session = sessions[index]
 			if session.ModelSource == input.ModelSource && session.ModelID == input.ModelID {
-				writeJSON(w, 200, session)
+				writeJSON(w, 200, sessionForClient(session, legacySessionClient(r)))
 				return
 			}
 			if status, code := s.validateSessionModelChoice(input.ModelSource, input.ModelID); code != "" {
@@ -185,7 +196,7 @@ func (s *chatStore) setSessionModel(w http.ResponseWriter, r *http.Request) {
 		}
 		s.sessions = sessions
 		s.wakeChat(bot.ID, true)
-		writeJSON(w, 200, session)
+		writeJSON(w, 200, sessionForClient(session, legacySessionClient(r)))
 	}); code != "" {
 		apiError(w, status, code)
 	}

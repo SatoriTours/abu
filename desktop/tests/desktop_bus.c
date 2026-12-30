@@ -20,11 +20,18 @@ static void call(GDBusConnection *c,const char *sender,const char *path,const ch
         g_variant_get_child(args,3,"&s",&title);
         g_variant_get_child(args,4,"&s",&body);
         g_assert_cmpstr(title,==,"布灵");
-        g_assert_cmpstr(body,==,"任务状态已更新，请打开任务中心查看。");
-        g_print("private notice\n");
+        if(!strcmp(body,"任务状态已更新，请打开任务中心查看。"))g_print("private notice\n");
+        else if(!strcmp(body,"群里有人点名了你"))g_print("private group mention\n");
+        else {
+            g_assert_cmpstr(body,==,"群聊有新消息");
+            g_print("private group notice\n");
+        }
         g_dbus_method_invocation_return_value(inv,g_variant_new("(u)",17u));
         return;
     }else if(!strcmp(method,"CloseNotification"))g_print("closed\n");
+    else if(!strcmp(method,"FixtureClick")){
+        g_assert(g_dbus_connection_emit_signal(c,NULL,path,NOTE,"ActionInvoked",g_variant_new("(us)",17u,"default"),NULL));
+    }
     g_dbus_method_invocation_return_value(inv,NULL);
 }
 int main(void){
@@ -36,7 +43,8 @@ int main(void){
         "<property name='IsStatusNotifierHostRegistered' type='b' access='read'/></interface>"
         "<interface name='" NOTE "'><method name='Notify'><arg type='s'/><arg type='u'/><arg type='s'/>"
         "<arg type='s'/><arg type='s'/><arg type='as'/><arg type='a{sv}'/><arg type='i'/><arg type='u' direction='out'/></method>"
-        "<method name='CloseNotification'><arg type='u'/></method></interface></node>",NULL);
+        "<method name='CloseNotification'><arg type='u'/></method>"
+        "<method name='FixtureClick'/><signal name='ActionInvoked'><arg type='u'/><arg type='s'/></signal></interface></node>",NULL);
     static const GDBusInterfaceVTable table={.method_call=call,.get_property=property};
     const char *paths[]={"/StatusNotifierWatcher","/org/freedesktop/Notifications"};
     for(int i=0;i<2;i++){

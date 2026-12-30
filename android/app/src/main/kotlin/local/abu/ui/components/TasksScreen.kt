@@ -559,7 +559,7 @@ private fun SystemNotificationsCard(
         ) {
             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                 Text(
-                    text = "系统通知",
+                    text = "群聊和任务通知",
                     style = MaterialTheme.typography.titleMedium,
                     fontWeight = FontWeight.SemiBold,
                     color = colors.onSurface,
@@ -581,7 +581,7 @@ private fun SystemNotificationsCard(
         }
 
         Text(
-            text = "通过系统 WorkManager 联网定期拉取事件游标（最短约 15 分钟周期），受系统省电策略影响可能延迟；非精确闹钟，不承诺分钟级送达。通知默认不展示提示词、任务正文或账号隐私，也不调用模型。",
+            text = "通过 WorkManager 定期检查群消息及任务状态，最短周期约 15 分钟，可能受系统省电策略延迟。通知不会展示群消息或任务正文。",
             style = MaterialTheme.typography.bodySmall,
             color = colors.onSurfaceVariant,
         )

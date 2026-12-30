@@ -70,11 +70,12 @@ private fun isPrivateHistoryCommand(content: String): Boolean {
 }
 
 internal fun matchesFreshHistoryHit(message: ChatMessage, hit: ChatSearchHit, filter: ChatSearchFilter): Boolean {
-    if (message.id != hit.messageId || message.botId != filter.botId || message.sessionId != hit.sessionId ||
+    if (message.id != hit.messageId || message.botId != hit.botId.ifEmpty { filter.botId } || message.sessionId != hit.sessionId ||
         message.createdAt != hit.createdAt || message.materialName.isNotEmpty() || message.quoteId.isNotEmpty() ||
         message.reminderPlanId.isNotEmpty() || message.taskDeliveryId.isNotEmpty() || message.usesSource ||
         message.isDocumentTurn || isPrivateHistoryCommand(message.content)
     ) return false
+    if (filter.bookmarked && !message.bookmarked) return false
     val matched = when (hit.match) {
         "content" -> message.content
         "reply" -> message.reply.takeIf { message.replyStatus == "completed" } ?: return false
@@ -95,6 +96,7 @@ internal fun ChatHistorySearch(
     isCurrent: () -> Boolean,
     onUnauthorized: () -> Unit,
     onLocate: (ChatMessage) -> Unit,
+    bookmarks: Boolean = false,
     onClose: () -> Unit,
 ) {
     val scope = rememberCoroutineScope()
@@ -103,7 +105,8 @@ internal fun ChatHistorySearch(
     val fieldFocus = remember { FocusRequester() }
     var text by remember { mutableStateOf(initialQuery.take(240)) }
     var targetBot by remember { mutableStateOf(bot.id) }
-    var thisSession by remember { mutableStateOf(true) }
+    var thisSession by remember { mutableStateOf(!bookmarks) }
+    var allRoles by remember { mutableStateOf(bookmarks) }
     var from by remember { mutableStateOf("") }
     var to by remember { mutableStateOf("") }
     var expanded by remember { mutableStateOf(false) }
@@ -156,7 +159,9 @@ internal fun ChatHistorySearch(
     fun fetch(next: String? = null) {
         val request = if (next != null) filter ?: return else {
             try {
-                historySearchFilter(text, targetBot, sessionId.takeIf { thisSession }, from, to, ZoneId.systemDefault())
+                val base = if (bookmarks && text.isBlank()) ChatSearchFilter("", targetBot, sessionId.takeIf { thisSession })
+                    else historySearchFilter(text, targetBot, sessionId.takeIf { thisSession }, from, to, ZoneId.systemDefault())
+                base.copy(allRoles = allRoles, sessionId = base.sessionId.takeUnless { allRoles }, bookmarked = bookmarks)
             } catch (_: RuntimeException) {
                 error = "请输入 1 至 120 个字符，并检查日期格式与范围。"
                 return
@@ -166,7 +171,7 @@ internal fun ChatHistorySearch(
             val page = client.searchHistory(token, request, next)
             currentCoroutineContext().ensureActive()
             if (!isCurrent()) return@run
-            hits = (hits + page.hits).distinctBy { it.sessionId to it.messageId }
+            hits = (hits + page.hits).distinctBy { Triple(it.botId, it.sessionId, it.messageId) }
             cursor = page.nextCursor
             filter = request
         }
@@ -182,7 +187,7 @@ internal fun ChatHistorySearch(
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 item {
-                    SettingsPageHeader("全历史搜索", onBack = ::close)
+                    SettingsPageHeader(if (bookmarks) "消息收藏夹" else "全历史搜索", onBack = ::close)
                     OutlinedTextField(
                         text, { text = it.take(240); clear() },
                         modifier = Modifier.fillMaxWidth().focusRequester(fieldFocus),
@@ -192,12 +197,19 @@ internal fun ChatHistorySearch(
                     )
                     Box {
                         TextButton(onClick = { expanded = true }) {
-                            Text("角色 · " + (bots.firstOrNull { it.id == targetBot }?.name ?: bot.name))
+                            Text("角色 · " + if (allRoles) "所有角色" else (bots.firstOrNull { it.id == targetBot }?.name ?: bot.name))
                         }
                         DropdownMenu(expanded, onDismissRequest = { expanded = false }) {
+                            DropdownMenuItem(text = { Text("所有角色") }, onClick = {
+                                allRoles = true
+                                thisSession = false
+                                expanded = false
+                                clear()
+                            })
                             bots.forEach { choice ->
                                 DropdownMenuItem(text = { Text(choice.name) }, onClick = {
                                     expanded = false
+                                    allRoles = false
                                     targetBot = choice.id
                                     thisSession = thisSession && targetBot == bot.id
                                     clear()
@@ -205,10 +217,10 @@ internal fun ChatHistorySearch(
                             }
                         }
                     }
-                    if (targetBot == bot.id) Row(verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
+                    if (!allRoles && targetBot == bot.id) Row(verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
                         Text("仅当前会话", Modifier.weight(1f))
                         Switch(thisSession, { thisSession = it; clear() })
-                    } else Text("搜索所选角色的所有会话")
+                    } else if (!allRoles) Text("搜索所选角色的所有会话")
                     TextButton(onClick = { datesVisible = !datesVisible }) {
                         Text(if (datesVisible) "收起时间范围" else "时间范围")
                     }
@@ -219,16 +231,16 @@ internal fun ChatHistorySearch(
                             label = { Text("结束日期（不含，YYYY-MM-DD）") }, singleLine = true)
                     }
                     if (busy) OutlinedButton(onClick = ::cancel) { Text("取消请求") }
-                    else Button(onClick = { fetch() }, enabled = text.isNotBlank()) { Text("搜索") }
+                    else Button(onClick = { fetch() }, enabled = bookmarks || text.isNotBlank()) { Text(if (bookmarks) "查看收藏" else "搜索") }
                     error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
                     if (filter != null && hits.isEmpty()) Text("没有匹配的历史消息")
                 }
-                items(hits, key = { it.sessionId + "/" + it.messageId }) { hit ->
+                items(hits, key = { it.botId + "/" + it.sessionId + "/" + it.messageId }) { hit ->
                     val matchedFilter = filter
                     Column(Modifier.fillMaxWidth().clickable(enabled = !busy && matchedFilter != null) {
                         if (matchedFilter != null) run {
                             val original = try {
-                                client.getMessage(token, hit.messageId, matchedFilter.botId, hit.sessionId)
+                                client.getMessage(token, hit.messageId, hit.botId.ifEmpty { matchedFilter.botId }, hit.sessionId)
                             } catch (e: ChatException) {
                                 if (e.code == "message_not_found" || e.code == "session_not_found" || e.code == "bot_not_found") {
                                     currentCoroutineContext().ensureActive()
@@ -251,7 +263,9 @@ internal fun ChatHistorySearch(
                             }
                         }
                     }.padding(vertical = 8.dp)) {
-                        Text(sessionTitle(matchedFilter?.botId ?: targetBot, hit.sessionId), style = MaterialTheme.typography.labelLarge)
+                        val role = hit.botId.ifEmpty { matchedFilter?.botId ?: targetBot }
+                        val label = bots.firstOrNull { it.id == role }?.name ?: role
+                        Text(label + " / " + sessionTitle(role, hit.sessionId), style = MaterialTheme.typography.labelLarge)
                         Text(hit.excerpt)
                         Text((if (hit.match == "reply") "回复" else "正文") + " · " + hit.createdAt,
                             style = MaterialTheme.typography.bodySmall)

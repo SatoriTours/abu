@@ -189,6 +189,10 @@ func (s *chatStore) startCollaboration(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.scoped(w, in.BotID, in.SessionID, func(b Bot) {
+		if s.isTemporarySession(in.BotID, in.SessionID) {
+			apiError(w, 409, "long_term_memory_disabled")
+			return
+		}
 		if !s.collabAvailable(w) {
 			return
 		}
@@ -393,9 +397,9 @@ func (s *chatStore) collaborate(ctx context.Context, cancel context.CancelFunc, 
 			if bounded, ok := provider.(interface {
 				CompleteLimited(context.Context, []model.Message, int) (string, error)
 			}); ok {
-				raw, err = bounded.CompleteLimited(callCtx, messages, 2400)
+				raw, err = bounded.CompleteLimited(model.WithCall(callCtx, model.CallScope{Owner: s.meterOwner, Role: actor, Session: run.SessionID, Kind: "collaboration", Inference: roles[actor].tuning()}), messages, 2400)
 			} else {
-				raw, err = provider.Complete(callCtx, messages)
+				raw, err = provider.Complete(model.WithCall(callCtx, model.CallScope{Owner: s.meterOwner, Role: actor, Session: run.SessionID, Kind: "collaboration", Inference: roles[actor].tuning()}), messages)
 			}
 			if err == nil {
 				err = callCtx.Err()

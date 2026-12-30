@@ -27,12 +27,13 @@ const botBodyLimit = 32 * 1024
 const maxBotRevision = 1<<53 - 1
 
 type Bot struct {
-	ModelID      string `json:"modelId,omitempty"`
-	ID           string `json:"id"`
-	Name         string `json:"name"`
-	Instructions string `json:"instructions"`
-	Avatar       string `json:"avatar"`
-	Revision     int64  `json:"revision"`
+	Inference    *model.Inference `json:"inference,omitempty"`
+	ModelID      string           `json:"modelId,omitempty"`
+	ID           string           `json:"id"`
+	Name         string           `json:"name"`
+	Instructions string           `json:"instructions"`
+	Avatar       string           `json:"avatar"`
+	Revision     int64            `json:"revision"`
 }
 
 type storedBot struct {
@@ -140,6 +141,8 @@ func NewBots(path, token string) (*Bots, error) {
 		writeJSON(w, 200, map[string]any{"models": model.Options(s.provider)})
 	})
 	mux.HandleFunc("GET /api/bots", s.list)
+	mux.HandleFunc("GET /api/bots/{id}/inference", s.roleInference)
+	mux.HandleFunc("PUT /api/bots/{id}/inference", s.roleInference)
 	mux.HandleFunc("POST /api/bots", s.write)
 	mux.HandleFunc("PUT /api/bots/{id}", s.write)
 	mux.HandleFunc("DELETE /api/bots/{id}", s.delete)
@@ -170,8 +173,8 @@ func loadBots(path string) ([]storedBot, error) {
 			fields = append(fields, "creationHash")
 		}
 		var b storedBot
-		properties, ok := scopedBody(entry, fields, []string{"modelId", "birth"})
-		if !ok || properties["botId"] != nil || json.Unmarshal(entry, &b) != nil || !validBot(b.Bot) ||
+		properties, ok := scopedBody(entry, fields, []string{"modelId", "birth", "inference"})
+		if !ok || properties["botId"] != nil || json.Unmarshal(entry, &b) != nil || !validBot(b.Bot) || !b.tuning().Valid() ||
 			b.Revision < 1 || b.Revision > maxBotRevision || ids[b.ID] || (i == 0) != (b.ID == defaultBotID) ||
 			(properties["birth"] != nil && (i == 0 || !taskIDPattern.MatchString(b.Birth))) ||
 			(i != 0 && !validCreationHash(b.CreationHash)) {
@@ -254,6 +257,7 @@ func (s *Bots) list(w http.ResponseWriter, r *http.Request) {
 	result := make([]Bot, 0, len(s.records))
 	for _, b := range s.records {
 		bot := b.Bot
+		bot.Inference = nil
 		if !workflowsClient(r) {
 			bot.ModelID = ""
 		}
@@ -309,6 +313,7 @@ func (s *Bots) write(w http.ResponseWriter, r *http.Request) {
 	if !hasModel && !workflowsClient(r) {
 		b.ModelID = ""
 	}
+	b.Inference = nil
 	writeJSON(w, status, b)
 }
 
@@ -530,6 +535,7 @@ func (s *Bots) save(b Bot, creating bool) (Bot, int, string) {
 			return Bot{}, 409, "revision_conflict"
 		}
 		b.Revision++
+		b.Inference = next[i].Inference
 		next[i].Bot = b
 	}
 	if err := saveJSONSnapshot(s.path, ".bots-*", next); err != nil {

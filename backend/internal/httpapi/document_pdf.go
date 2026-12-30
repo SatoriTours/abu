@@ -54,6 +54,10 @@ func pdfRuntimeConfig() wazero.RuntimeConfig {
 }
 
 func extractPDFTextPages(parent context.Context, raw []byte) ([]string, error) {
+	return extractPDFPages(parent, raw, "", nil)
+}
+
+func extractPDFPages(parent context.Context, raw []byte, language string, scans map[int]bool) ([]string, error) {
 	if !bytes.HasPrefix(raw, []byte("%PDF-")) || !bytes.HasSuffix(bytes.TrimRight(raw, "\x00\t\n\f\r "), []byte("%%EOF")) {
 		return nil, invalidDocument
 	}
@@ -66,10 +70,14 @@ func extractPDFTextPages(parent context.Context, raw []byte) ([]string, error) {
 	default:
 		return nil, documentBusy
 	}
-	ctx, cancel := context.WithTimeout(parent, pdfExtractionDeadline)
+	deadline := pdfExtractionDeadline
+	if language != "" {
+		deadline = 45 * time.Second
+	}
+	ctx, cancel := context.WithTimeout(parent, deadline)
 	defer cancel()
 
-	pages, err := readPDFPages(ctx, raw)
+	pages, err := readPDFPages(ctx, raw, language, scans)
 	if err == nil {
 		err = verifyPDFPageCount(ctx, raw, len(pages))
 	}
@@ -90,7 +98,7 @@ func extractPDFTextPages(parent context.Context, raw []byte) ([]string, error) {
 	return pages, nil
 }
 
-func readPDFPages(ctx context.Context, raw []byte) ([]string, error) {
+func readPDFPages(ctx context.Context, raw []byte, language string, scans map[int]bool) ([]string, error) {
 	pool, err := webassembly.Init(webassembly.Config{
 		Context: ctx, MaxTotal: 1, FSConfig: wazero.NewFSConfig(),
 		Stdout: io.Discard, Stderr: io.Discard,
@@ -140,8 +148,20 @@ func readPDFPages(ctx context.Context, raw []byte) ([]string, error) {
 	remaining := maxDocumentText
 	for page := range count.PageCount {
 		text, err := readPDFPage(worker, doc, page, remaining)
+		if errors.Is(err, pdfNoText) && language != "" {
+			if len(scans) >= 12 {
+				return nil, pdfOCRLimit
+			}
+			text, err = recognizePDFPage(ctx, worker, doc, page, language)
+			if err == nil {
+				scans[page+1] = true
+			}
+		}
 		if err != nil {
 			return nil, err
+		}
+		if len(text) > remaining {
+			return nil, documentLimit
 		}
 		remaining -= len(text)
 		pages = append(pages, text)

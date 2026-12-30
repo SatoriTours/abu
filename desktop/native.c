@@ -4,7 +4,8 @@
 #include <stdlib.h>
 #include <string.h>
 
-enum { RESIZE=1, NEW_CHAT, FIND_CHAT, FIND_TEXT, BACK, SUBMIT, FILE_READY, BAD_FILE, FOCUSED, TAP, WATCH, NEW_WINDOW, SETTINGS, EDIT_ESCAPE, CHAT_SYNC, DOCUMENT_FILE };
+enum { RESIZE=1, NEW_CHAT, FIND_CHAT, FIND_TEXT, BACK, SUBMIT, FILE_READY, BAD_FILE, FOCUSED, TAP, WATCH, NEW_WINDOW, SETTINGS, EDIT_ESCAPE, CHAT_SYNC, DOCUMENT_FILE, GROUP_NOTICE };
+static int groupNotice;
 static int command, width, height, composer;
 static char *selected;
 static size_t size;
@@ -59,28 +60,32 @@ int abuChatForeground(void){
 }
 /* The quote action lives inside the timeline, not its nested rich-text
    scrollers. Use the actual mapped viewport, including after a reply grows. */
-static GtkWidget *chatScroll(GtkWidget *w){
-    if(GTK_IS_BUTTON(w) && gtk_widget_get_mapped(w)){
+static GtkWidget *chatScroll(GtkWidget *w,int group){
+    if(group && GTK_IS_SCROLLED_WINDOW(w) && gtk_widget_get_mapped(w) &&
+       g_object_get_data(G_OBJECT(w),"leaf-scroll-keys"))return w;
+    if(!group && GTK_IS_BUTTON(w) && gtk_widget_get_mapped(w)){
         GtkWidget *box=gtk_button_get_child(GTK_BUTTON(w));
         GtkWidget *label=box?gtk_widget_get_last_child(box):NULL;
         if(GTK_IS_LABEL(label) && !strcmp(gtk_label_get_text(GTK_LABEL(label)),"引用"))
             return gtk_widget_get_ancestor(w,GTK_TYPE_SCROLLED_WINDOW);
     }
     for(GtkWidget *c=gtk_widget_get_first_child(w);c;c=gtk_widget_get_next_sibling(c)){
-        GtkWidget *s=chatScroll(c);
+        GtkWidget *s=chatScroll(c,group);
         if(s)return s;
     }
     return NULL;
 }
-int abuChatTail(void){
+static int viewportTail(int group){
     if(!root || !gtk_window_is_active(GTK_WINDOW(root)) ||
        g_object_get_data(G_OBJECT(root),"leaf-active-modal"))return 0;
-    GtkWidget *s=chatScroll(root);
+    GtkWidget *s=chatScroll(root,group);
     if(!s)return 0;
     GtkAdjustment *a=gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(s));
     double page=gtk_adjustment_get_page_size(a);
     return page>0 && gtk_adjustment_get_value(a)+page+1>=gtk_adjustment_get_upper(a);
 }
+int abuChatTail(void){return viewportTail(0);}
+int abuGroupTail(void){return viewportTail(1);}
 void abuLeaveConfirmation(void){
     /* Unparenting a focused confirmation button makes GTK move focus into
        the new history viewport. Leaf then protects it as a reading anchor. */
@@ -230,9 +235,9 @@ static void documentResponse(GtkNativeDialog *dialog,int answer,gpointer unused)
 int abuChooseDocument(uint64_t serial,int save){
     if(!root)return 0;
     GtkFileChooserNative *d=gtk_file_chooser_native_new(
-        save?"选择会话导出位置":"选择要导入的本地文档",GTK_WINDOW(root),
-        save?GTK_FILE_CHOOSER_ACTION_SAVE:GTK_FILE_CHOOSER_ACTION_OPEN,"核对文件","取消");
-    if(save)gtk_file_chooser_set_current_name(GTK_FILE_CHOOSER(d),"abu-chat.jsonl");
+        save==3?"选择群附件保存位置":save==1?"选择会话导出位置":save==2?"选择群附件":"选择要导入的本地文档",GTK_WINDOW(root),
+        (save==1||save==3)?GTK_FILE_CHOOSER_ACTION_SAVE:GTK_FILE_CHOOSER_ACTION_OPEN,"核对文件","取消");
+    if(save==1)gtk_file_chooser_set_current_name(GTK_FILE_CHOOSER(d),"abu-chat.jsonl");
     uint64_t *saved=g_new(uint64_t,1);
     *saved=serial;
     g_object_set_data_full(G_OBJECT(d),"abu-document-serial",saved,g_free);
@@ -494,7 +499,8 @@ static BOOL CALLBACK chatScroll(HWND view,LPARAM result){
     wchar_t cls[32],label[16];
     if(!(GetWindowLongPtrW(view,GWL_STYLE)&WS_TABSTOP) ||
        !GetClassNameW(view,cls,32) || _wcsicmp(cls,L"Static") ||
-       !GetWindowTextW(view,label,16) || wcscmp(label,L"\u804a\u5929\u8bb0\u5f55"))return TRUE;
+       !GetWindowTextW(view,label,16) ||
+       (wcscmp(label,L"\u804a\u5929\u8bb0\u5f55") && wcscmp(label,L"\u7fa4\u804a\u8bb0\u5f55")))return TRUE;
     HWND body=GetWindow(view,GW_CHILD);
     RECT viewport,content;
     if(!body || GetWindow(body,GW_HWNDNEXT) || !GetWindow(body,GW_CHILD) ||
@@ -515,6 +521,7 @@ int abuChatTail(void){
         EnumChildWindows(root,chatScroll,(LPARAM)&seen);
     return seen;
 }
+int abuGroupTail(void){return abuChatTail();}
 #define ABU_FIND_FOCUS (WM_APP+452)
 static COLORREF paper;
 void abuPaper(uint32_t rgb){paper=RGB(rgb>>16,rgb>>8,rgb);}
@@ -604,17 +611,18 @@ void abuChoose(void){
 int abuChooseDocument(uint64_t serial,int save){
     if(!root)return 0;
     wchar_t name[8192]={0};OPENFILENAMEW of={0};
-    if(save){wcscpy(name,L"abu-chat.jsonl");of.lpstrDefExt=L"jsonl";of.lpstrTitle=L"选择会话导出位置";}
+    if(save==1){wcscpy(name,L"abu-chat.jsonl");of.lpstrDefExt=L"jsonl";of.lpstrTitle=L"选择会话导出位置";}
     of.lStructSize=sizeof of;of.hwndOwner=root;of.lpstrFile=name;of.nMaxFile=8192;
     of.lpstrFilter=L"Abu documents\0*.txt;*.md;*.markdown;*.csv;*.docx;*.pdf\0\0";
     of.Flags=OFN_FILEMUSTEXIST|OFN_PATHMUSTEXIST|OFN_NOCHANGEDIR|OFN_EXPLORER|OFN_DONTADDTORECENT|OFN_NODEREFERENCELINKS;
-    if(save){
+    if(save==2)of.lpstrFilter=L"Abu attachments\0*.txt;*.md;*.markdown;*.csv;*.docx;*.pdf;*.png;*.jpg;*.jpeg\0\0";
+    if(save==1||save==3){
         of.Flags&=~OFN_FILEMUSTEXIST;
-        of.lpstrFilter=L"JSON Lines\0*.jsonl\0\0";
+        of.lpstrFilter=save==1?L"JSON Lines\0*.jsonl\0\0":L"All files\0*.*\0\0";
     }
     char bytes[32768];
     const char *path=NULL;
-    if(save?GetSaveFileNameW(&of):GetOpenFileNameW(&of)){
+    if((save==1||save==3)?GetSaveFileNameW(&of):GetOpenFileNameW(&of)){
         int n=WideCharToMultiByte(CP_UTF8,WC_ERR_INVALID_CHARS,name,-1,bytes,sizeof bytes,NULL,NULL);
         path=n>1?bytes:" ";
     }else if(CommDlgExtendedError())path=" ";

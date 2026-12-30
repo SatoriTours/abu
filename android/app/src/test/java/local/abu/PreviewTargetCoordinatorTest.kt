@@ -64,6 +64,25 @@ class PreviewTargetCoordinatorTest {
         }
     }
 
+    @Test fun returnedToSameModelStillRequiresFreshMaterialPreview() = runTest {
+        http().use { engine ->
+            val chat = ChatClient(engine) { "https://home.example.com" }
+            val port = Port(chat, "fixture-token")
+            val target = "abu" to "work"
+            val info = ChatSessionInfo("work", "abu", "工作", "", "", "selected", "fast", routingRevision = "first")
+            port.infos[target] = info
+            val coordinator = coordinator(engine, chat, port)
+            val generation = coordinator.begin("abu", "work")
+            val before = assertIs<PreviewPrepareResult.Ready>(coordinator.prepare(generation)).frozen
+            port.infos[target] = info.copy(routingRevision = "later")
+            val result = coordinator.confirmAndSend(
+                generation, "m1", "待发送", before.modelId, before.destinationId, null, before.routingRevision,
+            )
+            assertIs<PreviewSendResult.Failed>(result)
+            assertFalse(requests.any { it.startsWith("POST ") })
+        }
+    }
+
     private fun http(): HttpClient = HttpClient(MockEngine { request ->
         val body = (request.body as? io.ktor.http.content.TextContent)?.text.orEmpty()
         requests += request.method.value + " " + request.url.encodedPath + "|" + body

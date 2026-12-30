@@ -65,6 +65,10 @@ func newSpaceWithBrowser(dir, token string, provider model.Completer, plans *pla
 		return nil, err
 	}
 	chat.(*chatHandler).store.browser = browser
+	if plans != nil {
+		chat.(*chatHandler).store.meterOwner = plans.meterOwner
+		browser.meterOwner = plans.meterOwner
+	}
 	var opened bool
 	defer func() {
 		if !opened {

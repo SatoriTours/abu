@@ -138,7 +138,7 @@ func (h *Household) privateHandler() http.Handler {
 			return
 		}
 		if h.devToken != "" && subtle.ConstantTimeCompare([]byte(token), []byte(h.devToken)) == 1 {
-			if strings.HasPrefix(r.URL.Path, "/api/gmail/") || isPlanPath(r.URL.Path) || r.URL.Path == "/api/task-events" || r.URL.Path == modelConfigPath || groupPath(r.URL.Path) {
+			if strings.HasPrefix(r.URL.Path, "/api/gmail/") || isPlanPath(r.URL.Path) || r.URL.Path == "/api/task-events" || strings.HasPrefix(r.URL.Path, "/api/admin/") || r.URL.Path == usagePath || groupPath(r.URL.Path) {
 				apiError(w, 401, "unauthorized")
 				return
 			}
@@ -149,8 +149,38 @@ func (h *Household) privateHandler() http.Handler {
 			h.legacy.ServeHTTP(w, r)
 			return
 		}
-		if r.URL.Path == modelConfigPath {
+		switch r.URL.Path {
+		case modelConfigPath:
 			h.serveModelConfig(w, r, token)
+			return
+		case modelConfigPath + "/probe":
+			h.probeModel(w, r, token)
+			return
+		case financePath:
+			h.modelFinance(w, r, token)
+			return
+		case financePath + "/usage", usagePath:
+			if r.Method != http.MethodGet {
+				apiError(w, 405, "method_not_allowed")
+				return
+			}
+			var owner string
+			if r.URL.Path == usagePath {
+				name, birth := h.accounts.AuthenticatedAccount(token)
+				if name == "" {
+					apiError(w, 401, "unauthorized")
+					return
+				}
+				owner = meterOwner(name, birth)
+			} else if status := h.modelAdminStatus(token); status != http.StatusOK {
+				writeModelAdminError(w, status)
+				return
+			}
+			if h.modelSettings == nil || h.modelSettings.meter == nil {
+				apiError(w, 404, "model_usage_unavailable")
+				return
+			}
+			h.modelSettings.meter.report(w, r, owner)
 			return
 		}
 		username, ok := h.accounts.Authenticate(token)
@@ -177,13 +207,16 @@ func (h *Household) privateHandler() http.Handler {
 			return
 		}
 		switch r.URL.Path {
-		case "/api/chat/replies", "/api/chat/replies/stream", "/api/chat/summary", "/api/chat/sync", "/api/chat/read":
+		case "/api/chat/replies", "/api/chat/replies/stream", replyFallbackPath, "/api/chat/summary", "/api/chat/sync", "/api/chat/read", "/api/chat/model-comparison":
 			login, ok := h.accounts.SessionContext(token, username)
 			if !ok {
 				apiError(w, 401, "unauthorized")
 				return
 			}
 			r = r.WithContext(context.WithValue(r.Context(), replyLoginKey{}, login))
+		}
+		if r.URL.Path == "/api/chat/forward" {
+			r = groupForwardContext(r, h.groups)
 		}
 		served, err := h.serveMember(username, w, r, false)
 		if err != nil {
@@ -348,7 +381,8 @@ func (h *Household) serveMember(name string, w http.ResponseWriter, r *http.Requ
 func (h *Household) openMemberLocked(name string, foreground bool) *spaceEntry {
 	entry := &spaceEntry{drained: make(chan struct{})}
 	entry.ctx, entry.cancel = context.WithCancel(context.Background())
-	runtime := &planRuntime{now: h.now, active: func() bool { return h.accounts.ActiveAccount(name) }}
+	_, birth := h.accounts.AccountBirth(name)
+	runtime := &planRuntime{meterOwner: meterOwner(name, birth), now: h.now, active: func() bool { return h.accounts.ActiveAccount(name) }}
 	runtime.foreground.Store(foreground)
 	dir := filepath.Join(h.dir, "household", name)
 	if info, e := os.Lstat(dir); e == nil && !info.IsDir() || e != nil && !os.IsNotExist(e) {
@@ -450,7 +484,11 @@ func (h *Household) Shutdown(ctx context.Context) error {
 	for _, name := range names {
 		errs = append(errs, h.stopSpace(ctx, name))
 	}
-	return errors.Join(errs...)
+	err := errors.Join(errs...)
+	if err == nil && h.modelSettings != nil && h.modelSettings.meter != nil && h.legacy == nil {
+		return h.modelSettings.meter.db.Close()
+	}
+	return err
 }
 
 // bearerToken extracts the credential of an Authorization header. Anything that is not a bearer

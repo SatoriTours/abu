@@ -84,7 +84,7 @@ static int completed(IUnknown *operation){
     IUnknown_Release((IUnknown*)info);
     return state==1;
 }
-static int renderPage(IStream *source,IStream *out,UINT32 number){
+static int renderPage(IStream *source,IStream *out,UINT32 number,UINT32 *count){
     const WCHAR name[]=L"Windows.Data.Pdf.PdfDocument", optionName[]=L"Windows.Data.Pdf.PdfPageRenderOptions";
     HSTRING docName=NULL,optsName=NULL;
     PdfStatics *factory=NULL;
@@ -100,7 +100,6 @@ static int renderPage(IStream *source,IStream *out,UINT32 number){
     StreamFactory wrap=(StreamFactory)GetProcAddress(shcore,"CreateRandomAccessStreamOverStream");
     if(!wrap){FreeLibrary(shcore);return 9;}
     int error=10;
-    UINT32 count=0;
     PageSize size={0};
     #define TRY(expr) do {HRESULT hr=(expr);if(FAILED(hr)){PDF_TRACE(hr);goto end;}error++;} while(0)
     TRY(WindowsCreateString(name,ARRAYSIZE(name)-1,&docName));
@@ -112,8 +111,8 @@ static int renderPage(IStream *source,IStream *out,UINT32 number){
     TRY(factory->v->load(factory,input,&load));
     if(!load || !completed((IUnknown*)load))goto end;
     TRY(load->v->results(load,&document));
-    TRY(document->v->count(document,&count));
-    if(number<1 || number>count)goto end;
+    TRY(document->v->count(document,count));
+    if(number<1 || number>*count)goto end;
     TRY(document->v->getPage(document,number-1,&page));
     TRY(page->v->size(page,&size));
     if(!(size.width>0 && size.width<=1000000 && size.height>0 && size.height<=1000000))goto end;

@@ -17,6 +17,7 @@ import (
 // Scheduling is enabled only inside an authenticated household space. Cold startup may
 // dispatch explicitly submitted text tasks, never unrelated generated-app jobs.
 type planRuntime struct {
+	meterOwner string
 	now        func() time.Time
 	active     func() bool
 	foreground atomic.Bool

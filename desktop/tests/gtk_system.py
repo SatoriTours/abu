@@ -17,7 +17,10 @@ checks = 0
 class Api(fixture.Api):
     def handle_api(self):
         global checks
-        if urlsplit(self.path).path == "/api/tasks":
+        path = urlsplit(self.path).path
+        if path == "/api/groups":
+            return self.reply({}, 404)
+        if path == "/api/tasks":
             assert self.headers["Authorization"] == "Bearer fixture-family"
             checks += 1
             print("task check",checks,flush=True)
@@ -105,7 +108,7 @@ with tempfile.TemporaryDirectory(prefix="abu-gtk-system-") as directory, Threadi
         print("absent tray preserved window; alerts initially off OK",flush=True)
         bus=sp.Popen([sys.argv[2]],stdout=sp.PIPE,text=True)
         time.sleep(.5)
-        tap("开启任务通知")
+        tap("开启系统通知")
         wait(lambda:checks==1)
         tap("隐藏到托盘")
         wait(lambda:not windows())
@@ -121,7 +124,7 @@ with tempfile.TemporaryDirectory(prefix="abu-gtk-system-") as directory, Threadi
                 "--method","org.kde.StatusNotifierItem.Activate","1","1"],check=True,timeout=4)
         wait(lambda:main in windows())
         xd("windowfocus",main)
-        tap("关闭任务通知")
+        tap("关闭系统通知")
         time.sleep(.6)
         menu("Event","2","clicked","<0>","0")
         wait(lambda:not windows())

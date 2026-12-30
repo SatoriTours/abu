@@ -33,10 +33,11 @@ type documentCitation struct {
 	Scope      string `json:"scope"`
 	Segment    int    `json:"segment"`
 	Page       int    `json:"page,omitempty"`
+	OCR        bool   `json:"ocr,omitempty"`
 }
 
 func (d documentInfo) cite(p documentPart) documentCitation {
-	return documentCitation{d.ID, d.Name, d.Scope, p.Segment, p.Page}
+	return documentCitation{d.ID, d.Name, d.Scope, p.Segment, p.Page, p.OCR}
 }
 
 type documentHit struct {
@@ -45,11 +46,16 @@ type documentHit struct {
 }
 
 func (s *chatStore) searchDocuments(w http.ResponseWriter, r *http.Request) {
-	scope, q, ok := documentQuery(w, r, "q", "documentId")
+	scope, q, ok := documentQuery(w, r, "q", "documentId", "mode", "folder")
 	if !ok {
 		return
 	}
 	query, id := q.Get("q"), q.Get("documentId")
+	byQuestion := q.Get("mode") == "question"
+	if q.Get("mode") != "" && !byQuestion {
+		apiError(w, 400, "invalid_document_search")
+		return
+	}
 	if !boundedText(query, 120) || !documentTextValid(query) || id != "" && !documentIDValid(id) {
 		apiError(w, 400, "invalid_document_search")
 		return
@@ -66,6 +72,10 @@ func (s *chatStore) searchDocuments(w http.ResponseWriter, r *http.Request) {
 		where += " AND id=?"
 		args = append(args, id)
 	}
+	if folder := q.Get("folder"); folder != "" {
+		where += " AND json_extract(data,'$.folderId')=?"
+		args = append(args, folder)
+	}
 	validScope := false
 	s.withDocumentScope(w, scope, func() { validScope = true })
 	if !validScope {
@@ -81,28 +91,61 @@ func (s *chatStore) searchDocuments(w http.ResponseWriter, r *http.Request) {
 	}
 	hits := make([]documentHit, 0, maxDocumentSearchHits+1)
 	match := strings.ToLower(strings.TrimSpace(query))
+	terms := documentQuestionTerms(query)
+	sink := chatCandidateSink{table: &terms, seen: make([]uint32, terms.count)}
+	more := false
+scan:
 	for _, d := range documents {
-		for _, p := range d.Parts {
+		parts := d.Parts
+		if byQuestion {
+			parts = documentAskParts(parts, query)
+		}
+		for _, p := range parts {
 			if r.Context().Err() != nil {
 				return
 			}
 			text := strings.ToLower(p.Text)
 			pos := strings.Index(text, match)
-			if pos < 0 {
+			if pos < 0 && !byQuestion {
 				continue
 			}
 			if len(hits) == maxDocumentSearchHits {
-				writeJSON(w, 200, map[string]any{"hits": hits, "more": true})
-				return
+				more = true
+				break scan
 			}
 			runes := []rune(p.Text)
-			at := utf8.RuneCountInString(text[:pos])
+			at := 0
+			if pos >= 0 {
+				at = utf8.RuneCountInString(text[:pos])
+			} else {
+				at = sink.match(p.Text).at
+			}
 			start := max(0, at-60)
 			end := min(len(runes), start+220)
 			hits = append(hits, documentHit{d.cite(p), string(runes[start:end])})
 		}
 	}
-	writeJSON(w, 200, map[string]any{"hits": hits, "more": false})
+	s.withDocumentScope(w, scope, func() {
+		if r.Context().Err() != nil {
+			return
+		}
+		live := make(map[string]bool)
+		checked := make(map[string]bool)
+		for _, hit := range hits {
+			if checked[hit.DocumentID] {
+				continue
+			}
+			checked[hit.DocumentID] = true
+			doc, err := s.document(scope, hit.DocumentID, false)
+			if err != nil && !errors.Is(err, sql.ErrNoRows) {
+				documentNotFound(w, err)
+				return
+			}
+			live[hit.DocumentID] = err == nil && (q.Get("folder") == "" || q.Get("folder") == doc.FolderID)
+		}
+		hits = slices.DeleteFunc(hits, func(hit documentHit) bool { return !live[hit.DocumentID] })
+		writeJSON(w, 200, map[string]any{"hits": hits, "more": more})
+	})
 }
 
 type documentSelection struct {
@@ -160,7 +203,7 @@ func (s *chatStore) selectableDocument(scope documentScope, id string, withParts
 
 var documentStopWords = []string{"a", "an", "and", "are", "about", "can", "could", "do", "does", "for", "from", "how", "i", "in", "is", "it", "me", "of", "on", "or", "please", "that", "the", "this", "to", "was", "were", "what", "when", "where", "which", "who", "with", "would", "you"}
 
-func documentAskParts(parts []documentPart, question string) []documentPart {
+func documentQuestionTerms(question string) chatTermTable {
 	table := newChatTermTable(question)
 	for _, term := range documentStopWords {
 		delete(table.terms, term)
@@ -173,6 +216,11 @@ func documentAskParts(parts []documentPart, question string) []documentPart {
 			}
 		}
 	}
+	return table
+}
+
+func documentAskParts(parts []documentPart, question string) []documentPart {
+	table := documentQuestionTerms(question)
 	if len(table.terms) == 0 {
 		return nil
 	}
@@ -281,6 +329,9 @@ func documentPrompt(groups []documentPreview, mode, question string) ([]model.Me
 			header := fmt.Sprintf("\n资料 %d：%s，第 %d 段", i+1, group.Document.Name, part.Segment)
 			if part.Page != 0 {
 				header += fmt.Sprintf("（第 %d 页）", part.Page)
+			}
+			if part.OCR {
+				header += "（本地 OCR）"
 			}
 			header += "\n"
 			n := utf8.RuneCountInString(header) + utf8.RuneCountInString(part.Text)

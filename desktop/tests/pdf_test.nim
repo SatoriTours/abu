@@ -24,7 +24,12 @@ suite "bounded local PDF":
       check checks==2
   test "only the selected landscape page; no text or path":
     if pdfAvailable():
-      let a=readMaterial(sample,2)
+      var pages=0
+      let a=readMaterial(sample,2,pageCount=addr pages)
+      when defined(windows):
+        check pages==2
+      else:
+        check pages==(if fileExists("/usr/bin/pdfinfo"):2 else:0)
       let (w,h)=dimensions(a.data,a.mime)
       check w>h and w<=1440 and a.name.startsWith("第2页.")
       check "%PDF" notin a.data and "SECRET" notin a.data

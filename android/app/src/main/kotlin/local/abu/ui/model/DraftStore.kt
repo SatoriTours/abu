@@ -1,6 +1,7 @@
 package local.abu.ui.model
 
 import android.content.Context
+import android.content.SharedPreferences
 import local.abu.data.DEFAULT_SESSION_ID
 
 internal data class ChatDraft(val text: String = "", val revision: String = "")
@@ -60,8 +61,12 @@ internal class InMemoryDraftStorage : DraftStorage {
     }
 }
 
-internal class SharedPrefsDraftStorage(context: Context) : DraftStorage {
+internal class SharedPrefsDraftStorage(context: Context, private val durable: Boolean = false) : DraftStorage {
     private val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+
+    private fun write(editor: SharedPreferences.Editor) {
+        if (durable) check(editor.commit()) else editor.apply()
+    }
 
     override fun load(botId: String, sessionId: String): ChatDraft {
         val key = keyOf(botId, sessionId)
@@ -71,7 +76,7 @@ internal class SharedPrefsDraftStorage(context: Context) : DraftStorage {
     override fun save(botId: String, sessionId: String, draft: ChatDraft) {
         val key = keyOf(botId, sessionId)
         if (draft.text.isEmpty()) removeSession(botId, sessionId)
-        else prefs.edit().putString(key, draft.text).putString("$key:revision", draft.revision).apply()
+        else write(prefs.edit().putString(key, draft.text).putString("$key:revision", draft.revision))
     }
 
     override fun clearConfirmed(botId: String, sessionId: String, revision: String) {
@@ -84,20 +89,20 @@ internal class SharedPrefsDraftStorage(context: Context) : DraftStorage {
 
     override fun removeSession(botId: String, sessionId: String) {
         val key = keyOf(botId, sessionId)
-        prefs.edit().remove(key).remove("$key:revision").apply()
+        write(prefs.edit().remove(key).remove("$key:revision"))
     }
 
     override fun removeBot(botId: String) {
         val prefix = "$botId:"
         val editor = prefs.edit()
         prefs.all.keys.filter { it.startsWith(prefix) }.forEach(editor::remove)
-        editor.apply()
+        write(editor)
     }
 
     override fun clearScope(prefix: String) {
         val editor = prefs.edit()
         prefs.all.keys.filter { it.startsWith(prefix) }.forEach(editor::remove)
-        editor.apply()
+        write(editor)
     }
 
     override fun migrateScope(from: String, to: String) {
@@ -106,7 +111,7 @@ internal class SharedPrefsDraftStorage(context: Context) : DraftStorage {
             (prefs.all[key] as? String)?.let { value -> editor.putString(to + key.removePrefix(from), value) }
             editor.remove(key)
         }
-        editor.apply()
+        write(editor)
     }
 
     override fun clearAll() {

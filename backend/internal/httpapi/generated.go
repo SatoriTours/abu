@@ -386,7 +386,7 @@ func (g *Generated) runNext(parent context.Context, provider model.Completer, ti
 	if j.Kind == "draft" {
 		timeout = draftTimeout
 	}
-	ctx, cancel := context.WithTimeout(parent, timeout)
+	ctx, cancel := context.WithTimeout(model.WithCall(parent, model.CallScope{Role: j.BotID, Kind: "generated_" + j.Kind}), timeout)
 	g.activeID, g.cancel = j.ID, cancel
 	g.mu.Unlock()
 	defer cancel()

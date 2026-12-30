@@ -7,7 +7,7 @@ export services
 proc viewFor*(op:Operation):Operation =
   case op
   of roleWrite,roleDelete: roleRead
-  of memoryAdd,memoryEdit,memoryDelete,autoRead,autoSet: memoryList
+  of memoryAdd,memoryEdit,memoryDelete,memoryMerge,memorySource,autoRead,autoSet: memoryList
   of teamSet,teamStart,teamCancel: teamRead
   of taskAdd,taskCancel: taskRead
   of planPause,planAdd: planRead
@@ -36,6 +36,9 @@ proc backDesk*(m:var Model) =
 
 proc perform*(m:var Model,op:Operation,id="",body:JsonNode=nil,cursor="",receiptRetry=false,receiptCheck=false,planOrigin="") =
   if m.phase!=idle or not m.bound or m.checkFrom!=idle: return
+  if m.sessionChoice.temporary and op in {memoryList,memoryAdd,memoryEdit,memoryDelete,memoryMerge,memorySource,autoRead,autoSet,teamRead,teamStart,teamSet}:
+    m.note="临时聊天禁用长期记忆和角色交接"
+    return
   if m.panel notin {servicesPanel,serviceMenu}: m.newDesk()
   let journal=op==taskAdd and body.opt("sessionId")!=""
   if journal:
@@ -224,8 +227,12 @@ proc serviceResult*(m:var Model,u:Update) =
         if row.id==m.desk.source:
           m.desk.form=memoryForm
           m.desk.text=row.content
+          m.desk.memoryOrigin=row.id
       m.desk.source=""
-  of memoryAdd,memoryEdit,memoryDelete,autoSet: m.perform(memoryList)
+  of memorySource:
+    m.desk.record=doc
+    m.desk.form=memorySourceForm
+  of memoryAdd,memoryEdit,memoryDelete,memoryMerge,autoSet: m.perform(memoryList)
   of teamRead,teamSet:
     if op==teamRead:m.catalogItems=u.list
     m.desk.data=doc
@@ -414,7 +421,8 @@ proc focusRefresh*(m:var Model) =
     m.refreshTool()
 
 proc fromMessage*(m:var Model,op:Operation,msg:Message) =
-  if m.phase!=idle or m.navigationLocked or msg.documentId != "":return
+  if m.phase!=idle or m.navigationLocked or msg.documentId != "" or m.sessionChoice.temporary or
+      op==memoryList and (msg.usesSource or msg.quote!="" or msg.material!="" or msg.forwarded):return
   m.newDesk()
   m.desk.source=msg.id
   m.perform(op)

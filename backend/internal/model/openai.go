@@ -134,6 +134,8 @@ type Config struct {
 }
 
 type OpenAI struct {
+	meter        Meter
+	modelID      string
 	previewEpoch string
 	providerID   string
 	catalog      []CatalogEntry
@@ -247,16 +249,22 @@ func (c *OpenAI) CompleteLimited(ctx context.Context, messages []Message, maxTok
 	}
 	return c.complete(ctx, messages, maxTokens)
 }
-func (c *OpenAI) complete(ctx context.Context, messages []Message, maxTokens int) (string, error) {
+func (c *OpenAI) complete(ctx context.Context, messages []Message, maxTokens int) (text string, err error) {
 	if err := validateMessages(messages); err != nil {
 		return "", err
 	}
+	policy, tuning, finished, err := c.begin(ctx, messages)
+	if err != nil {
+		return "", err
+	}
+	var usage Usage
+	defer func() { finished(usage, err) }()
 	payload, err := json.Marshal(struct {
-		Model     string    `json:"model"`
-		Messages  []Message `json:"messages"`
-		Stream    bool      `json:"stream"`
-		MaxTokens int       `json:"max_tokens,omitempty"`
-	}{c.model, messages, false, maxTokens})
+		Model    string    `json:"model"`
+		Messages []Message `json:"messages"`
+		Stream   bool      `json:"stream"`
+		completionControls
+	}{c.model, messages, false, controls(policy, tuning, maxTokens)})
 	if err != nil {
 		return "", errors.New("could not encode model request")
 	}
@@ -301,6 +309,7 @@ func (c *OpenAI) complete(ctx context.Context, messages []Message, maxTokens int
 		return "", &callError{FailureInvalidResponse, 0, "invalid model response encoding"}
 	}
 	var result struct {
+		usageFrame
 		Choices []struct {
 			Message struct {
 				Role      string            `json:"role"`
@@ -310,7 +319,11 @@ func (c *OpenAI) complete(ctx context.Context, messages []Message, maxTokens int
 			FinishReason string `json:"finish_reason"`
 		} `json:"choices"`
 	}
-	if json.Unmarshal(body, &result) != nil || len(result.Choices) != 1 {
+	if json.Unmarshal(body, &result) != nil {
+		return "", &callError{FailureInvalidResponse, 0, "invalid model response"}
+	}
+	result.appendUsage(&usage)
+	if len(result.Choices) != 1 {
 		return "", &callError{FailureInvalidResponse, 0, "invalid model response"}
 	}
 	choice := result.Choices[0]
@@ -363,10 +376,12 @@ func (c *OpenAI) CompleteStreamBounded(ctx context.Context, messages []Message, 
 // streamRequest is one streamed Chat Completions body. The optional disabled thinking block is
 // only set for the measured draft combination, so every other caller sends the original shape.
 type streamRequest struct {
-	Model    string    `json:"model"`
-	Messages []Message `json:"messages"`
-	Stream   bool      `json:"stream"`
-	Thinking *struct {
+	completionControls
+	StreamOptions map[string]bool `json:"stream_options,omitempty"`
+	Model         string          `json:"model"`
+	Messages      []Message       `json:"messages"`
+	Stream        bool            `json:"stream"`
+	Thinking      *struct {
 		Type string `json:"type"`
 	} `json:"thinking,omitempty"`
 }
@@ -375,7 +390,17 @@ func (c *OpenAI) stream(ctx context.Context, messages []Message, overLimit func(
 	if err := validateMessages(messages); err != nil {
 		return "", err
 	}
-	body := streamRequest{Model: c.model, Messages: messages, Stream: true}
+	policy, tuning, finished, err := c.begin(ctx, messages)
+	if err != nil {
+		return "", err
+	}
+	var usage Usage
+	defer func() { finished(usage, err) }()
+	body := streamRequest{Model: c.model, Messages: messages, Stream: true,
+		completionControls: controls(policy, tuning, 0)}
+	if policy.StreamUsage {
+		body.StreamOptions = map[string]bool{"include_usage": true}
+	}
 	if disabledThinking {
 		body.Thinking = &struct {
 			Type string `json:"type"`
@@ -445,6 +470,10 @@ func (c *OpenAI) stream(ctx context.Context, messages []Message, overLimit func(
 		// bytes with U+FFFD, which would let a corrupt stream pass as valid text.
 		if !utf8.ValidString(raw) {
 			return false, &callError{FailureInvalidResponse, 0, "invalid model stream encoding"}
+		}
+		var frame usageFrame
+		if json.Unmarshal([]byte(raw), &frame) == nil {
+			frame.appendUsage(&usage)
 		}
 		reason, appended, err := consumeChunk(raw)
 		if err != nil {

@@ -2,7 +2,7 @@
 
 文档接口使用既有账号登录和 `/api/chat/` 路由。导入、清单、阅读、检索、加入个人库、删除和使用预览均**不调用模型**。只有用户确认了文档清单、问题/总结/比较指令、入选原文和目标模型，且客户端携带预览回执创建并生成该轮时，服务端才将入选原文发送给该模型。
 
-支持 TXT、Markdown（`.md`/`.markdown`）、CSV、DOCX 和整本文字 PDF。PDF 逐页提取，阅读、检索和回答的来源均可定位到原始页码。已有原生附件窗口、PDF 本地预览与“选择单页图像发送”仍使用原有附件协议。
+支持 TXT、Markdown（`.md`/`.markdown`）、CSV、DOCX 和 PDF。PDF 逐页提取，阅读、检索和回答的来源均可定位到原始页码。扫描页须明确选择服务器本地 OCR。已有原生附件窗口、PDF 本地预览与“选择单页图像发送”仍使用原有附件协议。
 
 ## 范围与生命周期
 
@@ -27,7 +27,19 @@
 | `POST /documents/{id}/preview` | 不带查询参数。JSON：`{botId?,sessionId?,mode,content,modelId,destinationId}`，目标范围总是**当前会话**，允许选同账号的个人文档或这个会话的临时文档。200 `{selection,document,segments}`。 |
 | `POST /documents/preview` | 不带查询参数。JSON `{botId?,sessionId?,documentIds,mode,content,modelId,destinationId}`。目标范围为当前会话。200 `{selection,documents:[{document,segments}]}`。 |
 
-元数据为 `{id,name,format,scope,createdAt,segmentCount,textBytes}`。ID 由服务端分配，不当文件路径使用；展示名不得含路径分隔符、控制字符等。端上为每一次独立导入/复制生成新 `uploadId`（例如 UUID，只允许 1–128 个 ASCII 字母、数字、下划线或连字符），网络重试按原参数重发；更改文件或范围应换键。内容、范围或操作不一致、或首次写入的文档已删除，返回 `409 document_upload_conflict`，不会重新创建。回执账户内跨会话持久化，只存操作键和文档 ID。
+元数据为 `{id,name,format,scope,createdAt,segmentCount,textBytes,folderId?}`。ID 由服务端分配，不当文件路径使用；展示名不得含路径分隔符、控制字符等。端上为每一次独立导入/复制生成新 `uploadId`（例如 UUID，只允许 1–128 个 ASCII 字母、数字、下划线或连字符），网络重试按原参数重发；更改原文、导入范围或 OCR 选项应换键。内容、范围或操作不一致、或首次写入的文档已删除，返回 `409 document_upload_conflict`，不会重新创建。回执账户内跨会话持久化，只存操作键和文档 ID。
+
+### 文件夹、批量导入与问句检索
+
+个人库最多建立 32 个文件夹。通过 `GET/POST /documents/folders` 列出或创建，创建给出 `id` 和 `name`。用 `PUT/DELETE /documents/folders/{id}` 带当前 `revision` 改名或删除空文件夹。文档移动用 `PUT /documents/folder-moves/{id}`，提交 `{folderId,previous}`，空 `folderId` 表示移出。导入及检索查询可附 `folder`。文件夹删除拒绝非空目录。
+
+Android 一次从系统选择多个文件，桌面可在上传确认前逐个加入同一批。每批最多 8 个、每个最多 4 MiB，沿用单文件回执，逐项列出成功和失败。未知结果按原回执核对。同账号文件夹和库可跨设备访问。检索附 `mode=question` 时，服务端按问句中的词筛选相关段落，去除常见停用词。返回可定位的原文片段，仍需另行选择文档并核对实际发给模型的段落。
+
+### 扫描页的本地 OCR
+
+上传 PDF 时可显式加入 `ocr=eng`、`ocr=chi_sim` 或 `ocr=eng%2Bchi_sim`。Abu 先用隔离的 PDFium 提取文字，仅将缺少文字的页渲染并经标准输入交给同一服务器上的 Tesseract。服务端须准备 `tesseract` 可执行文件及相应语言包。OCR 最多处理 12 个扫描页，单页识别限时 9 秒，整次 PDF OCR 限时 45 秒。扫描结果的段落、检索结果及回答引用均标 `ocr:true` 及原始页码。任一页空白、加密、无法识别或处理超限时拒绝整个导入。
+
+缺少引擎或所选语言包时返回 `pdf_ocr_unavailable`，检查部署后再按原回执重试。识别为空时返回 `pdf_ocr_no_text`，可检查扫描清晰度、语言或分拆文件后重新选择。
 
 ### 端到端示例
 
@@ -100,6 +112,6 @@ Content-Type: application/json
 - `ask` 在每份指定文档全范围做词法检索，优先较强词项/中文相邻字命中，每份最多选 6 段。语义近义或跨段短语可能未命中。任一份无实质命中返回 `422 document_no_match`，不会调用模型。
 - `summarize` 和 `compare` 按文档、段落顺序打包全部解析段。含来源标签的材料总上限为 524288 码点，最多 198 条材料消息，每条至多 3800 码点，外加系统指令和原问题。超过任一上限返回 `422 document_summary_limit`。一次已确认的生成只发起一次模型请求，模型上下文不足时按生成失败处理。
 - PDF 最多 512 页。逐页提取在无宿主目录挂载的独立 WebAssembly 实例中进行，每次最多 64 MiB 线性内存，全服务最多 2 次并行 PDF 提取（线性内存合计上限 128 MiB），每次至多 10 秒。独立页树校验还会核对实际页数，防止 PDF 页数声明错误导致丢页。取消、超时和失败都会释放实例与名额。过载返回 `429 document_busy`，可用原上传键重试。
-- PDF 加密（含空用户密码）返回 `422 pdf_encrypted`，任一页无可提取文字（含扫描或空白页）返回 `422 pdf_no_text`，解析失败、页树页数不一致或交叉引用损坏返回 `422 invalid_document`，超时返回 `422 pdf_extraction_timeout`。拒绝时整份文档不入库，无 OCR 或跳页结果。
+- PDF 加密（含空用户密码）返回 `422 pdf_encrypted`。未选择 OCR 且任一页无可提取文字时返回 `422 pdf_no_text`。解析失败、页树页数不一致或交叉引用损坏返回 `422 invalid_document`，超时返回 `422 pdf_extraction_timeout`。拒绝时整份文档不入库。
 - 其他文件错误包括 `400 invalid_document_name`、`413 document_limit`、`415 unsupported_document_format` 和 `422 invalid_document / empty_document / unsafe_document`。控制面：未登录 `401`；超域/不存在 `404 document_not_found` 或会话不存在；`409 document_scope_changed`、`document_selection_changed` 或 `material_model_changed` 时刷新并重新确认，不自动用别的模型。目标模型或底层目的地改变时返回 `material_model_changed`，回执、问题或来源冻结校验失效时返回 `document_selection_changed`。已建轮次仍可按既有协议重试，前提是文档和会话存续、冻结校验与底层模型目的地不变；OpenAI 适配器重启后未提交的预览回执需刷新。
 - `document` 与普通 `material`、消息引用、提醒以及回复的自动查询/恢复查询互斥。文档源消息也不能作为引用或定向协作的来源。模型输出即使含工具样式的 JSON 也只作为普通回答，不执行。文件名、正文、搜索请求和预览属于私有数据，不转交日志、埋点或外部浏览/小程序页面。

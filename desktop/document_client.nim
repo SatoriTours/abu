@@ -4,6 +4,10 @@ proc documentFeedback(status:int,code:string,op:DocumentOp):string =
   of "document_not_found": "文档已删除或不可用"
   of "bot_not_found","session_not_found": "原角色或会话已不可用，请回到聊天刷新"
   of "pdf_encrypted": "PDF 已加密。请选用未加密的 PDF"
+  of "pdf_ocr_unavailable": "服务器缺少 Tesseract 或所选语言包，可修复后按原回执重试"
+  of "pdf_ocr_no_text": "至少一页无法识别文字，整份文件未入库，请检查扫描和语言"
+  of "pdf_ocr_limit": "超过 12 个扫描页，请拆分 PDF"
+  of "pdf_ocr_failed": "本地 OCR 失败，整份文件未入库"
   of "pdf_no_text": "PDF 没有可提取的文字。扫描件可先做文字识别，或在「材料」中选发单页"
   of "pdf_extraction_timeout": "整本 PDF 提取超时。可稍后手动重试，或拆分文档后重新导入"
   of "pdf_extraction_unavailable": "整本 PDF 提取不可用（501）；请用原有「材料」入口预览并选发单页"
@@ -137,7 +141,7 @@ proc searchDocuments*(m:var Model,onlyCurrent=false) =
   m.documents.searched = false
   m.note = ""
   m.documentJob(DocumentRequest(kind:docSearch,area:m.documents.area,query:query,
-    id:(if onlyCurrent: m.documents.id else: "")))
+    id:(if onlyCurrent: m.documents.id else: ""),mode:"question",folder:m.documents.folder))
 
 proc openDocumentHit*(m:var Model,hit:DocumentHit,epoch:uint64) =
   if not m.canUseDocuments or m.epoch != epoch or hit notin m.documents.hits: return
@@ -162,7 +166,9 @@ proc openDocumentSource*(m:var Model,msg:Message,cite:DocumentSource,epoch:uint6
   m.note = "原消息或其位置已变化，请重新查看"
 
 proc startDocumentPicker*(m:var Model):uint64 =
-  if not m.canUseDocuments or m.documents.view != documentList or not m.documents.listReady: return
+  let d=m.documents
+  if not m.canUseDocuments or not d.listReady or
+    (d.view!=documentList and (d.view!=documentWrite or d.write.kind!=docUpload or d.attemptedUpload or d.write.batch.len>=8)): return
   inc m.epoch
   m.documents.chooser = m.epoch
   m.note = ""
@@ -173,6 +179,10 @@ proc pickedDocument*(m:var Model,serial:uint64,path:string) =
       serial == 0 or m.documents.chooser != serial: return
   m.documents.chooser = 0
   if path != "":
+    if m.documents.view==documentList:
+      m.documents.write=DocumentRequest()
+      m.documents.attemptedUpload=false
+      m.documents.report = @[]
     m.documentJob(DocumentRequest(kind:docLoadFile,area:m.documents.area),path)
   elif m.documents.refreshDue:
     m.listDocuments()
@@ -193,6 +203,7 @@ proc confirmDocumentWrite*(m:var Model,epoch:uint64) =
   if not m.canUseDocuments or m.epoch != epoch or d.view != documentWrite or
       d.write.kind notin {docUpload,docCopy,docDelete} or d.area != d.write.area: return
   m.note = ""
+  if d.write.kind==docUpload:m.documents.attemptedUpload=true
   m.documentJob(d.write)
 
 proc toggleDocumentPick*(m:var Model,info:DocumentInfo,epoch:uint64) =
@@ -292,6 +303,7 @@ proc confirmDocument*(m:var Model,epoch:uint64) =
       if m.documents.grant.epoch == epoch: m.discardDocumentPreview()
       m.note = "文档预览已失效，未发送。请重新预览确认"
     return
+  if m.sessionChoice.archived: return
   let g = m.documents.grant
   let selection = parseJson(g.preview.selection)
   m.scope.message = newId()
@@ -306,6 +318,7 @@ proc confirmDocument*(m:var Model,epoch:uint64) =
   m.note = ""
   m.panel = home
   m.documentReceiptHold = false
+  if m.sessionChoice.routing != "": body["routingRevision"] = %m.sessionChoice.routing
   m.request(posting,$body)
 
 proc documentResult(m:var Model,u:Update) =
@@ -343,9 +356,22 @@ proc documentResult(m:var Model,u:Update) =
   else:
     case call.kind
     of docLoadFile:
-      m.documents.write = DocumentRequest(kind:docUpload,area:call.area,name:d.name,raw:d.raw,key:newId())
+      if m.documents.write.kind!=docUpload:
+        m.documents.write = DocumentRequest(kind:docUpload,area:call.area,folder:m.documents.folder)
+      m.documents.write.batch.add DocumentUpload(name:d.name,raw:d.raw,key:newId())
       m.documents.view = documentWrite
-    of docUpload,docCopy,docDelete:
+    of docUpload:
+      m.documents.report.add d.report
+      m.documents.write.batch = d.failed
+      if d.failed.len==0:
+        m.documents.view=documentList
+        m.note="导入操作已完成"
+        m.listDocuments(keepNote=true)
+      else:m.note="有文件未完成，可按原回执重试或重新选择文件"
+    of docFolderWrite,docMove:
+      m.documents.view=documentList
+      m.listDocuments(keepNote=true)
+    of docCopy,docDelete:
       let area = if call.kind == docCopy: libraryDocs else: call.area
       let picked = m.documents.selected
       m.documents = m.newDocumentDesk(area)
@@ -358,6 +384,7 @@ proc documentResult(m:var Model,u:Update) =
       m.listDocuments(keepNote=true)
     of docList:
       m.documents.list = d.list
+      m.documents.folders=d.folders
       m.documents.listReady = true
       for i in countdown(m.documents.selected.high,0):
         let item=m.documents.selected[i]
@@ -398,3 +425,21 @@ proc documentResult(m:var Model,u:Update) =
       else: m.note = "预览已过时，未发送；请重新预览"
     else: discard
   if m.documents.refreshDue and m.canUseDocuments: m.listDocuments(keepNote=true)
+
+proc chooseDocumentFolder*(m:var Model,id,name:string) =
+  if not m.canUseDocuments or m.documents.area!=libraryDocs:return
+  m.documents.folder=id
+  m.documents.folderName=name
+  m.documents.hits = @[]
+  m.documents.searched=false
+
+proc writeDocumentFolder*(m:var Model,mode,id:string,revision:int) =
+  if not m.canUseDocuments or m.documents.area!=libraryDocs:return
+  let newFolder = if mode=="create": newId() else: id
+  let body = %*{"id":newFolder,"name":m.documents.folderName,"revision":revision}
+  m.documentJob(DocumentRequest(kind:docFolderWrite,area:libraryDocs,mode:mode,id:newFolder,raw: $body))
+
+proc moveDocumentFolder*(m:var Model,doc:DocumentInfo,folder:string) =
+  if not m.canUseDocuments or m.documents.area!=libraryDocs or m.documents.page.info!=doc:return
+  m.documentJob(DocumentRequest(kind:docMove,area:libraryDocs,id:doc.id,
+    raw: $(%*{"folderId":folder,"previous":doc.folder})))

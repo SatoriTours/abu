@@ -8,6 +8,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
+import android.os.Bundle
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
@@ -27,6 +28,7 @@ import kotlinx.coroutines.CancellationException
 import local.abu.BuildConfig
 import local.abu.MainActivity
 import local.abu.R
+import local.abu.data.GroupItem
 import local.abu.data.TaskEvent
 import local.abu.data.TaskEventPage
 import local.abu.data.TaskException
@@ -44,6 +46,11 @@ internal const val TASK_EVENTS_CHANNEL_NAME = "阿布任务与提醒"
 internal const val TASK_EVENTS_WORK_TAG = "abu_task_events_sync"
 internal const val WORK_DATA_OWNER_KEY = "owner_key"
 
+private const val EXTRA_GROUP_ID = "abu_group_id"
+private const val EXTRA_GROUP_NOTICE_SEQ = "abu_group_notice_seq"
+private const val EXTRA_GROUP_NOTICE_MENTION = "abu_group_notice_mention"
+private const val EXTRA_GROUP_NOTICE_THROUGH = "abu_group_notice_through"
+private const val NAV_TARGET_GROUP = "group"
 internal const val EXTRA_NAV_TARGET = "abu_nav_target"
 internal const val EXTRA_OWNER_KEY = "abu_owner_key"
 internal const val EXTRA_BOT_ID = "abu_bot_id"
@@ -108,6 +115,7 @@ internal data class NotificationRoute(
     val focusKind: String? = null,
     val planId: String? = null,
     val taskId: String? = null,
+    val groupId: String? = null,
 )
 
 internal data class NotificationPayload(
@@ -116,6 +124,7 @@ internal data class NotificationPayload(
     val title: String,
     val text: String,
     val route: NotificationRoute,
+    val groupNotice: GroupNoticeDelivery? = null,
 )
 
 /**
@@ -173,9 +182,14 @@ internal fun buildPrivacySafeSummaryNotification(
 
 internal fun parseNotificationRoute(intent: Intent?): NotificationRoute? {
     if (intent == null) return null
-    if (intent.getStringExtra(EXTRA_NAV_TARGET) != NAV_TARGET_TASKS) return null
+    val target = intent.getStringExtra(EXTRA_NAV_TARGET)
+    if (target != NAV_TARGET_TASKS && target != NAV_TARGET_GROUP) return null
     val ownerKey = intent.getStringExtra(EXTRA_OWNER_KEY) ?: return null
     if (!SafeOwnerKeyPattern.matches(ownerKey)) return null
+    if (target == NAV_TARGET_GROUP) {
+        val group = intent.getStringExtra(EXTRA_GROUP_ID)?.takeIf { SafeEntityIdPattern.matches(it) } ?: return null
+        return NotificationRoute(ownerKey, groupId = group)
+    }
     return NotificationRoute(
         ownerKey = ownerKey,
         botId = intent.getStringExtra(EXTRA_BOT_ID)?.takeIf { SafeEntityIdPattern.matches(it) },
@@ -303,7 +317,7 @@ internal class AndroidTaskNotificationDispatcher(context: Context) : TaskNotific
             TASK_EVENTS_CHANNEL_NAME,
             NotificationManager.IMPORTANCE_DEFAULT,
         ).apply {
-            description = "家庭账号定时提醒与后台任务状态通知（不包含正文隐私）"
+            description = "家庭账号群聊、定时提醒与后台任务状态"
         }
         manager.createNotificationChannel(channel)
     }
@@ -328,7 +342,8 @@ internal class AndroidTaskNotificationDispatcher(context: Context) : TaskNotific
         val intent = Intent(appContext, MainActivity::class.java).apply {
             action = Intent.ACTION_VIEW
             flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
-            putExtra(EXTRA_NAV_TARGET, NAV_TARGET_TASKS)
+            putExtra(EXTRA_NAV_TARGET, if (payload.route.groupId == null) NAV_TARGET_TASKS else NAV_TARGET_GROUP)
+            payload.route.groupId?.let { putExtra(EXTRA_GROUP_ID, it) }
             putExtra(EXTRA_OWNER_KEY, payload.route.ownerKey)
             payload.route.botId?.let { putExtra(EXTRA_BOT_ID, it) }
             payload.route.focusKind?.let { putExtra(EXTRA_FOCUS_KIND, it) }
@@ -349,6 +364,16 @@ internal class AndroidTaskNotificationDispatcher(context: Context) : TaskNotific
             .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
             .setPriority(NotificationCompat.PRIORITY_DEFAULT)
             .setContentIntent(pendingIntent)
+            .apply {
+                payload.groupNotice?.let { notice ->
+                    addExtras(Bundle().apply {
+                        putString(EXTRA_GROUP_ID, payload.route.groupId)
+                        putLong(EXTRA_GROUP_NOTICE_SEQ, notice.seq)
+                        putBoolean(EXTRA_GROUP_NOTICE_MENTION, notice.mention)
+                        putLong(EXTRA_GROUP_NOTICE_THROUGH, notice.through)
+                    })
+                }
+            }
             .build()
         return try {
             compat.notify(payload.tag, payload.id, notification)
@@ -360,7 +385,27 @@ internal class AndroidTaskNotificationDispatcher(context: Context) : TaskNotific
         }
     }
 
+    internal fun activeGroupNoticeDeliveries(ownerKey: String, knownGroups: Set<String>): Map<String, GroupNoticeDelivery?> {
+        val legacyIds = knownGroups.associateBy { groupNotificationId(ownerKey, it) }
+        return runCatching {
+            manager.activeNotifications.filter { it.tag == ownerKey }.mapNotNull { notification ->
+                val extras = notification.notification.extras
+                val group = extras.getString(EXTRA_GROUP_ID) ?: legacyIds[notification.id] ?: return@mapNotNull null
+                val seq = extras.getLong(EXTRA_GROUP_NOTICE_SEQ)
+                group to if (seq > 0) GroupNoticeDelivery(seq, extras.getBoolean(EXTRA_GROUP_NOTICE_MENTION),
+                    extras.getLong(EXTRA_GROUP_NOTICE_THROUGH, seq)) else null
+            }.toMap()
+        }.getOrDefault(emptyMap())
+    }
+
+    internal fun cancelGroupNotification(ownerKey: String, groupId: String) =
+        compat.cancel(ownerKey, groupNotificationId(ownerKey, groupId))
+
     override fun cancelOwnerNotifications(ownerKey: String, knownIds: Set<Int>) {
+        val notices = appContext.getSharedPreferences("abu_group_notices", Context.MODE_PRIVATE)
+        val edit = notices.edit()
+        notices.all.keys.filter { it.startsWith("$ownerKey:") }.forEach { edit.remove(it) }
+        edit.apply()
         knownIds.forEach { id ->
             runCatching { compat.cancel(ownerKey, id) }
         }
@@ -705,6 +750,90 @@ internal class TaskEventSyncEngine(
     }
 }
 
+internal fun groupNotificationId(owner: String, group: String) = stablePositiveInt("group/$owner/$group")
+
+internal data class GroupNoticeDelivery(val seq: Long, val mention: Boolean, val through: Long = seq)
+
+internal fun reconcileGroupNotices(
+    owner: String,
+    first: Boolean,
+    rooms: List<GroupItem>,
+    previous: Map<String, Long>,
+    active: Map<String, GroupNoticeDelivery?>,
+    cancel: (String) -> Unit,
+    post: (NotificationPayload) -> Boolean,
+): Map<String, Long> {
+    val members = rooms.mapTo(mutableSetOf()) { it.id }
+    (previous.keys + active.keys).filterNot { it in members }.forEach(cancel)
+
+    return rooms.associate { room ->
+        val id = groupNotificationId(owner, room.id)
+        val delivered = active[room.id]
+        val seen = maxOf(previous[room.id] ?: 0L, delivered?.through ?: 0L)
+        val canNotify = !room.muted && room.unread > 0
+        // An installed notification remembers the event it describes. The high-water mark only deduplicates new deliveries.
+        val stillValid = delivered != null &&
+            (if (delivered.mention) room.mention else room.notify) >= delivered.seq
+        if (!canNotify || active.containsKey(room.id) && !stillValid) cancel(room.id)
+
+        val newest = maxOf(room.notify, room.mention)
+        var nextSeen = maxOf(seen, newest)
+        if (!first && canNotify && newest > seen) {
+            val mention = room.mention > seen
+            val delivery = GroupNoticeDelivery(if (mention) room.mention else room.notify, mention, newest)
+            val text = if (mention) "群里有人点名了你" else "群聊有新消息"
+            if (!post(NotificationPayload(id, owner, "布灵", text, NotificationRoute(owner, groupId = room.id), delivery))) {
+                nextSeen = seen
+            }
+        }
+        room.id to nextSeen
+    }
+}
+
+private suspend fun syncGroupNotifications(context: Context, owner: String, http: io.ktor.client.HttpClient) {
+    val connections = AndroidConnectionStorage(context)
+    val store = SharedPrefsScheduleNotificationStore(context)
+    val dispatcher = AndroidTaskNotificationDispatcher(context)
+    val gate = ProcessNotificationSyncGate.shared
+    val prefs = context.getSharedPreferences("abu_group_notices", Context.MODE_PRIVATE)
+    val session = gate.withLock {
+        val conn = connections.load()
+        val epoch = store.load(owner)
+        if (conn.authMode != AuthMode.ACCOUNT || conn.token.isBlank() || !epoch.enabled ||
+            store.activeOwnerKey != owner || notificationOwnerKey(conn.serverUrl, conn.username) != owner ||
+            !dispatcher.canPostNotifications()) null else conn to epoch.epoch
+    } ?: return
+    val conn = session.first
+    val rooms = try {
+        local.abu.data.GroupsClient(http, conn.serverUrl, BuildConfig.DEBUG).directory(conn.token).groups
+    } catch (e: kotlinx.coroutines.CancellationException) { throw e
+    } catch (e: local.abu.data.GroupRequestException) {
+        if (e.status !in listOf(401, 404, 405)) return
+        emptyList()
+    } catch (_: Exception) { return }
+    gate.withLock {
+        val current = store.load(owner)
+        if (store.activeOwnerKey != owner || !current.enabled || current.epoch != session.second ||
+            connections.load() != conn) return@withLock
+        val slot = "$owner:${current.epoch}:"
+        val readyKey = slot + "ready"
+        val first = !prefs.getBoolean(readyKey, false)
+        val ownerKeys = prefs.all.keys.filter { it.startsWith("$owner:") }
+        val groupKeys = ownerKeys.filter { !it.endsWith(":ready") }
+        val previous = groupKeys.filter { it.startsWith(slot) }
+            .associate { it.removePrefix(slot) to prefs.getLong(it, 0) }
+        val knownGroups = groupKeys.mapTo(mutableSetOf()) { it.substringAfterLast(':') }
+        rooms.mapTo(knownGroups) { it.id }
+        val seen = reconcileGroupNotices(owner, first, rooms, previous,
+            dispatcher.activeGroupNoticeDeliveries(owner, knownGroups),
+            cancel = { dispatcher.cancelGroupNotification(owner, it) }, post = dispatcher::post)
+        val edit = prefs.edit()
+        ownerKeys.filter { it != readyKey && (!it.startsWith(slot) || it.removePrefix(slot) !in seen) }.forEach { edit.remove(it) }
+        seen.forEach { (id, sequence) -> edit.putLong(slot + id, sequence) }
+        edit.putBoolean(slot + "ready", true).apply()
+    }
+}
+
 /** Real Android WorkManager CoroutineWorker executing bounded cursor-based event notifications. */
 internal class TaskEventsWorker(
     appContext: Context,
@@ -722,7 +851,9 @@ internal class TaskEventsWorker(
                 scheduler = WorkManagerScheduleWorkScheduler(applicationContext),
                 clientFactory = { url -> TaskScheduleClient(http) { url } },
             )
-            when (engine.syncOnce(expectedOwnerKey)) {
+            val outcome = engine.syncOnce(expectedOwnerKey)
+            syncGroupNotifications(applicationContext, expectedOwnerKey, http)
+            when (outcome) {
                 SyncOutcome.Retry -> Result.retry()
                 SyncOutcome.Success,
                 SyncOutcome.Stopped,

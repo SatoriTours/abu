@@ -58,9 +58,29 @@ func (c storedModelConfig) adapter() (*model.OpenAI, error) {
 	return root, nil
 }
 
+func (c storedModelConfig) keyAtOtherURL(url, key string) bool {
+	if key == "" {
+		return false
+	}
+	if c.BaseURL != url && c.APIKey == key {
+		return true
+	}
+	for _, p := range c.Providers {
+		if p.BaseURL != url && p.APIKey == key {
+			return true
+		}
+	}
+	return false
+}
+
 func (c *storedModelConfig) retainKeys(previous storedModelConfig) bool {
-	retain := func(key *string, same bool, oldKey string) bool {
+	retain := func(key *string, url, oldURL, oldKey string) bool {
+		same := url == oldURL
 		if *key != "" {
+			if (!same || *key != oldKey) && previous.keyAtOtherURL(url, *key) {
+				*key = "validation-placeholder"
+				return false
+			}
 			return true
 		}
 		if same && oldKey != "" {
@@ -71,7 +91,7 @@ func (c *storedModelConfig) retainKeys(previous storedModelConfig) bool {
 		*key = "validation-placeholder"
 		return false
 	}
-	ok := retain(&c.APIKey, c.BaseURL == previous.BaseURL, previous.APIKey)
+	ok := retain(&c.APIKey, c.BaseURL, previous.BaseURL, previous.APIKey)
 	if c.Providers == nil {
 		// An older client editing the default provider leaves the additional ones intact.
 		c.Providers = append([]storedModelProvider{}, previous.Providers...)
@@ -83,12 +103,14 @@ func (c *storedModelConfig) retainKeys(previous storedModelConfig) bool {
 	for i := range c.Providers {
 		p := &c.Providers[i]
 		prior := old[p.ID]
-		ok = retain(&p.APIKey, p.BaseURL == prior.BaseURL, prior.APIKey) && ok
+		ok = retain(&p.APIKey, p.BaseURL, prior.BaseURL, prior.APIKey) && ok
 	}
 	return ok
 }
 
 type ModelSettings struct {
+	meter    *modelMeter
+	probing  bool
 	Provider model.Live
 	path     string
 	admin    string
@@ -137,12 +159,20 @@ func OpenModelSettings(dir string, accounts *auth.Store, admin string, modelEnv 
 			fallback = provider
 		}
 	}
-	m.Provider.Store(fallback)
 	if admin != "" {
 		if err := m.bindAdmin(dir, accounts, admin); err != nil {
 			return nil, err
 		}
 	}
+	meter, err := openModelMeter(dir)
+	if err != nil {
+		return nil, err
+	}
+	m.meter = meter
+	if provider, ok := fallback.(*model.OpenAI); ok {
+		fallback = provider.WithMeter(meter, "")
+	}
+	m.Provider.Store(fallback)
 	return m, nil
 }
 
@@ -261,7 +291,7 @@ func (h *Household) serveModelConfig(w http.ResponseWriter, r *http.Request, tok
 		// active revision aligned with the file now visible to the next process.
 		syncErr := syncDirectory(filepath.Dir(m.path))
 		m.config, m.revision = config, rand.Text()
-		m.Provider.Store(provider)
+		m.Provider.Store(provider.WithMeter(m.meter, ""))
 		h.wakeModelWorkers()
 		if syncErr != nil {
 			apiError(w, 503, "storage_unavailable")

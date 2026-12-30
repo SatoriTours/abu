@@ -24,6 +24,11 @@ func (s *chatStore) hasSessionLocked(botID, sessionID string) bool {
 	return sessionID == defaultSessionID || s.findSessionLocked(botID, sessionID) >= 0
 }
 
+func (s *chatStore) isTemporarySession(bot, session string) bool {
+	i := s.findSessionLocked(bot, session)
+	return i >= 0 && s.sessions[i].Temporary
+}
+
 // sessionCountLocked counts the sessions of one role including the default session slot, so the
 // capacity check never lets a role exceed maxSessionsPerBot conversations. Callers hold s.mu.
 func (s *chatStore) sessionCountLocked(botID string) int {
@@ -77,7 +82,17 @@ func (s *chatStore) sessionsForBotLocked(botID string) ([]Session, error) {
 		}
 		result = append(result, v)
 	}
-	return append(result, custom...), nil
+	result = append(result, custom...)
+	slices.SortStableFunc(result, func(a, b Session) int {
+		if a.Pinned == b.Pinned {
+			return 0
+		}
+		if a.Pinned {
+			return -1
+		}
+		return 1
+	})
+	return result, nil
 }
 
 // compareSessionActivity orders two sessions newest first. A stamp that is not a timestamp keeps
@@ -97,6 +112,19 @@ func compareSessionActivity(a, b string) int {
 	}
 }
 
+func legacySessionClient(r *http.Request) bool {
+	// Workflow v1 Android clients reject unrecognized fields in a session response.
+	return r.Header.Get("Abu-Chat-Workflows") == "1" && r.Header.Get("Abu-Chat-Organization") != "1"
+}
+
+func sessionForClient(row Session, legacy bool) Session {
+	if legacy {
+		return Session{ID: row.ID, BotID: row.BotID, Title: row.Title, CreatedAt: row.CreatedAt,
+			UpdatedAt: row.UpdatedAt, ModelSource: row.ModelSource, ModelID: row.ModelID}
+	}
+	return row
+}
+
 // listSessions reports every conversation of one role, including the implicit default session.
 func (s *chatStore) listSessions(w http.ResponseWriter, r *http.Request) {
 	botID, _, ok := queryBotID(r, false)
@@ -114,6 +142,23 @@ func (s *chatStore) listSessions(w http.ResponseWriter, r *http.Request) {
 		apiError(w, 500, "storage_failed")
 		return
 	}
+	if legacyKnowledgeClient(r) {
+		sessions = slices.DeleteFunc(sessions, func(row Session) bool { return row.Temporary })
+	}
+	if legacySessionClient(r) {
+		for i, row := range sessions {
+			sessions[i] = sessionForClient(row, true)
+		}
+		slices.SortStableFunc(sessions, func(a, b Session) int {
+			if a.ID == defaultSessionID {
+				return -1
+			}
+			if b.ID == defaultSessionID {
+				return 1
+			}
+			return compareSessionActivity(a.UpdatedAt, b.UpdatedAt)
+		})
+	}
 	writeJSON(w, 200, map[string]any{"sessions": sessions})
 }
 
@@ -124,12 +169,13 @@ func (s *chatStore) createSession(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, taskBodyLimit))
-	fields, ok := scopedBody(raw, []string{"id"}, []string{"title", "modelSource", "modelId"})
+	fields, ok := scopedBody(raw, []string{"id"}, []string{"title", "modelSource", "modelId", "temporary"})
 	var input struct {
 		ID          string `json:"id"`
 		Title       string `json:"title"`
 		ModelSource string `json:"modelSource"`
 		ModelID     string `json:"modelId"`
+		Temporary   bool   `json:"temporary"`
 	}
 	if err != nil || !ok || json.Unmarshal(raw, &input) != nil ||
 		!taskIDPattern.MatchString(input.ID) || input.ID == defaultSessionID ||
@@ -152,11 +198,11 @@ func (s *chatStore) createSession(w http.ResponseWriter, r *http.Request) {
 		defer s.mu.Unlock()
 		if index := s.findSessionLocked(bot.ID, input.ID); index >= 0 {
 			existing := s.sessions[index]
-			if existing.Title != title || existing.ModelSource != input.ModelSource || existing.ModelID != input.ModelID {
+			if existing.Title != title || existing.ModelSource != input.ModelSource || existing.ModelID != input.ModelID || existing.Temporary != input.Temporary {
 				apiError(w, 409, "id_conflict")
 				return
 			}
-			writeJSON(w, 200, existing)
+			writeJSON(w, 200, sessionForClient(existing, legacySessionClient(r)))
 			return
 		}
 		if status, code := s.validateSessionModelChoice(input.ModelSource, input.ModelID); code != "" {
@@ -168,8 +214,8 @@ func (s *chatStore) createSession(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		now := nowStamp()
-		session := Session{ID: input.ID, BotID: bot.ID, Title: title, CreatedAt: now, UpdatedAt: now,
-			ModelSource: input.ModelSource, ModelID: input.ModelID}
+		session := Session{ID: input.ID, BotID: bot.ID, Title: title, CreatedAt: now, UpdatedAt: now, ManualTitle: input.Title != "",
+			ModelSource: input.ModelSource, ModelID: input.ModelID, Temporary: input.Temporary}
 		sessions := append(slices.Clone(s.sessions), session)
 		if err := putRow(s, "session", session); err != nil {
 			apiError(w, 500, "storage_failed")
@@ -177,7 +223,7 @@ func (s *chatStore) createSession(w http.ResponseWriter, r *http.Request) {
 		}
 		s.sessions = sessions
 		s.wakeChat(bot.ID, true)
-		writeJSON(w, 201, session)
+		writeJSON(w, 201, sessionForClient(session, legacySessionClient(r)))
 	}); code != "" {
 		apiError(w, status, code)
 	}
@@ -200,43 +246,13 @@ func (s *chatStore) renameSession(w http.ResponseWriter, r *http.Request) {
 		apiError(w, 400, "invalid_session")
 		return
 	}
-	if status, code := s.bots.withBotReadLock(bodyBotID(fields), func(bot Bot) {
-		s.mu.Lock()
-		defer s.mu.Unlock()
-		now := nowStamp()
-		sessions := slices.Clone(s.sessions)
-		var session Session
-		if index := s.findSessionLocked(bot.ID, id); index >= 0 {
-			sessions[index].Title = input.Title
-			sessions[index].UpdatedAt = now
-			session = sessions[index]
-		} else if id == defaultSessionID {
-			var e error
-			session, e = s.defaultSessionLocked(bot.ID)
-			if e != nil {
-				apiError(w, 500, "storage_failed")
-				return
-			}
-			session.Title = input.Title
-			if session.CreatedAt == "" {
-				session.CreatedAt = now
-			}
-			session.UpdatedAt = now
-			sessions = append(sessions, session)
-		} else {
-			apiError(w, 404, "session_not_found")
-			return
-		}
-		if err := putRow(s, "session", session); err != nil {
-			apiError(w, 500, "storage_failed")
-			return
-		}
-		s.sessions = sessions
-		s.wakeChat(bot.ID, true)
-		writeJSON(w, 200, session)
-	}); code != "" {
-		apiError(w, status, code)
-	}
+	s.changeSession(w, bodyBotID(fields), id, legacySessionClient(r), func(row *Session) bool {
+		row.Title = input.Title
+		row.UpdatedAt = nowStamp()
+		row.ManualTitle = true
+		row.AITitle = false
+		return true
+	})
 }
 
 const deleteSessionRowSQL = "DELETE FROM records WHERE kind='session' AND bot=? AND session='' AND id=?"
@@ -282,7 +298,7 @@ func (s *chatStore) deleteSession(w http.ResponseWriter, r *http.Request) {
 			if e != nil {
 				return e
 			}
-			for _, kind := range []string{"run", "grant", "material", "reply_receipt", "chat_sync", "document", "document_epoch"} {
+			for _, kind := range []string{"run", "grant", "material", "reply_receipt", "chat_sync", "document", "document_epoch", "model_comparison"} {
 				if _, e = tx.Exec(deleteSessionChildrenSQL, kind, bot.ID, id); e != nil {
 					return e
 				}

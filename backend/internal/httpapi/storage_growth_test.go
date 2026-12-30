@@ -208,7 +208,7 @@ func TestOldV2ExtensionsMigrateTogether(t *testing.T) {
 	session := Session{ID: "work", BotID: "abu", Title: "Work", CreatedAt: "2025", UpdatedAt: "2026"}
 	msg := Message{ID: "prior", BotID: "abu", SessionID: "work", Content: "q", CreatedAt: "now", ReplyStatus: "running"}
 	hash := sha256.Sum256([]byte("tea"))
-	x := chatExtras{Memories: []savedMemory{{BotMemory{ID: "note", BotID: "abu", Text: "tea", Shared: true, Revision: 2}, hex.EncodeToString(hash[:])}, {BotMemory{ID: "gone", BotID: "abu", Revision: 2}, ""}}, Grants: []collabGrant{{"abu", "work", true, 1}}, Runs: []CollaborationRun{{ID: "old", BotID: "abu", SessionID: "work", Task: "one", Status: "running", Steps: []CollaborationStep{}}}}
+	x := chatExtras{Memories: []savedMemory{{BotMemory: BotMemory{ID: "note", BotID: "abu", Text: "tea", Shared: true, Revision: 2}, CreationHash: hex.EncodeToString(hash[:])}, {BotMemory: BotMemory{ID: "gone", BotID: "abu", Revision: 2}}}, Grants: []collabGrant{{"abu", "work", true, 1}}, Runs: []CollaborationRun{{ID: "old", BotID: "abu", SessionID: "work", Task: "one", Status: "running", Steps: []CollaborationStep{}}}}
 	raw, e := json.Marshal(chatSnapshot{2, []Session{session}, []Message{msg}, &x})
 	if e != nil {
 		t.Fatal(e)

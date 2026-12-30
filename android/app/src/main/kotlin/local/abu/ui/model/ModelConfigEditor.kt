@@ -31,6 +31,32 @@ internal class ModelConfigEditor(
         return runRequest { client.save(token, original, edit, apiKey, providerKeys) }
     }
 
+    suspend fun probe(revision: String, provider: String, url: String, model: String, key: String, operation: String) =
+        tool { client.probe(token, revision, provider, url, model, key, operation) }
+
+    suspend fun finance(edit: kotlinx.serialization.json.JsonObject? = null) = tool { client.finance(token, edit) }
+
+    suspend fun financeUsage() = tool { client.financeUsage(token) }
+
+    private suspend fun <T> tool(request: suspend () -> T): T? {
+        if (busy || !isCurrent()) return null
+        busy = true
+        error = null
+        try {
+            val result = request()
+            currentCoroutineContext().ensureActive()
+            return result.takeIf { isCurrent() }
+        } catch (e: ModelConfigException) {
+            if (isCurrent()) {
+                error = e.error
+                if (e.error == ModelConfigError.UNAUTHORIZED) onUnauthorized()
+            }
+            return null
+        } finally {
+            busy = false
+        }
+    }
+
     private suspend fun runRequest(request: suspend () -> ModelConfig): Boolean {
         if (busy || !isCurrent()) return false
         busy = true

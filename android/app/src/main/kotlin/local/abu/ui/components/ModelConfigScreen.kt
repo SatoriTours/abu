@@ -73,6 +73,16 @@ internal fun ModelConfigScreen(editor: ModelConfigEditor, onBack: () -> Unit, on
     val conflict = editor.error == ModelConfigError.CONFLICT
     val editable = !editor.busy && !conflict
     val colors = MaterialTheme.colorScheme
+    var financeOpen by remember { mutableStateOf(false) }
+    var probe by remember(keySlot, baseUrl) { mutableStateOf("") }
+    var probeStatus by remember(keySlot, baseUrl) { mutableStateOf("") }
+    var candidates by remember(keySlot, baseUrl) { mutableStateOf(emptyList<String>()) }
+    val testModel = if (provider == null) edit.model else catalog.firstOrNull()?.model.orEmpty()
+    if (financeOpen) {
+        ModelFinanceScreen(editor, original) { financeOpen = false }
+        return
+    }
+
     DisposableEffect(Unit) { onDispose { replacementKeys = emptyMap() } }
     fun close() {
         if (editor.busy) return
@@ -181,6 +191,20 @@ internal fun ModelConfigScreen(editor: ModelConfigEditor, onBack: () -> Unit, on
                 singleLine = true,
             )
 
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                TextButton(enabled = editable && baseUrl.isNotBlank() && testModel.isNotBlank(),
+                    onClick = { probe = "test" }) { Text("测试未保存连接…") }
+                TextButton(enabled = editable && baseUrl.isNotBlank(), onClick = { probe = "discover" }) { Text("拉取模型列表…") }
+                TextButton(enabled = editable, onClick = { financeOpen = true }) { Text("费率与预算") }
+            }
+            if (probeStatus.isNotEmpty()) Text(probeStatus, style = MaterialTheme.typography.bodySmall)
+            candidates.forEach { name ->
+                val total = edit.catalog.size + edit.providers.sumOf { it.catalog.size }
+                TextButton(enabled = editable && total < MODEL_CATALOG_LIMIT, onClick = {
+                    updateCatalog(catalog + ModelConfigEntry(java.util.UUID.randomUUID().toString(), name.take(40), name, false))
+                    candidates = candidates - name
+                }) { Text("加入草稿 · $name") }
+            }
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                 Text("模型目录", Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
                 val totalModels = edit.catalog.size + edit.providers.sumOf { it.catalog.size }
@@ -218,6 +242,25 @@ internal fun ModelConfigScreen(editor: ModelConfigEditor, onBack: () -> Unit, on
         }
     }
 
+    if (probe.isNotEmpty()) {
+        val operation = probe
+        val message = if (operation == "test") {
+            "目标 $baseUrl\n模型 $testModel\n发送 API Key 与固定测试问题 Reply with the single word OK. 输出上限 16 令牌，可能计费。配置草稿继续保留在当前页面。"
+        } else {
+            "目标 $baseUrl\n携带 API Key 请求模型目录。目录请求不发送提示词，费用以提供商政策为准。可从结果选择模型加入草稿。"
+        }
+        ModelConfigConfirmation("确认连接操作", message, "确认请求", {
+            probe = ""
+            val key = replacementKeys[keySlot].orEmpty()
+            scope.launch {
+                val result = editor.probe(original.revision, keySlot, baseUrl.trim(), testModel, key, operation)
+                if (result != null) {
+                    candidates = result
+                    probeStatus = if (operation == "test") "连接测试成功" else "已读取 ${result.size} 项模型"
+                }
+            }
+        }, { probe = "" })
+    }
     if (confirmSave) {
         val currentModels = edit.catalog + edit.providers.flatMap { it.catalog }
         val previousModels = original.catalog + original.providers.flatMap { it.catalog }

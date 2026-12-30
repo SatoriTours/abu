@@ -45,9 +45,9 @@ private data class DocumentUse(
     val documents: List<DocumentInfo>, val mode: DocumentMode, val content: String, val legacy: Boolean = false,
 )
 private data class DocumentReview(val use: DocumentUse, val route: FrozenRouteTarget)
-private class SearchRequest(val scope: DocumentScope, val query: String, val document: DocumentInfo?)
+private class SearchRequest(val scope: DocumentScope, val query: String, val document: DocumentInfo?, val folder: String)
 private sealed interface DocumentWrite {
-    data class Upload(val scope: DocumentScope, val file: StagedChatDocument, val key: String) : DocumentWrite
+    data class Upload(val scope: DocumentScope, val files: List<Pair<StagedChatDocument, String>>, val folder: String) : DocumentWrite
     data class Copy(val document: DocumentInfo, val key: String) : DocumentWrite
     data class Delete(val scope: DocumentScope, val document: DocumentInfo) : DocumentWrite
 }
@@ -108,12 +108,18 @@ internal fun ChatDocumentsDialog(
     var filter by remember { mutableStateOf<DocumentInfo?>(null) }
     var search by remember { mutableStateOf<SearchRequest?>(null) }
     var refresh by remember { mutableIntStateOf(0) }
+    var folders by remember { mutableStateOf(emptyList<DocumentFolder>()) }
+    var folderId by remember { mutableStateOf("") }
+    var folderName by remember { mutableStateOf("") }
+    var folderBusy by remember { mutableStateOf(false) }
+    var ocr by remember { mutableStateOf("") }
+    var batchReport by remember { mutableStateOf(emptyList<String>()) }
     var pickerScope by remember { mutableStateOf<DocumentScope?>(null) }
     var staging by remember { mutableStateOf(false) }
     var write by remember { mutableStateOf<DocumentWrite?>(null) }
     var writing by remember { mutableStateOf(false) }
     var writeAttempted by remember { mutableStateOf(false) }
-    val operationsLocked = pickerScope != null || staging || writing
+    val operationsLocked = pickerScope != null || staging || writing || folderBusy
 
     fun canInteract() =
         gate.hasWindowFocus && lifecycle.currentState == Lifecycle.State.RESUMED && isCurrent()
@@ -163,26 +169,53 @@ internal fun ChatDocumentsDialog(
         else error = api?.message ?: fallback
     }
 
-    val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+    LaunchedEffect(area, refresh) {
+        if (area == DocumentScope.Library) {
+            try {
+                folders = client.documentFolders(token)
+                if (folders.none { it.id == folderId }) folderId = ""
+            } catch (e: CancellationException) { throw e }
+            catch (e: ChatException) {
+                if (e.statusCode == 401) onUnauthorized()
+                else if (e.statusCode != 404 && e.statusCode != 405) error = e.message
+            }
+        }
+    }
+
+    fun changeFolder(action: suspend () -> Unit) {
+        if (!canInteract() || operationsLocked) return
+        folderBusy = true
+        jobs.launch {
+            try { action(); invalidatePreview(); search = null; refresh++ }
+            catch (e: CancellationException) { throw e }
+            catch (e: Exception) { failure(e, "文件夹操作未完成，请刷新核对。") }
+            finally { folderBusy = false }
+        }
+    }
+
+    val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { entries ->
         val captured = pickerScope
         pickerScope = null
-        if (uri != null && captured != null && isCurrent() && captured == area && write == null) {
+        if (entries.isNotEmpty() && captured != null && isCurrent() && captured == area && write == null) {
+            val targetFolder = if (captured == DocumentScope.Library) folderId else ""
             staging = true
+            ocr = ""
+            batchReport = emptyList()
             jobs.launch {
+                val pending = mutableListOf<Pair<StagedChatDocument, String>>()
                 try {
-                    val file = stageChatDocument(context.applicationContext, uri)
-                    currentCoroutineContext().ensureActive()
-                    if (isCurrent() && captured == area) {
-                        write = DocumentWrite.Upload(captured, file, UUID.randomUUID().toString())
+                    for ((index, uri) in entries.take(8).withIndex()) {
+                        if (!isCurrent() || captured != area) return@launch
+                        try { pending.add(stageChatDocument(context.applicationContext, uri) to UUID.randomUUID().toString()) }
+                        catch (e: CancellationException) { throw e }
+                        catch (e: Exception) { batchReport = batchReport + "第 ${index + 1} 项 · ${e.message ?: "无法读取，可检查权限后重选"}" }
+                    }
+                    if (entries.size > 8) batchReport = batchReport + "只处理前 8 项，剩余 ${entries.size - 8} 项请另选。"
+                    if (pending.isNotEmpty() && isCurrent() && captured == area) {
+                        write = DocumentWrite.Upload(captured, pending, targetFolder)
                         writeAttempted = false
                     }
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (e: Exception) {
-                    failure(e, "无法读取所选文件，请检查文件访问权限后重选。")
-                } finally {
-                    staging = false
-                }
+                } finally { staging = false }
             }
         }
     }
@@ -204,8 +237,29 @@ internal fun ChatDocumentsDialog(
             try {
                 val message = when (operation) {
                     is DocumentWrite.Upload -> {
-                        client.importDocument(token, operation.scope, operation.file.name, operation.key, operation.file.bytes)
-                        "已导入${operation.scope.label}，未发送聊天消息。"
+                        val failed = mutableListOf<Pair<StagedChatDocument, String>>()
+                        val results = mutableListOf<String>()
+                        for ((file, key) in operation.files) {
+                            currentCoroutineContext().ensureActive()
+                            if (!isCurrent() || operation.scope != area) return@launch
+                            try {
+                                client.importDocument(token, operation.scope, file.name, key, file.bytes, operation.folder,
+                                    ocr.takeIf { file.name.endsWith(".pdf", ignoreCase = true) }.orEmpty())
+                                results.add("${file.name} · 已导入")
+                            } catch (e: CancellationException) { throw e }
+                            catch (e: Exception) {
+                                if (e is ChatException && e.statusCode == 401) throw e
+                                failed.add(file to key)
+                                results.add("${file.name} · ${(e as? ChatException)?.message ?: "结果未知，可按原回执重试"}")
+                            }
+                        }
+                        batchReport = batchReport + results
+                        if (failed.isNotEmpty()) {
+                            write = operation.copy(files = failed)
+                            refresh++
+                            return@launch
+                        }
+                        "导入已完成。"
                     }
                     is DocumentWrite.Copy -> {
                         client.copyDocumentToLibrary(token, target, operation.document.id, operation.key)
@@ -349,7 +403,8 @@ internal fun ChatDocumentsDialog(
     LaunchedEffect(searchResult) {
         if (!foreground || requestedSearch == null || !isCurrent()) return@LaunchedEffect
         try {
-            val result = client.searchDocuments(token, requestedSearch.scope, requestedSearch.query, requestedSearch.document?.id)
+            val result = client.searchDocuments(token, requestedSearch.scope, requestedSearch.query, requestedSearch.document?.id,
+                byQuestion = true, folderId = requestedSearch.folder)
             currentCoroutineContext().ensureActive()
             if (isCurrent() && search === requestedSearch) searchResult.value = result
         } catch (e: CancellationException) {
@@ -428,22 +483,30 @@ internal fun ChatDocumentsDialog(
                         if (operation != null) {
                             item {
                                 Text(when (operation) {
-                                    is DocumentWrite.Upload -> "确认上传「${operation.file.name}」？"
+                                    is DocumentWrite.Upload -> "确认导入 ${operation.files.size} 项？"
                                     is DocumentWrite.Copy -> "把「${operation.document.name}」复制到个人知识库？"
                                     is DocumentWrite.Delete -> "永久删除「${operation.document.name}」的可用正文？"
                                 }, style = MaterialTheme.typography.titleMedium)
                                 Spacer(Modifier.height(8.dp))
                                 Text(when (operation) {
-                                    is DocumentWrite.Upload -> "原文件（${operation.file.bytes.size} 字节）会传到你当前登录的服务器。服务器保存解析正文，不保留原始文件。\n${retention(operation.scope, botName, sessionTitle)}"
+                                    is DocumentWrite.Upload -> "文件会传到当前登录的服务器，保存解析正文。\n${operation.files.joinToString("\n") { it.first.name }}\n${retention(operation.scope, botName, sessionTitle)}"
                                     is DocumentWrite.Copy -> "在服务器创建个人库副本，同账号跨对话与设备可见。原临时文档及其来源定位不变。"
                                     is DocumentWrite.Delete -> "删除后不能再次检索、发送或回看该正文。不会撤回已发给模型的内容或已有回复，也不等于擦除备份。"
                                 })
                                 if (writeAttempted && !writing) Text("重试使用同一操作参数与回执，不会新建一份。")
+                                if (operation is DocumentWrite.Upload && operation.files.any { it.first.name.endsWith(".pdf", true) }) {
+                                    Text("OCR 在当前 Abu 服务器本地运行，最多识别 12 个扫描页。失败不会跳页。")
+                                    for ((code, label) in listOf("" to "只提取文字", "eng" to "本地 OCR 英语", "eng+chi_sim" to "本地 OCR 中英")) {
+                                        FilterChip(selected = ocr == code, onClick = focusedClick { ocr = code },
+                                            enabled = !writing && !writeAttempted, label = { Text(label) })
+                                    }
+                                }
+                                batchReport.forEach { Text(it) }
                                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                     TextButton(onClick = ::back, enabled = interactive && !writing) { Text("取消") }
                                     Button(onClick = { performWrite(operation) }, enabled = interactive && !writing) {
                                         Text(if (writing) "处理中…" else if (writeAttempted) "重试原操作" else when (operation) {
-                                            is DocumentWrite.Upload -> "确认上传"
+                                            is DocumentWrite.Upload -> if (writeAttempted) "按原回执重试未完成项" else "确认导入"
                                             is DocumentWrite.Copy -> "确认复制"
                                             is DocumentWrite.Delete -> "确认删除"
                                         })
@@ -578,6 +641,13 @@ internal fun ChatDocumentsDialog(
                                             if (reading.scope == target) TextButton(enabled = interactive, onClick = focusedClick {
                                                 chooseWrite(DocumentWrite.Copy(opened.document, UUID.randomUUID().toString()))
                                             }) { Text("复制入个人库") }
+                                            if (reading.scope == DocumentScope.Library) {
+                                                for ((id, name) in listOf("" to "移出文件夹") + folders.map { it.id to "移到 ${it.name}" }) {
+                                                    if (id != opened.document.folderId) TextButton(enabled = interactive && !operationsLocked, onClick = {
+                                                        changeFolder { client.moveLibraryDocument(token, opened.document, id) }
+                                                    }) { Text(name) }
+                                                }
+                                            }
                                             TextButton(enabled = interactive, onClick = focusedClick { chooseWrite(DocumentWrite.Delete(reading.scope, opened.document)) }) {
                                                 Text("删除文档", color = MaterialTheme.colorScheme.error)
                                             }
@@ -619,6 +689,35 @@ internal fun ChatDocumentsDialog(
                                     }
                                 }
                                 Text(retention(area, botName, sessionTitle))
+                                if (area == DocumentScope.Library) {
+                                    Text("个人文件夹")
+                                    FilterChip(selected = folderId.isEmpty(), onClick = focusedClick {
+                                        folderId = ""; search = null; invalidatePreview()
+                                    }, label = { Text("全部文件夹") })
+                                    for (folder in folders) {
+                                        FilterChip(selected = folderId == folder.id, onClick = focusedClick {
+                                            folderId = folder.id; folderName = folder.name; search = null; invalidatePreview()
+                                        }, label = { Text(folder.name) }, enabled = !operationsLocked)
+                                    }
+                                    OutlinedTextField(folderName, { folderName = it.take(60) }, label = { Text("文件夹名称") },
+                                        enabled = !operationsLocked)
+                                    Row {
+                                        TextButton(enabled = folderName.isNotBlank() && !operationsLocked, onClick = {
+                                            changeFolder { client.writeDocumentFolder(token, DocumentFolder(UUID.randomUUID().toString(), folderName.trim(), 0)) }
+                                        }) { Text("新建文件夹") }
+                                        val selected = folders.firstOrNull { it.id == folderId }
+                                        if (selected != null) {
+                                            TextButton(enabled = folderName.isNotBlank() && !operationsLocked, onClick = {
+                                                changeFolder { client.writeDocumentFolder(token, selected.copy(name = folderName.trim())) }
+                                            }) { Text("改名") }
+                                            TextButton(enabled = !operationsLocked, onClick = {
+                                                changeFolder { client.writeDocumentFolder(token, selected, delete = true); folderId = "" }
+                                            }) { Text("删除空文件夹") }
+                                        }
+                                    }
+                                }
+                                batchReport.forEach { Text(it) }
+
                                 Text("已选 ${selectedDocuments.size} / $MAX_SELECTED_DOCUMENTS，切换范围后保留选择。")
                                 selectedDocuments.forEachIndexed { index, doc ->
                                     TextButton(enabled = interactive && !operationsLocked, onClick = focusedClick {
@@ -644,7 +743,7 @@ internal fun ChatDocumentsDialog(
                                         error = "无法打开系统文件选择器。"
                                     }
                                 }) { Text(if (staging) "正在读取本地文件…" else "选择文件…（TXT / Markdown / CSV / DOCX / PDF）") }
-                                Text("最多 4 MiB。先选文件，再确认上传。整本 PDF 需可完整提取文字。")
+                                Text("每批最多 8 项，每项最多 4 MiB，逐项显示结果。扫描 PDF 可选本地 OCR。")
                                 TextButton(enabled = !operationsLocked && interactive, onClick = focusedClick {
                                     refresh++; search = null; error = null
                                 }) { Text("刷新清单") }
@@ -654,10 +753,10 @@ internal fun ChatDocumentsDialog(
                                 val validQuery = query.isNotBlank() && query.codePointCount(0, query.length) <= 120 &&
                                     !hasLoneSurrogate(query) && query.none { it.isISOControl() && it !in "\r\n\t" }
                                 OutlinedTextField(query, { query = it; search = null }, modifier = Modifier.fillMaxWidth(),
-                                    label = { Text("原文关键词（1–120 字符）") }, singleLine = true,
+                                    label = { Text("从所选范围按问题检索（1–120 字符）") }, singleLine = true,
                                     enabled = !operationsLocked, isError = query.isNotBlank() && !validQuery)
                                 Button(enabled = validQuery && interactive && !operationsLocked, onClick = focusedClick {
-                                    search = SearchRequest(area, query, filter)
+                                    search = SearchRequest(area, query, filter, if (area == DocumentScope.Library) folderId else "")
                                 }) { Text("搜索原文，不调用模型") }
                             }
                             if (requestedSearch != null) {
@@ -678,7 +777,7 @@ internal fun ChatDocumentsDialog(
                                             Text(hit.excerpt)
                                             TextButton(enabled = interactive && !operationsLocked, onClick = focusedClick {
                                                 read = DocumentRead(area, hit.source.documentId, hit.source.segment - 1, hit.source.segment)
-                                            }) { Text("定位 · ${position(hit.source.segment, hit.source.page)}") }
+                                            }) { Text("定位 · ${position(hit.source.segment, hit.source.page)}" + if (hit.source.ocr) " · OCR" else "") }
                                         }
                                     }
                                 }
@@ -692,7 +791,7 @@ internal fun ChatDocumentsDialog(
                                     else -> Text("${area.label} · ${list.size} 份文档", style = MaterialTheme.typography.titleMedium)
                                 }
                             }
-                            if (list != null) items(list, key = { it.id }) { doc ->
+                            if (list != null) items(list.filter { area != DocumentScope.Library || folderId.isEmpty() || it.folderId == folderId }, key = { it.id }) { doc ->
                                 OutlinedCard(onClick = focusedClick { read = DocumentRead(area, doc.id); error = null; notice = null },
                                     enabled = interactive && !operationsLocked, modifier = Modifier.fillMaxWidth()) {
                                     Column(Modifier.padding(12.dp)) {
@@ -733,7 +832,7 @@ internal fun position(segment: Int, page: Int?): String =
 private fun DocumentText(segment: DocumentSegment, highlighted: Boolean = false) {
     OutlinedCard(Modifier.fillMaxWidth()) {
         Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-            Text((if (highlighted) "原定位 · " else "") + position(segment.segment, segment.page),
+            Text((if (highlighted) "原定位 · " else "") + position(segment.segment, segment.page) + if (segment.ocr) " · OCR" else "",
                 color = MaterialTheme.colorScheme.primary, style = MaterialTheme.typography.labelLarge)
             SelectionContainer { Text(segment.text) }
         }

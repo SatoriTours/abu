@@ -16,14 +16,15 @@ import (
 	"sync"
 	"time"
 	"unicode/utf8"
+
+	"abu.local/backend/internal/model"
 )
 
 const (
-	groupLimit        = 128
-	groupPeopleLimit  = 32
-	groupBotLimit     = 8
-	groupMessageLimit = 2000
-	groupPageSize     = 50
+	groupLimit       = 128
+	groupPeopleLimit = 32
+	groupBotLimit    = 8
+	groupPageSize    = 50
 )
 
 type groupPerson struct {
@@ -42,17 +43,24 @@ type groupBot struct {
 	ID         string `json:"id"`
 	Birth      string `json:"birth"`
 	Assignment string `json:"assignment"`
+	Limit      string `json:"limit,omitempty"`
 }
 
 type groupRoom struct {
-	Scope       string        `json:"botId"`
-	ID          string        `json:"id"`
-	Title       string        `json:"title"`
-	Owner       groupPerson   `json:"owner"`
-	Members     []groupPerson `json:"members"`
-	Invitations []groupInvite `json:"invitations"`
-	Bots        []groupBot    `json:"bots"`
-	Sent        int           `json:"sent"`
+	Scope       string                    `json:"botId"`
+	ID          string                    `json:"id"`
+	Title       string                    `json:"title"`
+	Owner       groupPerson               `json:"owner"`
+	Members     []groupPerson             `json:"members"`
+	Invitations []groupInvite             `json:"invitations"`
+	Bots        []groupBot                `json:"bots"`
+	Sent        int                       `json:"sent"`
+	Generation  string                    `json:"generation,omitempty"`
+	Reads       map[string]groupReadState `json:"reads,omitempty"`
+	Mode        string                    `json:"mode,omitempty"`
+	Host        string                    `json:"host,omitempty"`
+	Config      string                    `json:"config,omitempty"`
+	Changes     int64                     `json:"changes,omitempty"`
 }
 
 func (room groupRoom) includes(person groupPerson) bool {
@@ -60,34 +68,50 @@ func (room groupRoom) includes(person groupPerson) bool {
 }
 
 type groupEvent struct {
-	Scope  string `json:"botId"`
-	ID     string `json:"id"`
-	Kind   string `json:"kind"`
-	Author string `json:"author"`
-	Text   string `json:"text"`
-	State  string `json:"state,omitempty"`
-	Role   string `json:"role,omitempty"`
-	Cause  string `json:"cause,omitempty"`
-	At     string `json:"at"`
+	Scope            string               `json:"botId"`
+	ID               string               `json:"id"`
+	Kind             string               `json:"kind"`
+	Author           string               `json:"author"`
+	Text             string               `json:"text"`
+	State            string               `json:"state,omitempty"`
+	Role             string               `json:"role,omitempty"`
+	Cause            string               `json:"cause,omitempty"`
+	At               string               `json:"at"`
+	Revision         int64                `json:"revision,omitempty"`
+	Withdrawn        bool                 `json:"withdrawn,omitempty"`
+	Quote            int64                `json:"quote,omitempty"`
+	Attachment       *groupAttachmentInfo `json:"attachment,omitempty"`
+	PassiveForward   bool                 `json:"passiveForward,omitempty"`
+	ForwardedBy      string               `json:"forwardedBy,omitempty"`
+	ForwardOwner     string               `json:"forwardOwner,omitempty"`
+	Receipt          string               `json:"receipt,omitempty"`
+	Mentions         []string             `json:"mentions,omitempty"`
+	Trigger          string               `json:"trigger,omitempty"`
+	KnowledgeSources []documentCitation   `json:"knowledgeSources,omitempty"`
 }
 
 type groupMessage struct {
-	Seq    int64  `json:"seq"`
-	Kind   string `json:"kind"`
-	Author string `json:"author"`
-	Text   string `json:"text"`
-	State  string `json:"state,omitempty"`
-	Role   string `json:"role,omitempty"`
-	At     string `json:"at"`
+	Seq int64 `json:"seq"`
+	groupEvent
+	QuoteText   string `json:"quoteText,omitempty"`
+	QuoteAuthor string `json:"quoteAuthor,omitempty"`
 }
 
 type groupJob struct {
-	Scope  string      `json:"botId"`
-	ID     string      `json:"id"`
-	Owner  groupPerson `json:"owner"`
-	Sender groupPerson `json:"sender"`
-	Bot    groupBot    `json:"bot"`
-	Direct bool        `json:"direct,omitempty"`
+	Scope               string      `json:"botId"`
+	ID                  string      `json:"id"`
+	Owner               groupPerson `json:"owner"`
+	Sender              groupPerson `json:"sender"`
+	Bot                 groupBot    `json:"bot"`
+	Direct              bool        `json:"direct,omitempty"`
+	Trigger             string      `json:"trigger,omitempty"`
+	Config              string      `json:"config,omitempty"`
+	Moderate            bool        `json:"moderate,omitempty"`
+	AskTarget           string      `json:"askTarget,omitempty"`
+	File                string      `json:"file,omitempty"`
+	KnowledgeFiles      []string    `json:"knowledgeFiles,omitempty"`
+	KnowledgeMembership string      `json:"knowledgeMembership,omitempty"`
+	Choices             []groupBot  `json:"choices,omitempty"`
 }
 
 type groupService struct {
@@ -113,9 +137,18 @@ func newGroupService(h *Household) *groupService {
 		running: map[string]groupRun{}, slots: make(chan struct{}, groupModelConcurrency)}
 	g.handler.HandleFunc("GET /api/groups", g.list)
 	g.handler.HandleFunc("GET /api/groups/{group}", g.read)
+	g.handler.HandleFunc("GET /api/groups/{group}/messages/{id}", g.messageStatus)
+	g.handler.HandleFunc("POST /api/groups/{group}/messages/{id}", g.messageStatus)
+	g.handler.HandleFunc("POST /api/groups/{group}/read", g.acknowledge)
+	g.handler.HandleFunc("POST /api/groups/{group}/actions", g.action)
+	g.handler.HandleFunc("POST /api/groups/{group}/attachments/{id}", g.uploadAttachment)
+	g.handler.HandleFunc("GET /api/groups/{group}/attachments/{id}", g.readAttachment)
+	g.handler.HandleFunc("DELETE /api/groups/{group}/attachments/{id}", g.discardAttachment)
+	g.handler.HandleFunc("POST /api/groups/{group}/messages", g.post)
+	g.handler.HandleFunc("GET /api/groups/{group}/knowledge", g.searchGroupKnowledge)
+	g.handler.HandleFunc("POST /api/groups/{group}/knowledge", g.askGroupKnowledge)
 	for pattern, action := range map[string]string{
 		"POST /api/groups":                            "create",
-		"POST /api/groups/{group}/messages":           "send",
 		"POST /api/groups/{group}/invites":            "invite",
 		"POST /api/groups/{group}/join":               "join",
 		"DELETE /api/groups/{group}/invites/{target}": "revoke",
@@ -158,12 +191,33 @@ func (g *groupService) openLocked(create bool) error {
 		return err
 	}
 	err = transaction(db.DB, func(tx *sql.Tx) error {
+		for _, query := range []string{
+			"CREATE TABLE IF NOT EXISTS group_files(room TEXT NOT NULL, id TEXT NOT NULL, uploader TEXT NOT NULL, message TEXT NOT NULL DEFAULT '', name TEXT NOT NULL, mime TEXT NOT NULL, raw BLOB NOT NULL, parts TEXT NOT NULL, prompt_bytes INTEGER NOT NULL, staged_at INTEGER NOT NULL, PRIMARY KEY(room,id))",
+			"CREATE INDEX IF NOT EXISTS group_file_message ON group_files(room,message)",
+			"CREATE INDEX IF NOT EXISTS group_file_staging ON group_files(staged_at) WHERE message=''",
+			"CREATE INDEX IF NOT EXISTS group_event_file ON records(bot,json_extract(data,'$.attachment.id')) WHERE kind='group_event'",
+			"CREATE INDEX IF NOT EXISTS group_forwarder ON records(bot,json_extract(data,'$.forwardOwner')) WHERE kind='group_event'",
+			"CREATE INDEX IF NOT EXISTS group_visible ON records(bot,seq) WHERE " + visibleGroupEvent,
+			"CREATE INDEX IF NOT EXISTS group_context_live ON records(bot,seq) WHERE " + contextGroupEvent,
+			"CREATE INDEX IF NOT EXISTS group_sender ON records(" + groupEventSender + ",bot,seq) WHERE kind='group_event'",
+		} {
+			if _, err := tx.Exec(query); err != nil {
+				return err
+			}
+		}
+		if _, err := tx.Exec("DELETE FROM group_files WHERE message='' AND staged_at<?", groupStageCutoff()); err != nil {
+			return err
+		}
 		jobs, err := readRows[groupJob](tx, "kind='group_job' ORDER BY seq")
 		if err != nil {
 			return err
 		}
 		for _, job := range jobs {
-			if err := recordGroupResult(tx, job, "", "", "interrupted"); err != nil {
+			room, err := readOne[groupRoom](tx, "kind='group_room' AND bot=? AND id=?", job.Scope, job.Scope)
+			if err != nil {
+				return err
+			}
+			if err := recordGroupResult(tx, &room, job, "", "", "interrupted"); err != nil {
 				return err
 			}
 		}
@@ -193,10 +247,15 @@ func (g *groupService) available(p groupPerson) bool {
 }
 
 type groupSummary struct {
-	ID       string `json:"id"`
-	Title    string `json:"title"`
-	Owner    string `json:"owner"`
-	InviteID string `json:"inviteId,omitempty"`
+	ID       string        `json:"id"`
+	Title    string        `json:"title"`
+	Owner    string        `json:"owner"`
+	InviteID string        `json:"inviteId,omitempty"`
+	Latest   *groupMessage `json:"latest,omitempty"`
+	Unread   int           `json:"unread,omitempty"`
+	Notify   int64         `json:"notify,omitempty"`
+	Mention  int64         `json:"mention,omitempty"`
+	Muted    bool          `json:"muted,omitempty"`
 }
 
 func (g *groupService) list(w http.ResponseWriter, r *http.Request) {
@@ -223,6 +282,24 @@ func (g *groupService) list(w http.ResponseWriter, r *http.Request) {
 			}
 			item := groupSummary{ID: room.ID, Title: room.Title, Owner: room.Owner.Name}
 			if room.includes(p) {
+				messages, err := groupMessages(g.db, room.ID, " AND seq>0 ORDER BY seq DESC", visibleGroupRows, 0, 1)
+				if err != nil {
+					apiError(w, 503, "storage_unavailable")
+					return
+				}
+				if err := resolveGroupQuotes(g.db, room.ID, messages); err != nil {
+					apiError(w, 503, "storage_unavailable")
+					return
+				}
+				if len(messages) != 0 {
+					preview := messages[0]
+					if text := []rune(preview.Text); len(text) > 160 {
+						preview.Text = string(text[:160]) + "…"
+					}
+					item.Latest = &preview
+				}
+				state := room.Reads[p.Name]
+				item.Unread, item.Notify, item.Mention, item.Muted = state.Unread, state.Notify, state.Mention, state.Muted
 				rooms = append(rooms, item)
 				continue
 			}
@@ -245,12 +322,12 @@ func (g *groupService) room(id string) (groupRoom, error) {
 	return readOne[groupRoom](g.db, "kind='group_room' AND bot=? AND id=?", id, id)
 }
 
-func readGroupMessages(db sqlReader, id string, after int64, modelContext bool, limit int) ([]groupMessage, error) {
-	query := "SELECT seq,data FROM records WHERE kind='group_event' AND bot=? AND seq>? ORDER BY seq LIMIT ?"
-	if modelContext {
-		query = "SELECT seq,data FROM records WHERE kind='group_event' AND bot=? AND seq>? AND json_extract(data,'$.kind') IN ('human','bot') ORDER BY seq DESC LIMIT ?"
+func groupMessages(db sqlReader, id, window, source string, cursor int64, limit int) ([]groupMessage, error) {
+	args := []any{id}
+	if strings.Contains(window, "?") {
+		args = append(args, cursor)
 	}
-	rows, err := db.Query(query, id, after, limit)
+	rows, err := db.Query("SELECT seq,data FROM "+source+" AND bot=?"+window+" LIMIT ?", append(args, limit)...)
 	if err != nil {
 		return nil, err
 	}
@@ -266,20 +343,46 @@ func readGroupMessages(db sqlReader, id string, after int64, modelContext bool, 
 		if err := decodeRow(raw, &event); err != nil {
 			return nil, err
 		}
-		out = append(out, groupMessage{seq, event.Kind, event.Author, event.Text, event.State, event.Role, event.At})
+		out = append(out, publicGroupMessage(seq, event))
 	}
 	return out, rows.Err()
 }
 
 func (g *groupService) read(w http.ResponseWriter, r *http.Request) {
-	after := int64(0)
-	if raw := r.URL.Query().Get("after"); raw != "" {
+	q := r.URL.Query()
+	mode := q.Get("page")
+	cursor := int64(0)
+	if raw := q.Get("after"); raw != "" {
 		var err error
-		after, err = strconv.ParseInt(raw, 10, 64)
-		if err != nil || after < 0 {
+		cursor, err = strconv.ParseInt(raw, 10, 64)
+		if err != nil || cursor < 0 {
 			apiError(w, 400, "invalid_cursor")
 			return
 		}
+	}
+	if mode == "before" {
+		var err error
+		cursor, err = strconv.ParseInt(q.Get("before"), 10, 64)
+		if err != nil || cursor <= 0 {
+			apiError(w, 400, "invalid_cursor")
+			return
+		}
+	}
+	changes, err := strconv.ParseInt(q.Get("changes"), 10, 64)
+	if q.Get("changes") != "" && (err != nil || changes < 0) {
+		apiError(w, 400, "invalid_cursor")
+		return
+	}
+	if mode == "at" {
+		cursor, err = strconv.ParseInt(q.Get("at"), 10, 64)
+		if err != nil || cursor <= 0 {
+			apiError(w, 400, "invalid_cursor")
+			return
+		}
+	}
+	if mode != "" && mode != "latest" && mode != "before" && mode != "after" && mode != "at" {
+		apiError(w, 400, "invalid_cursor")
+		return
 	}
 	g.mu.Lock()
 	p, ok := g.actor(w, r)
@@ -298,7 +401,42 @@ func (g *groupService) read(w http.ResponseWriter, r *http.Request) {
 		groupAccessError(w, err)
 		return
 	}
-	messages, err := readGroupMessages(g.db, room.ID, after, false, groupPageSize+1)
+	source := legacyGroupRows
+	window := " AND seq>? ORDER BY seq"
+	reset := (mode == "after" || mode == "before") && q.Get("generation") != room.Generation
+	if reset {
+		mode = "latest"
+	}
+	descending := mode == "latest" || mode == "before"
+	if mode != "" {
+		source = visibleGroupRows
+	}
+	switch mode {
+	case "latest":
+		cursor = 0
+		window = " AND seq>0 ORDER BY seq DESC"
+	case "before":
+		window = " AND seq<? ORDER BY seq DESC"
+	case "at":
+		window = " AND seq>=? ORDER BY seq"
+	}
+	messages, err := groupMessages(g.db, room.ID, window, source, cursor, groupPageSize+1)
+	var patches []groupMessage
+	patchCursor := room.Changes
+	if err == nil && mode == "at" && (len(messages) == 0 || messages[0].Seq != cursor) {
+		g.mu.Unlock()
+		apiError(w, 404, "group_message_not_found")
+		return
+	}
+	if err == nil && mode == "after" && q.Get("changes") != "" && !reset {
+		patches, patchCursor, err = groupPatches(g.db, room, changes)
+	}
+	if err == nil {
+		err = resolveGroupQuotes(g.db, room.ID, messages)
+	}
+	if err == nil {
+		err = resolveGroupQuotes(g.db, room.ID, patches)
+	}
 	g.mu.Unlock()
 	if err != nil {
 		apiError(w, 503, "storage_unavailable")
@@ -308,8 +446,11 @@ func (g *groupService) read(w http.ResponseWriter, r *http.Request) {
 	if more {
 		messages = messages[:groupPageSize]
 	}
+	if descending {
+		slices.Reverse(messages)
+	}
 	if len(messages) > 0 {
-		after = messages[len(messages)-1].Seq
+		cursor = messages[len(messages)-1].Seq
 	}
 	members := []string{}
 	for _, member := range room.Members {
@@ -318,6 +459,8 @@ func (g *groupService) read(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	bots := []map[string]any{}
+	adapter := model.Snapshot(g.h.provider)
+	options := model.Options(adapter)
 	for _, ref := range room.Bots {
 		bot, valid := g.h.groupBot(room.Owner, ref.ID)
 		name := ref.ID
@@ -326,7 +469,22 @@ func (g *groupService) read(w http.ResponseWriter, r *http.Request) {
 		} else {
 			valid = false
 		}
-		bots = append(bots, map[string]any{"id": ref.ID, "name": name, "available": valid})
+		target, label := "", ""
+		if valid {
+			for _, option := range options {
+				if option.ID == bot.ModelID {
+					target, label = option.DestinationID, option.Name
+					if option.ID == "" {
+						if name := model.DefaultDisplayName(adapter); name != "" {
+							label = name
+						}
+					}
+					break
+				}
+			}
+		}
+		bots = append(bots, map[string]any{"id": ref.ID, "name": name, "available": valid, "limit": groupBotLimitMode(ref),
+			"modelId": bot.ModelID, "modelLabel": label, "destination": target})
 	}
 	invitations := []map[string]string{}
 	if p.same(room.Owner) {
@@ -339,7 +497,7 @@ func (g *groupService) read(w http.ResponseWriter, r *http.Request) {
 	g.mu.Lock()
 	current, active := g.actor(w, r)
 	latest, latestErr := g.room(room.ID)
-	g.mu.Unlock()
+	defer g.mu.Unlock()
 	if !active {
 		return
 	}
@@ -347,8 +505,17 @@ func (g *groupService) read(w http.ResponseWriter, r *http.Request) {
 		groupAccessError(w, latestErr)
 		return
 	}
+	if latest.Generation != room.Generation || latest.Changes != room.Changes || latest.Config != room.Config || !slices.EqualFunc(room.Members, latest.Members, groupPerson.same) ||
+		!slices.Equal(room.Bots, latest.Bots) || !slices.EqualFunc(room.Invitations, latest.Invitations, func(a, b groupInvite) bool {
+		return a.ID == b.ID && a.Person.same(b.Person)
+	}) {
+		apiError(w, 409, "group_snapshot_changed")
+		return
+	}
 	writeJSON(w, 200, map[string]any{"id": room.ID, "title": room.Title, "owner": room.Owner.Name,
-		"members": members, "bots": bots, "invitations": invitations, "messages": messages, "cursor": after, "more": more})
+		"members": members, "bots": bots, "invitations": invitations, "messages": messages, "cursor": cursor, "more": more, "generation": room.Generation, "reset": reset, "unread": latest.Reads[p.Name].Unread,
+		"changes": patchCursor, "patches": patches, "changesMore": patchCursor < room.Changes, "mode": groupMode(room), "host": room.Host,
+		"muted": latest.Reads[p.Name].Muted})
 }
 
 func groupAccessError(w http.ResponseWriter, err error) {
@@ -392,9 +559,9 @@ func (h *Household) groupBot(owner groupPerson, id string) (storedBot, bool) {
 }
 
 func (g *groupService) mutate(w http.ResponseWriter, r *http.Request, action string) {
-	var input struct{ Title, BotID, ID, Text, Username, InviteID string }
+	var input struct{ Title, BotID, Username, InviteID string }
 	if r.Method == http.MethodPost {
-		keys := map[string][]string{"create": {"title", "botId"}, "send": {"id", "text"}, "invite": {"username"}, "join": {"inviteId"}, "add_bot": {"botId"}}
+		keys := map[string][]string{"create": {"title", "botId"}, "invite": {"username"}, "join": {"inviteId"}, "add_bot": {"botId"}}
 		raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 16<<10))
 		if err != nil || !validRoleJSON(raw) || exactTodoObject(raw, keys[action]...) == nil || json.Unmarshal(raw, &input) != nil {
 			apiError(w, 400, "invalid_group_request")
@@ -443,7 +610,7 @@ func (g *groupService) mutate(w http.ResponseWriter, r *http.Request, action str
 			return
 		}
 		id := rand.Text()
-		room := groupRoom{Scope: id, ID: id, Title: title, Owner: p, Members: []groupPerson{p}, Bots: []groupBot{{bot.ID, bot.Birth, rand.Text()}}}
+		room := groupRoom{Scope: id, ID: id, Title: title, Owner: p, Members: []groupPerson{p}, Bots: []groupBot{{ID: bot.ID, Birth: bot.Birth, Assignment: rand.Text()}}}
 		if err := putRow(g.db, "group_room", room); err != nil {
 			apiError(w, 503, "storage_unavailable")
 			return
@@ -454,10 +621,6 @@ func (g *groupService) mutate(w http.ResponseWriter, r *http.Request, action str
 	room, err := g.room(r.PathValue("group"))
 	if err != nil || !g.available(room.Owner) || (action != "join" && !room.includes(p)) {
 		groupAccessError(w, err)
-		return
-	}
-	if action == "send" {
-		g.send(w, r, room, p, input.ID, input.Text)
 		return
 	}
 	host := p.same(room.Owner)
@@ -499,7 +662,13 @@ func (g *groupService) mutate(w http.ResponseWriter, r *http.Request, action str
 		room.Invitations = slices.DeleteFunc(room.Invitations, func(i groupInvite) bool { return i.ID == target })
 	case "remove":
 		if target == room.Owner.Name {
-			if _, err := g.db.Exec("DELETE FROM records WHERE bot=?", room.ID); err != nil {
+			if err := transaction(g.db.DB, func(tx *sql.Tx) error {
+				if _, err := tx.Exec("DELETE FROM group_files WHERE room=?", room.ID); err != nil {
+					return err
+				}
+				_, err := tx.Exec("DELETE FROM records WHERE bot=?", room.ID)
+				return err
+			}); err != nil {
 				apiError(w, 503, "storage_unavailable")
 				return
 			}
@@ -509,21 +678,29 @@ func (g *groupService) mutate(w http.ResponseWriter, r *http.Request, action str
 			return
 		}
 		room.Members = slices.DeleteFunc(room.Members, func(m groupPerson) bool { return m.Name == target })
+		delete(room.Reads, target)
+		if _, err := g.db.Exec("DELETE FROM group_files WHERE room=? AND uploader=? AND message=''", room.ID, target); err != nil {
+			groupAccessError(w, err)
+			return
+		}
 	case "add_bot":
 		i := slices.IndexFunc(room.Bots, func(b groupBot) bool { return b.ID == bot.ID })
 		if i >= 0 {
 			if room.Bots[i].Birth != bot.Birth {
-				room.Bots[i] = groupBot{bot.ID, bot.Birth, rand.Text()}
+				room.Bots[i] = groupBot{ID: bot.ID, Birth: bot.Birth, Assignment: rand.Text()}
 			}
 		} else {
 			if len(room.Bots) >= groupBotLimit {
 				apiError(w, 409, "group_bot_limit")
 				return
 			}
-			room.Bots = append(room.Bots, groupBot{bot.ID, bot.Birth, rand.Text()})
+			room.Bots = append(room.Bots, groupBot{ID: bot.ID, Birth: bot.Birth, Assignment: rand.Text()})
 		}
 	case "remove_bot":
 		room.Bots = slices.DeleteFunc(room.Bots, func(b groupBot) bool { return b.ID == target })
+		if room.Host == target {
+			room.Mode, room.Host, room.Config = "mentions", "", newSyncVersion()
+		}
 	}
 	if err := putRow(g.db, "group_room", room); err != nil {
 		apiError(w, 503, "storage_unavailable")

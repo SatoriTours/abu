@@ -151,9 +151,23 @@ static void notifyAction(GDBusConnection *c,const char *sender,const char *path,
     guint id;const char *action;
     if(!g_variant_is_of_type(args,G_VARIANT_TYPE("(us)")))return;
     g_variant_get(args,"(u&s)",&id,&action);
-    if(noteId && id==noteId && !strcmp(action,"default"))showWindow();
+    if(noteId && id==noteId && !strcmp(action,"default")){
+        showWindow();
+        if(groupNotice)post(GROUP_NOTICE);
+    }
+}
+void abuClearGroupNotify(void){
+    if(!groupNotice)return;
+    groupNotice=0;
+    if(noteId && bus){
+        GVariant *r=g_dbus_connection_call_sync(bus,NOTIFY,"/org/freedesktop/Notifications",NOTIFY,
+            "CloseNotification",g_variant_new("(u)",noteId),NULL,G_DBUS_CALL_FLAGS_NO_AUTO_START,600,NULL,NULL);
+        if(r)g_variant_unref(r);
+        noteId=0;
+    }
 }
 void abuWatch(int enabled){
+    if(!enabled)groupNotice=0;
     if(enabled && !watchTimer)watchTimer=g_timeout_add_seconds(ABU_CHECK_SECONDS,watchTick,NULL);
     if(!enabled && watchTimer){g_source_remove(watchTimer);watchTimer=0;}
     if(!enabled && noteId && bus){
@@ -163,14 +177,15 @@ void abuWatch(int enabled){
         noteId=0;
     }
 }
-int abuNotify(void){
+int abuNotify(int group){
+    groupNotice=group;
     if(!connectBus())return 0;
     if(!noteAction)noteAction=g_dbus_connection_signal_subscribe(bus,NOTIFY,NOTIFY,"ActionInvoked",
         "/org/freedesktop/Notifications",NULL,0,notifyAction,NULL,NULL);
     const char *actions[]={"default","打开",NULL};
     GVariant *r=g_dbus_connection_call_sync(bus,NOTIFY,"/org/freedesktop/Notifications",NOTIFY,
         "Notify",g_variant_new("(susss^asa{sv}i)","Abu Desktop",noteId,"mail-message-new",
-        "布灵","任务状态已更新，请打开任务中心查看。",actions,NULL,8000),
+        "布灵",group==2?"群里有人点名了你":group?"群聊有新消息":"任务状态已更新，请打开任务中心查看。",actions,NULL,8000),
         G_VARIANT_TYPE("(u)"),0,1200,NULL,NULL);
     if(!r)return 0;
     g_variant_get(r,"(u)",&noteId);g_variant_unref(r);
@@ -223,7 +238,16 @@ int abuHide(void){
     if(!tray())return 0;
     ShowWindow(root,SW_HIDE);return 1;
 }
+void abuClearGroupNotify(void){
+    if(!groupNotice)return;
+    groupNotice=0;
+    if(icon.hWnd){
+        icon.uFlags=NIF_INFO;icon.szInfo[0]=0;
+        Shell_NotifyIconW(NIM_MODIFY,&icon);
+    }
+}
 void abuWatch(int enabled){
+    if(!enabled)groupNotice=0;
     if(!root)return;
     if(enabled && !watching)watching=SetTimer(root,CHECK_TASKS,ABU_CHECK_SECONDS*1000,NULL)!=0;
     if(!enabled && watching){
@@ -234,12 +258,13 @@ void abuWatch(int enabled){
         }
     }
 }
-int abuNotify(void){
+int abuNotify(int group){
+    groupNotice=group;
     if(!tray())return 0;
     icon.uFlags=NIF_INFO;
     icon.dwInfoFlags=NIIF_INFO|NIIF_RESPECT_QUIET_TIME;
     wcscpy(icon.szInfoTitle,L"Abu Desktop");
-    wcscpy(icon.szInfo,L"\u4efb\u52a1\u72b6\u6001\u5df2\u66f4\u65b0\uff0c\u8bf7\u6253\u5f00\u4efb\u52a1\u4e2d\u5fc3\u67e5\u770b\u3002");
+    wcscpy(icon.szInfo,group==2?L"\u7fa4\u91cc\u6709\u4eba\u70b9\u540d\u4e86\u4f60":group?L"\u7fa4\u804a\u6709\u65b0\u6d88\u606f":L"\u4efb\u52a1\u72b6\u6001\u5df2\u66f4\u65b0\uff0c\u8bf7\u6253\u5f00\u4efb\u52a1\u4e2d\u5fc3\u67e5\u770b\u3002");
     return Shell_NotifyIconW(NIM_MODIFY,&icon);
 }
 void abuCleanup(void){
@@ -259,6 +284,7 @@ static int shellEvent(HWND w,UINT msg,WPARAM wp,LPARAM lp){
     }
     if(msg!=TRAY_MESSAGE || wp!=1)return 0;
     if(lp==WM_LBUTTONUP||lp==NIN_BALLOONUSERCLICK)showWindow();
+    if(lp==NIN_BALLOONUSERCLICK && groupNotice)post(GROUP_NOTICE);
     if(lp==WM_RBUTTONUP){
         POINT p;GetCursorPos(&p);SetForegroundWindow(w);
         HMENU h=CreatePopupMenu();

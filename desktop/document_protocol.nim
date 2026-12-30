@@ -59,12 +59,16 @@ proc documentPath*(r:DocumentRequest, scope:Scope):string =
   of docSearch:
     require(validateUtf8(r.query) == -1 and '\0' notin r.query and r.query.runeLen in 1..120)
     result.add "&q=" & encoded(r.query)
+    if r.mode=="question":result.add "&mode=question"
+    if r.folder!="":result.add "&folder=" & encoded(r.folder)
     if r.id != "":
       require(documentId(r.id))
       result.add "&documentId=" & encoded(r.id)
   of docUpload:
     require(documentName(r.name) and validId(r.key) and r.raw.len in 1..maxDocumentFile)
     result.add "&name=" & encoded(r.name) & "&uploadId=" & encoded(r.key)
+    if r.folder!="":result.add "&folder=" & encoded(r.folder)
+    if r.ocr!="":result.add "&ocr=" & encoded(r.ocr)
   of docCopy:
     require(validId(r.key))
     result.add "&uploadId=" & encoded(r.key)
@@ -80,6 +84,7 @@ proc documentInfo*(j:JsonNode):DocumentInfo =
   result.id = j.field("id")
   result.name = j.field("name")
   result.format = j.field("format")
+  result.folder = j.field("folderId",optional=true)
   result.area = documentArea(j.field("scope"))
   result.created = j.field("createdAt")
   result.count = j.boundedInt("segmentCount",1,maxDocumentParts)
@@ -99,6 +104,7 @@ proc documentListResult*(j:JsonNode, area:DocumentArea):seq[DocumentInfo] =
 proc documentPart(j:JsonNode):DocumentPart =
   result.segment = j.boundedInt("segment",1,maxDocumentParts)
   result.page = j.boundedInt("page",1,high(int32).int,optional=true)
+  result.ocr = j{"ocr"}.getBool()
   result.text = j.field("text")
   require(result.text.runeLen in 1..1000)
 
@@ -122,6 +128,7 @@ proc documentPage*(j:JsonNode, r:DocumentRequest):DocumentPage =
 proc documentSource(j:JsonNode,scope:Scope):DocumentSource =
   result.id = j.field("documentId")
   result.name = j.field("name")
+  result.ocr = j{"ocr"}.getBool()
   require(documentId(result.id) and documentName(result.name))
   result.area = documentArea(j.field("scope"))
   result.segment = j.boundedInt("segment",1,maxDocumentParts)
@@ -253,7 +260,7 @@ proc discardDocumentPreview*(m:var Model) =
 
 proc freezeDocument*(m:var Model,call:DocumentRequest,value:DocumentPreview) =
   m.documents.grant = DocumentGrant(epoch:m.epoch,binding:m.binding,bot:m.scope.bot,
-    session:m.scope.session,call:call,preview:value)
+    session:m.scope.session,routing:m.sessionChoice.routing,call:call,preview:value)
   m.documents.reviewPage=0
   m.documents.view = documentReview
 
@@ -264,7 +271,7 @@ proc documentAuthorized*(m:Model,epoch:uint64):bool =
     m.phase == idle and m.checkFrom == idle and m.ready and m.page.configured and not m.older and
     not (m.page.rows.len > 0 and m.page.rows[^1].status == "running") and not m.editingRole and
     m.bound and m.binding == g.binding and m.epoch == epoch and g.epoch == epoch and
-    m.scope.bot == g.bot and m.scope.session == g.session and
+    m.scope.bot == g.bot and m.scope.session == g.session and m.sessionChoice.routing == g.routing and
     (if g.call.selected.len>0:d.selected==g.call.selected else:d.id == g.call.id and d.area == g.call.area) and
     d.mode == g.call.mode and d.question == g.call.question and d.questionPage == g.call.page and
     (if g.call.selected.len>0 or g.preview.reviewCount>1:d.reviewPage>=g.preview.reviewCount else:true) and

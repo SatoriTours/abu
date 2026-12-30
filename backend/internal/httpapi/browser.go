@@ -41,6 +41,7 @@ const (
 // account through the space, to one identity, one holder and one generation; every mobile
 // request carries the generation it believes in, so a stale screen or action is refused.
 type Browser struct {
+	meterOwner  string
 	publicHTTP  http.RoundTripper // test transport; production builds the pinned transport per read
 	lookups     map[*webPermit]context.CancelFunc
 	cfg         *BrowserConfig

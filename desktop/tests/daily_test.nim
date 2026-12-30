@@ -170,9 +170,13 @@ try:
   doAssert m.older and m.selected == "0", $m.older & ":" & m.selected & ":" & m.note
   m.newChat()
   settle()
+  m.fetchModels()
+  settle()
+  m.reviewModelSwitch(m.catalogItems[1])
+  doAssert m.panel == confirmModelSwitch and m.effectiveModel != "pro" and m.phase == idle
   m.setModel("pro")
   settle()
-  doAssert m.effectiveModel == "pro"
+  doAssert m.effectiveModel == "pro" and m.sessionChoice.routing == "fixture-route-1"
   m.draft = "resume-run"
   m.sendMessage()
   settle()

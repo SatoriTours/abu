@@ -42,6 +42,9 @@ func optionalRunID(fields map[string]json.RawMessage, runID string) bool {
 
 // replyPlan is the result of the shared precondition stage of both reply variants.
 type replyPlan struct {
+	actualModel  string
+	attemptRoute string
+	fallback     bool
 	autoLookup   bool
 	resume       *lookupHandoff
 	resumeTool   string
@@ -57,6 +60,8 @@ type replyPlan struct {
 	cancel       context.CancelFunc
 	active       *activeReply
 	autoRevision int64
+	previous     *Message
+	login        context.Context
 }
 
 // planReply validates one reply request and marks the message as running. Every failure is
@@ -70,16 +75,25 @@ func (s *chatStore) planReply(w http.ResponseWriter, r *http.Request) (*replyPla
 		AutoLookup bool   `json:"autoLookup"`
 		Resume     string `json:"resumeLookup"`
 		Retry      bool   `json:"retry"`
-		// Regenerate replaces a stored reply on the newest turn instead of returning it.
-		Regenerate bool   `json:"regenerate"`
-		RunID      string `json:"runId"`
-		SessionID  string `json:"sessionId"`
+		// Regenerate requests another answer on the newest turn.
+		Regenerate      bool           `json:"regenerate"`
+		RunID           string         `json:"runId"`
+		SessionID       string         `json:"sessionId"`
+		RoutingRevision string         `json:"routingRevision"`
+		Fallback        *replyFallback `json:"fallback"`
 	}
+	preview := r.URL.Path == replyFallbackPath
 	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 2048))
-	fields, valid := scopedBody(raw, []string{"messageId"}, []string{"retry", "regenerate", "runId", "sessionId", "autoLookup", "resumeLookup"})
+	fields, valid := scopedBody(raw, []string{"messageId"}, []string{"retry", "regenerate", "runId", "sessionId", "autoLookup", "resumeLookup", "routingRevision", "fallback"})
 	if err != nil || !valid || json.Unmarshal(raw, &input) != nil || input.MessageID == "" ||
 		(fields["autoLookup"] != nil && (r.URL.Path != "/api/chat/replies/stream" || string(fields["autoLookup"]) == "null")) || len(input.MessageID) > 128 || !optionalRunID(fields, input.RunID) {
 		apiError(w, 400, "invalid_reply_request")
+		return nil, false
+	}
+	if (preview || fields["fallback"] != nil) &&
+		(input.Fallback == nil || input.RunID == "" || input.AutoLookup || fields["resumeLookup"] != nil ||
+			input.Regenerate || !input.Fallback.valid(preview) || !preview && !input.Retry) {
+		apiError(w, 400, "invalid_reply_fallback")
 		return nil, false
 	}
 	sessionID, sessionOK := optionalSessionID(fields)
@@ -97,7 +111,7 @@ func (s *chatStore) planReply(w http.ResponseWriter, r *http.Request) (*replyPla
 	var recalledModel, recalledDestination, summary string
 	prepare := func(bot Bot) {
 		p := &replyPlan{bot: bot, messageID: input.MessageID, sessionID: sessionID,
-			key: [2]string{bot.ID, sessionID}}
+			key: [2]string{bot.ID, sessionID}, login: syncLogin(r)}
 		s.mu.Lock()
 		defer s.mu.Unlock()
 		if syncLogin(r).Err() != nil {
@@ -115,12 +129,18 @@ func (s *chatStore) planReply(w http.ResponseWriter, r *http.Request) (*replyPla
 			apiError(w, 404, "session_not_found")
 			return
 		}
-		provider, vision, dest, modelCode, modelStatus := s.resolveSessionModelLocked(bot, sessionID)
-		if modelCode != "" {
-			apiError(w, modelStatus, modelCode)
-			return
+		var provider model.Completer
+		var vision bool
+		var dest string
+		if input.Fallback == nil {
+			var modelCode string
+			var modelStatus int
+			provider, vision, dest, modelCode, modelStatus = s.resolveSessionModelLocked(bot, sessionID)
+			if modelCode != "" {
+				apiError(w, modelStatus, modelCode)
+				return
+			}
 		}
-		p.provider = provider
 		sessionModelID := s.sessionModelIDLocked(bot, sessionID)
 		message, ok := s.message(w, bot.ID, sessionID, input.MessageID)
 		if !ok {
@@ -151,11 +171,31 @@ func (s *chatStore) planReply(w http.ResponseWriter, r *http.Request) (*replyPla
 				p.resumeTool = "read"
 			}
 		}
-		if input.RunID != "" && input.RunID == message.RunID || !input.Regenerate && message.ReplyStatus == "completed" {
+		if !preview && (input.RunID != "" && input.RunID == message.RunID ||
+			input.Fallback == nil && !input.Regenerate && message.ReplyStatus == "completed") {
 			p.alreadyDone = true
 			p.message = message
 			plan = p
 			return
+		}
+		if message.Forwarded {
+			apiError(w, 409, "forwarded_message_has_no_reply")
+			return
+		}
+		if !s.checkSessionSend(w, bot.ID, sessionID, input.RoutingRevision) {
+			return
+		}
+		if input.Fallback == nil && message.RoutingRevision != input.RoutingRevision {
+			apiError(w, 409, "reply_model_changed")
+			return
+		}
+		if input.Regenerate && message.ReplyStatus == "completed" {
+			if len(message.Answers) >= maxChatAnswers {
+				apiError(w, 409, "answer_version_limit")
+				return
+			}
+			previous := message
+			p.previous = &previous
 		}
 		if recall != nil && (message.RunID != recalledTurn.RunID || message.ReplyStatus != recalledTurn.ReplyStatus ||
 			sessionModelID != recalledModel || dest != recalledDestination) {
@@ -164,7 +204,7 @@ func (s *chatStore) planReply(w http.ResponseWriter, r *http.Request) (*replyPla
 		}
 		// Keep spent round IDs even when the latest round is superseded.
 		receipt := fmt.Sprintf("%x", sha256.Sum256(eventJSON([]string{input.MessageID, input.RunID})))
-		if input.RunID != "" {
+		if input.RunID != "" && !preview {
 			var used bool
 			if err := s.QueryRow("SELECT EXISTS(SELECT 1 FROM records WHERE kind='reply_receipt' AND bot=? AND session=? AND id=?)", bot.ID, sessionID, receipt).Scan(&used); err != nil {
 				apiError(w, 500, "storage_failed")
@@ -190,13 +230,21 @@ func (s *chatStore) planReply(w http.ResponseWriter, r *http.Request) (*replyPla
 		}
 		// Regenerate is an explicit, always allowed replacement of any stored reply on the
 		// newest turn, including a completed one, so it needs no separate retry flag.
-		if !input.Regenerate && message.ReplyStatus != "" && !input.Retry {
+		if !preview && !input.Regenerate && message.ReplyStatus != "" && !input.Retry {
 			apiError(w, 409, "explicit_retry_required")
 			return
 		}
 		var contextMessages []model.Message
 		p.autoLookup = input.AutoLookup
-		if message.Document != nil {
+		if input.Fallback != nil {
+			provider = s.prepareFallback(w, message, *input.Fallback, sessionModelID, input.RoutingRevision, input.RunID, preview)
+			if provider == nil {
+				return
+			}
+			p.fallback = true
+			message.FallbackFrom = message.ReplyModel
+			contextMessages = []model.Message{{Role: "user", Content: message.Content}}
+		} else if message.Document != nil {
 			groups, ok := s.resolveDocumentSelection(w, message, sessionModelID, dest, model.PreviewID(provider, dest), true)
 			if !ok {
 				return
@@ -230,10 +278,13 @@ func (s *chatStore) planReply(w http.ResponseWriter, r *http.Request) (*replyPla
 					summary = ""
 				}
 			}
-			memory, e := s.memoryContext(bot.ID)
-			if e != nil {
-				apiError(w, 500, "storage_failed")
-				return
+			var memory []model.Message
+			if !s.isTemporarySession(bot.ID, sessionID) {
+				memory, e = s.memoryContext(bot.ID)
+				if e != nil {
+					apiError(w, 500, "storage_failed")
+					return
+				}
 			}
 			sources, sensitive, ok := s.replySources(w, bot, history, summary, sessionModelID, dest, vision)
 			if !ok {
@@ -243,7 +294,7 @@ func (s *chatStore) planReply(w http.ResponseWriter, r *http.Request) (*replyPla
 			contextMessages = append(rolePrompt(bot.Instructions), memory...)
 			contextMessages = append(contextMessages, sources...)
 			for _, m := range chatPlan.previous {
-				if m.Document != nil {
+				if m.Document != nil || m.Forwarded {
 					continue
 				}
 				contextMessages = append(contextMessages, model.Message{Role: "user", Content: m.Content})
@@ -263,12 +314,21 @@ func (s *chatStore) planReply(w http.ResponseWriter, r *http.Request) (*replyPla
 		next := message
 		next.ReplyStatus = "running"
 		next.Reply, next.RunID, next.Lookup = "", input.RunID, nil
+		next.FallbackRoute = ""
+		next.AnswerID = ""
+		next.ReplyModel = model.DefaultDisplayName(provider)
+		if next.ReplyModel == "" {
+			next.ReplyModel = sessionModelID
+		}
 		history[len(history)-1] = next
 		if e = s.writeTurn(bot.ID, sessionID, next.CreatedAt, func(tx *sql.Tx) error {
 			if input.RunID != "" {
 				if e := putRow(tx, "reply_receipt", map[string]string{"botId": bot.ID, "sessionId": sessionID, "id": receipt}); e != nil {
 					return e
 				}
+			}
+			if p.previous != nil {
+				return nil
 			}
 			return putRow(tx, "message", next)
 		}); e != nil {
@@ -297,6 +357,25 @@ func (s *chatStore) planReply(w http.ResponseWriter, r *http.Request) (*replyPla
 				p.autoRevision = 0
 			}
 		}
+		purpose := "chat"
+		switch {
+		case p.autoLookup:
+			purpose = "lookup"
+		case input.Regenerate:
+			purpose = "regenerate"
+		case p.fallback:
+			purpose = "fallback_retry"
+		case input.Retry:
+			purpose = "retry"
+		case next.Document != nil:
+			purpose = "document"
+		}
+		parent = model.WithCall(parent, model.CallScope{Owner: s.meterOwner, Role: bot.ID, Session: sessionID, Kind: purpose, Inference: bot.tuning()})
+		parent = model.ObserveUsage(parent, func(u model.Usage) {
+			if u.Model != "" {
+				p.actualModel = u.Model
+			}
+		})
 		ctx, stopModel := context.WithTimeout(parent, timeout)
 		cancel := stopModel
 		if login, ok := r.Context().Value(replyLoginKey{}).(context.Context); ok && r.URL.Path != "/api/chat/replies/stream" {
@@ -313,6 +392,7 @@ func (s *chatStore) planReply(w http.ResponseWriter, r *http.Request) (*replyPla
 		}
 		s.workersDone.Add(1)
 		s.active[p.key] = active
+		p.provider, p.attemptRoute = provider, fallbackRoute(provider)
 		p.message, p.context = next, contextMessages
 		p.ctx, p.cancel, p.active = ctx, cancel, active
 		plan = p
@@ -366,6 +446,9 @@ func (s *chatStore) settleReply(plan *replyPlan, result, partial string, callErr
 	}
 	delete(s.generating, plan.key)
 	next := plan.message
+	if plan.actualModel != "" {
+		next.ReplyModel = plan.actualModel
+	}
 	outcome := "completed"
 	switch {
 	case wasCancelled:
@@ -383,15 +466,36 @@ func (s *chatStore) settleReply(plan *replyPlan, result, partial string, callErr
 	default:
 		next.Reply = ""
 		next.ReplyStatus = "failed"
+		// Older failures and failures after any streamed delta have no safe retry proof.
+		if partial == "" && !plan.fallback && next.fallbackPlain() {
+			next.FallbackRoute = plan.attemptRoute
+		}
 		outcome = "failed"
 	}
+	if plan.previous != nil {
+		if outcome != "completed" {
+			preserved := *plan.previous
+			preserved.RunID = plan.active.runID
+			return preserved, outcome
+		}
+		if len(next.Answers) == 0 {
+			next.Answers = append(next.Answers, plan.previous.answer())
+		}
+		answer := next.answer()
+		next.AnswerID = answer.ID
+		next.Answers = append(next.Answers, answer)
+	}
 	if err := s.saveReply(next); err != nil {
+		if plan.previous != nil {
+			return *plan.previous, "storage_failed"
+		}
 		m := plan.message
 		m.ReplyStatus = "interrupted"
 		return m, "storage_failed"
 	}
-	if outcome == "completed" {
+	if outcome == "completed" && !plan.fallback {
 		s.startAutoMemoryLocked(plan, next)
+		s.startChatTitleLocked(plan, next)
 	}
 	return next, outcome
 }
@@ -402,7 +506,7 @@ func (s *chatStore) reply(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if plan.alreadyDone {
-		writeJSON(w, 200, plan.message)
+		writeJSON(w, 200, publicChatMessage(plan.message))
 		return
 	}
 	var result string
@@ -422,7 +526,7 @@ func (s *chatStore) reply(w http.ResponseWriter, r *http.Request) {
 	case "failed":
 		apiError(w, http.StatusBadGateway, "model_reply_failed")
 	default:
-		writeJSON(w, 200, message)
+		writeJSON(w, 200, publicChatMessage(message))
 	}
 }
 
@@ -433,7 +537,7 @@ func (s *chatStore) replyStream(w http.ResponseWriter, r *http.Request) {
 	}
 	if plan.alreadyDone {
 		startEventStream(w)
-		_ = writeEvent(w, "done", eventJSON(plan.message))
+		_ = writeEvent(w, "done", eventJSON(publicChatMessage(plan.message)))
 		return
 	}
 	// Unlike a normal resumable completion, never leave a browsing task
@@ -482,7 +586,10 @@ func (s *chatStore) replyStream(w http.ResponseWriter, r *http.Request) {
 			if last.IsZero() || time.Since(last) >= 400*time.Millisecond {
 				plan.message.Reply = plan.active.partial
 				last = time.Now()
-				return s.saveReply(plan.message)
+				if plan.previous == nil {
+					return s.saveReply(plan.message)
+				}
+				return nil
 			}
 			return nil
 		}
@@ -517,7 +624,7 @@ func (s *chatStore) replyStream(w http.ResponseWriter, r *http.Request) {
 		case event, ok := <-events:
 			if !ok {
 				end := <-finished
-				writeReplyResult(w, end.message, end.outcome)
+				writeReplyResult(w, publicChatMessage(end.message), end.outcome)
 				return
 			}
 			if writeEvent(w, event.name, event.data) != nil {
@@ -532,6 +639,9 @@ func (s *chatStore) checkpoint(plan *replyPlan) error {
 	defer s.mu.Unlock()
 	if plan.ctx.Err() != nil || s.active[plan.key] != plan.active {
 		return context.Canceled
+	}
+	if plan.previous != nil {
+		return nil
 	}
 	return s.saveReply(plan.message)
 }

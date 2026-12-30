@@ -1,4 +1,5 @@
 # Included by abu.nim; the Leaf owner stays the sole writer.
+include model_tools_view
 include model_settings_view
 
 proc route(store:Store,p:Panel):Callback =
@@ -18,11 +19,11 @@ proc route(store:Store,p:Panel):Callback =
       model.searchRange = thisRole
 
 proc modelRow(store:Store,item:Choice,canSet:bool):Node =
-  let choose = action(store): model.setModel(item.id)
+  let choose = action(store): model.reviewModelSwitch(item)
   let create = action(store):
     model.newChat(item.id,if item.id == "":"default" else:"selected")
   row(@[text(item.label.short(24) & (if item.vision:" · 图文" else:""),key="name",styles=fillWidth),
-    tool("选用","set",choose,not canSet),tool("新对话","new",create)],
+    tool("切换…","set",choose,not canSet),tool("新对话","new",create)],
     key="model-" & item.id,styles=line)
 
 proc hitRow(store:Store,hit:Hit,i:int,small:bool):Node =
@@ -70,6 +71,25 @@ proc serverRow(store:Store,server:string,i:int):Node =
     model.goBack()
   tool(server.short(50),"server-" & $i,pick)
 
+proc forwardPick(store: Store, label, id: string, index: int, busy: bool): Node =
+  let pick = action(store):
+    if id in model.forwarding: model.forwarding.keepItIf(it != id)
+    elif model.forwarding.len < 10: model.forwarding.add id
+  tool(label,"pick-forward-" & $index,pick,busy)
+
+proc forwardTarget(store: Store, label, id, kind: string, busy: bool): Node =
+  let pick = action(store):
+    case kind
+    of "role": model.chooseForwardBot(id)
+    of "session":
+      model.forwardSession = id
+      model.forwardGroup = ""
+    of "room":
+      model.forwardGroup = id
+      model.forwardSession = ""
+    else: discard
+  tool(label,"forward-" & kind & "-" & id,pick,busy)
+
 proc details(m:Model,store:Store):Node =
   let busy = m.phase != idle
   let name = m.roles.label(m.scope.bot) & " / " & m.sessions.label(m.scope.session)
@@ -78,11 +98,22 @@ proc details(m:Model,store:Store):Node =
     of modelSettings: "模型设置"
     of sharedModels: "模型设置"
     of management: "管理对话"
-    of search: "查找消息"
+    of search: (if m.historySearch.bookmarks: "消息收藏夹" else: "查找消息")
     of exportPanel: "导出会话"
     of summaryPanel: "早期对话摘录"
     of handoffPanel: "人工接管"
     of catalog: "会话模型"
+    of confirmModelSwitch: "确认切换模型"
+    of confirmAITitle: "开启本会话的 AI 标题"
+    of branchPanel: "建立独立对话分支"
+    of forwardPanel: "合并转发"
+    of modelUsagePanel: "模型用量与上下文"
+    of modelInferencePanel: "角色推理参数"
+    of modelComparePanel: "多模型对比"
+    of modelFinancePanel: "费率与预算"
+    of modelFallbackPanel: "用备用模型重试"
+    of groupKnowledgePanel: "群知识库"
+    of promptPanel: "常用提示词与快捷指令"
     of attachment,confirmSend: "本地材料"
     of Panel.reading: "阅读消息"
     of editForm: "编辑最新消息"
@@ -96,7 +127,27 @@ proc details(m:Model,store:Store):Node =
   case m.panel
   of management:
     items.add text(name.short(32),key="session")
-    items.add chip("查看模型 · 用其他模型新建","model",ButtonIcon.star,route(store,catalog),busy)
+    let chat = m.sessionChoice
+    items.add chip("切换会话模型","model",ButtonIcon.star,route(store,catalog),busy)
+    addButton("模型用量与上下文","usage",model.beginModelTool(modelUsagePanel))
+    addButton("角色推理参数","inference",model.beginModelTool(modelInferencePanel))
+    addButton("多模型对比","compare",model.beginModelTool(modelComparePanel))
+    addButton("常用提示词与快捷指令","prompts",model.openPrompts())
+    addButton("新建临时聊天 · 历史保留","temporary",model.newChat(temporary=true))
+    addButton((if voiceActive():"停止本地语音" else:"本地语音输入到草稿"),"voice-draft",
+      (model.panel=home;model.startVoice()))
+    if m.sessionChoice.temporary:
+      items.add text("临时聊天禁用长期记忆，历史和草稿保留至手动删除。",key="temporary-mode",styles=bodyStyle())
+    addButton((if chat.pinned: "取消置顶" else: "置顶会话"),"pin",model.organizeChat("pinned",not chat.pinned))
+    addButton((if chat.favorite: "取消收藏会话" else: "收藏会话"),"favorite",model.organizeChat("favorite",not chat.favorite))
+    addButton((if chat.archived: "恢复会话" else: "归档会话"),"archive",model.organizeChat("archived",not chat.archived))
+    if chat.aiTitle:
+      addButton("关闭 AI 标题","ai-title",model.organizeChat("aiTitle",false))
+    elif not chat.manualTitle and not chat.archived:
+      items.add tool("开启 AI 标题…","ai-title",route(store,confirmAITitle),busy)
+    items.add tool("消息收藏夹","bookmarks",action(store,(
+      model.panel=search;model.query="";model.hits= @[];model.historySearch=HistorySearch(bookmarks:true);
+      model.searchRange=allRoles;model.searchServer())),busy)
     let reload=action(store):
       model.goBack()
       model.refresh()
@@ -156,15 +207,58 @@ proc details(m:Model,store:Store):Node =
       onSubmit=action(store,model.renameChat(model.title)))
     addButton("保存","save",model.renameChat(model.title))
   of catalog:
-    var canSet = m.ready and m.page.rows.len == 0 and not m.older
-    for session in m.sessions:
-      if session.id == m.scope.session and session.source != "": canSet = false
-    items.add text((if canSet:"当前空会话可选择一次模型，也可新建会话。" else:
-      "模型已锁定，换模型请新建会话。") & "  当前：" &
-      (if m.activeModel.label != "":m.activeModel.label elif m.effectiveModel == "":"默认" else:m.effectiveModel),
-      key="model-help",variant="secondary")
+    let canSet = m.ready and m.checkFrom == idle and not m.older and not m.sessionChoice.archived
+    items.add text("当前模型 · " & m.modelLabel,key="model-help",variant="secondary")
     for item in m.catalogItems: items.add modelRow(store,item,canSet and not busy)
     addButton("刷新模型","refresh-options",model.fetchModels())
+  of confirmModelSwitch:
+    items.add text("切换到 " & m.switchChoice.label & (if m.switchChoice.vision: " · 支持图文" else: " · 文字"),
+      key="model-selected",styles=bodyStyle())
+    items.add text("后续新消息使用此模型。文字上下文继续使用；附件和文档需重新预览。",
+      key="model-switch-effect",styles=bodyStyle())
+    addButton("确认切换","switch-model",model.setModel(model.switchChoice.id))
+  of confirmAITitle:
+    items.add text("一次普通回复成功后，向当前模型提供该提问的前 240 字生成标题。额外调用一次，可能计费。可随时关闭，手动标题优先。",
+      key="title-effects",styles=bodyStyle())
+    addButton("开启 AI 标题","enable",model.organizeChat("aiTitle",true))
+  of branchPanel:
+    items.add text("从所选" & (if m.branchPart == "answer": "回答" else: "提问") &
+      "开始独立会话。复制截至该位置的普通文字和已选回答；附件、受限消息及协作权限需重新选择。",
+      key="branch-effects",styles=bodyStyle())
+    addButton("建立分支","branch",model.confirmBranch())
+  of forwardPanel:
+    if m.forwardConfirm != "":
+      items.add text("发送到 " & m.forwardTitle,key="forward-target",styles=bodyStyle())
+      items.add text("合并成一条消息，转发不调用模型，也不加入目标会话的模型上下文。",
+        key="forward-effect",styles=bodyStyle())
+      items.add documentPlain(m.forwardContent,"forward-content",250)
+      addButton("确认发送","confirm-forward",model.forwardChat())
+      addButton("返回修改","edit-forward",(model.forwardConfirm="";model.note=""))
+    else:
+      items.add text("选择 1–10 条文字消息，按历史顺序合并。",key="pick-messages",styles=bodyStyle())
+      for i in countdown(m.page.rows.high,0):
+        let msg = m.page.rows[i]
+        if not msg.shareable: continue
+        let id = msg.id
+        let chosen = id in m.forwarding
+        items.add forwardPick(store,(if chosen: "✓ " else: "") & msg.content.short(34),id,i,busy)
+      items.add divider("target-separator")
+      items.add text("目标机器人或群聊",key="target-label",styles=bodyStyle())
+      for item in m.roles:
+        let id = item.id
+        if id == m.scope.bot: continue
+        items.add forwardTarget(store,(if id == m.forwardBot and m.forwardGroup == "": "✓ " else: "") & item.label,
+          id,"role",busy)
+      for item in m.forwardSessions:
+        let id = item.id
+        if item.archived: continue
+        items.add forwardTarget(store,(if m.forwardSession == id: "✓ " else: "") & item.label,
+          id,"session",busy)
+      for room in m.groupRows:
+        let id = room.id
+        items.add forwardTarget(store,(if m.forwardGroup == id: "✓ " else: "") & room.title,id,"room",busy)
+      items.add tool("预览合并内容","preview-forward",action(store,model.forwardChat()),
+        busy or m.forwarding.len == 0 or (m.forwardSession == "" and m.forwardGroup == ""))
   of search:
     let local = m.historySearch.local
     let start = action(store):
@@ -175,7 +269,7 @@ proc details(m:Model,store:Store):Node =
       onChange=action(store,(model.cancelSearch();model.query=e.value;model.note="")))
     var choices:seq[Node]
     for scope in SearchRange:
-      if scope != allRoles or local: choices.add rangeButton(store,scope,m.searchRange==scope,busy,local)
+      choices.add rangeButton(store,scope,m.searchRange==scope,busy,local)
     choices.add column(@[],key="search-spacer",styles=fillWidth)
     if m.phase in {searching,locating}:
       choices.add tool("取消","cancel",action(store,(model.cancelSearch();model.note="已取消搜索")))
@@ -183,7 +277,7 @@ proc details(m:Model,store:Store):Node =
       choices.add gallery.button("搜索",start,"go",size=UiSize.sm,icon=ButtonIcon.search,disabled=busy)
     items.add row(choices,key="search-actions",styles=style({"width":"full","align":"center","gap":"4"}))
     if not local:
-      if m.searchRange != thisChat:
+      if m.searchRange == thisRole:
         items.add text("搜索角色",key="role-caption")
         for role in m.roles:
           items.add searchRoleButton(store,role,m.epoch,role.id==m.historySearch.bot,busy)
@@ -205,8 +299,9 @@ proc details(m:Model,store:Store):Node =
       model.historySearch.local = not model.historySearch.local
       if model.searchRange == allRoles: model.searchRange = thisRole
       model.note = ""
-    items.add tool((if local: "切换到全历史搜索" else: "切换到本地查找 · 含材料名"),
-      "search-mode",switchMode,busy)
+    if not m.historySearch.bookmarks:
+      items.add tool((if local: "切换到全历史搜索" else: "切换到本地查找 · 含材料名"),
+        "search-mode",switchMode,busy)
     if m.partial: items.add text("已达搜索上限，结果不完整。请缩小范围。",key="limit")
     for i,item in m.hits: items.add hitRow(store,item,i,m.compact)
     if m.historySearch.cursor != "":
@@ -244,8 +339,8 @@ proc details(m:Model,store:Store):Node =
       key="about",variant="secondary",styles=bodyStyle())
     addButton("新建独立窗口 · Ctrl+Shift+N","window",model.newWindow())
     if m.token!="":
-      items.add text("本窗口开启后每 15 秒检查当前角色的任务；不显示任务内容。",key="privacy",variant="secondary")
-      addButton((if m.alerts.enabled:"关闭任务通知" else:"开启任务通知"),"notifications",
+      items.add text("窗口运行时检查群聊和当前角色的任务。通知不显示正文。",key="privacy",variant="secondary")
+      addButton((if m.alerts.enabled:"关闭系统通知" else:"开启系统通知"),"notifications",
         (model.alerts=Alerts(enabled:not model.alerts.enabled);model.observeTasks()))
       if m.alerts.failed:items.add text("暂时无法读取任务，将在下次检查时重试",key="alert-error")
     addButton("隐藏到托盘","hide",model.hideWindow())
@@ -263,6 +358,8 @@ proc details(m:Model,store:Store):Node =
     items = modelPreferencesView(m,store)
   of sharedModels:
     items = sharedModelsView(m,store)
+  of modelUsagePanel,modelInferencePanel,modelComparePanel,modelFinancePanel,modelFallbackPanel,groupKnowledgePanel,promptPanel:
+    items = modelToolItems(m,store)
   of editForm:
     items.add ui.textarea(m.editText,key="edited",height=180,
       onChange=action(store,(model.editText=e.value)))

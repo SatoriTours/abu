@@ -157,6 +157,7 @@ internal class AuthController(
     private val checkHealth: suspend (String) -> HealthResult,
     private val onActivateSession: (serverUrl: String, token: String, clearSavedDrafts: Boolean) -> Unit = { _, _, _ -> },
     private val onClearSession: (previousServerUrl: String, previousToken: String) -> Unit = { _, _ -> },
+    private val onClearGroupChat: (String, String, String) -> Unit = { _, _, _ -> },
     private val onPurgeAccountLocalData: (serverUrl: String, username: String, token: String) -> Unit = { _, _, _ -> },
     private val savedConnections: SavedConnections? = null,
 ) {
@@ -596,6 +597,7 @@ internal class AuthController(
             }
         } finally {
             if (ticket == generation) {
+                if (oldMode == AuthMode.ACCOUNT) onClearGroupChat(oldUrl, username, oldToken)
                 savedConnections?.forget(accountKeyOf(oldUrl, username, oldMode))
                 connection.clearToken(returnConnections.firstOrNull()?.serverUrl)
                 serverUrl = connection.serverUrl

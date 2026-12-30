@@ -63,7 +63,7 @@ internal fun readDocumentBytes(stream: InputStream): ByteArray {
     return output.toByteArray()
 }
 
-internal suspend fun stageChatDocument(context: Context, uri: Uri): StagedChatDocument = runInterruptible(Dispatchers.IO) {
+internal suspend fun stageChatDocument(context: Context, uri: Uri, allowImages: Boolean = false): StagedChatDocument = runInterruptible(Dispatchers.IO) {
     if (uri.scheme != "content") throw ChatException("请选择系统文件访问器中的文件", "invalid_document")
     val resolver = context.contentResolver
     val (name, size) = resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE), null, null, null)
@@ -82,6 +82,7 @@ internal suspend fun stageChatDocument(context: Context, uri: Uri): StagedChatDo
     }
     when (name.substringAfterLast('.', "").lowercase()) {
         "txt", "md", "markdown", "csv", "docx", "pdf" -> Unit
+        "jpg", "jpeg", "png" -> if (!allowImages) throw ChatException("请用图片入口", "unsupported_document_format")
         else -> throw ChatException("只支持 TXT、Markdown、CSV、DOCX 和 PDF，未上传", "unsupported_document_format")
     }
     if (size != null && size > MAX_DOCUMENT_UPLOAD_BYTES) {

@@ -128,3 +128,22 @@ func groupMentions(text string, names map[string]string) map[string]bool {
 	}
 	return targets
 }
+
+// Braces identify an account, while square brackets identify a BOT.
+func groupPersonMentioned(text, username string) bool {
+	for i, marker := range text {
+		if marker != '@' && marker != '＠' {
+			continue
+		}
+		if i > 0 {
+			prev, _ := utf8.DecodeLastRuneInString(text[:i])
+			if !mentionBoundary(prev) {
+				continue
+			}
+		}
+		if rest, ok := strings.CutPrefix(text[i+utf8.RuneLen(marker):], "{"+username+"}"); ok && mentionEnd(rest) {
+			return true
+		}
+	}
+	return false
+}

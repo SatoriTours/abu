@@ -95,6 +95,21 @@ func PreviewID(selected Completer, identity string) string {
 	return identity // custom adapters must explicitly opt in with an opaque, non-secret ID
 }
 
+// DefaultDisplayName exposes the configured model name without routing or credential details.
+func RouteDetails(p Completer) (service, upstream string) {
+	if c, ok := Snapshot(p).(*OpenAI); ok {
+		return c.baseURL, c.model
+	}
+	return "", ""
+}
+
+func DefaultDisplayName(p Completer) string {
+	if c, ok := Snapshot(p).(*OpenAI); ok {
+		return c.model
+	}
+	return ""
+}
+
 func Options(p Completer) []ModelOption {
 	p = Snapshot(p)
 	out := []ModelOption{}
@@ -153,6 +168,7 @@ func Resolve(p Completer, id string) (selected Completer, vision bool, identity 
 	if picked.providerID != "" {
 		destination += "\x00" + picked.providerID
 	}
+	picked.meter, picked.modelID = c.meter, id
 	return &picked, vision, fmt.Sprintf("%x", sha256.Sum256([]byte(destination)))
 }
 

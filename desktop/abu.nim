@@ -1,4 +1,4 @@
-import std/[os,strutils, unicode, json, jsonutils, tables]
+import std/[os,strutils, unicode, json, jsonutils, tables, algorithm, sequtils]
 import leaf
 import leaf/ui as ui
 import leaf/core as core
@@ -51,8 +51,9 @@ else:
   # GTK Leaf does not pump TaskScope. Deliver through its native event bridge.
   proc abuChatWatch(enabled:cint) {.importc,cdecl.}
   proc abuChatDue():cint {.exportc,cdecl.} =
+    if voiceDue(last):return 1
     let active=abuChatForeground()!=0
-    if last.panel==groupsPanel:return cint(last.groupRefreshDue(active))
+    if last.panel==groupsPanel:return cint(last.groupRefreshDue(active,active and abuGroupTail()!=0))
     let tail=active and last.wantsChatReceipt and abuChatTail()!=0
     cint(follower.chatDue(active,tail))
 
@@ -61,13 +62,28 @@ proc room(m:Model):int =
 
 proc space(m:Model,reserve:int):float = float(clamp(m.room-reserve,150,960))
 
+proc iconKey(label,key:string,glyph:ButtonIcon,cmd:Callback,off=false,
+    face=UiVariant.ghost):Node =
+  when defined(windows):
+    # The stock Win32 fallback displays the native caption used by accessibility.
+    var width=14
+    for r in label.runes:
+      width += (if r.int<256:8 else:15)
+    let node=gallery.button(label,cmd,key,variant=face,size=UiSize.sm,disabled=off)
+    var layout=node.styles
+    layout["width"]= $max(42,width)
+    layout["height"]="34"
+    core.ui(node.kind,key=node.key,text=node.text,disabled=node.disabled,
+      onClick=node.handler(click),styles=layout,attributes=node.attributes)
+  else:
+    gallery.button(label,cmd,key,variant=face,size=UiSize.icon,icon=glyph,disabled=off)
+
 proc menuButton(store:Store,off=false):Node =
-  gallery.button("Abu · 菜单",key="menu",disabled=off,variant=UiVariant.ghost,
-    size=UiSize.icon,icon=ButtonIcon.menu,
-    onClick=proc(e:Event) =
+  iconKey("Abu · 菜单","menu",ButtonIcon.menu,
+    proc(e:Event) =
       var model = store.read()
       model.menu()
-      store.set(model))
+      store.set(model),off)
 
 proc deliver(owner: Store): bool =
   var m = owner.read()
@@ -142,17 +158,15 @@ let line = style({"gap":"10","width":"full","align":"center"})
 let compact = style({"height":"34"})
 let fillWidth = style({"width":"0","flex_grow":"1"})
 
-proc iconKey(label,key:string,glyph:ButtonIcon,cmd:Callback,off=false,
-    face=UiVariant.ghost):Node =
-  gallery.button(label,cmd,key,variant=face,size=UiSize.icon,icon=glyph,disabled=off)
-
 proc chip(label,key:string,glyph:ButtonIcon,cmd:Callback,off=false):Node =
   gallery.button(label,cmd,key,variant=UiVariant.ghost,size=UiSize.sm,icon=glyph,disabled=off)
 
 proc themeButton(m: Model, store: Store, small=false): Node =
-  gallery.button(if m.dark: "浅色外观" else: "深色外观", key="theme", variant=UiVariant.ghost,
-    size=(if small:UiSize.icon else:UiSize.sm),icon=(if m.dark:ButtonIcon.sun else:ButtonIcon.moon),
-    onClick=action(store,(model.dark = not model.dark)))
+  let label=if m.dark:"浅色外观" else:"深色外观"
+  let glyph=if m.dark:ButtonIcon.sun else:ButtonIcon.moon
+  let toggle=action(store,(model.dark = not model.dark))
+  if small:iconKey(label,"theme",glyph,toggle)
+  else:gallery.button(label,toggle,"theme",variant=UiVariant.ghost,size=UiSize.sm,icon=glyph)
 
 proc titleText(label,key:string,flex=false):Node =
   var st=if flex:fillWidth else:style({"height":"24"})
@@ -183,6 +197,7 @@ proc status(m: Model): string =
   of stopping: "正在停止…"
   of checking: "正在核对历史，未自动重发…"
   of searching: "正在搜索…"
+  of chatAction: "正在更新会话…"
   of locating: "正在核对消息位置…"
   of exporting: "正在导出历史…"
   of loadingSummary: "正在读取早期摘录…"
@@ -264,6 +279,27 @@ proc short(value: string, n: int): string =
   let clean = value.replace("\n"," ").replace("\r"," ")
   if clean.runeLen <= n: clean else: clean.runeSubStr(0,n) & "…"
 
+const nativeScrollGutter = 20
+
+proc peopleDialogWidth(m: Model): int =
+  when defined(windows):clamp(m.width-48,264,336)
+  else:clamp(m.width-156,264,312)
+
+when defined(windows):
+  proc peopleDialogContentWidth(m: Model): int =
+    # Leaf adds 24 DIP of dialog padding on each side.
+    m.peopleDialogWidth-48-nativeScrollGutter
+
+proc scrollWidth(styles: Styles, width: int): Styles =
+  result = styles
+  when defined(windows): result["max_width"] = $max(1,width)
+
+proc rosterPreviewStyle(m: Model): Styles =
+  result = style({"width":"full","height":"20"})
+  when defined(windows):
+    let width=if m.compact:m.peopleDialogContentWidth else:columns(m.width).sidebar-24-nativeScrollGutter
+    result = result.scrollWidth(width-26)
+
 proc roleRow(m:Model,item:Choice,store:Store):Node =
   let pick=action(store):
     if model.navigationLocked:return
@@ -279,10 +315,25 @@ proc roleRow(m:Model,item:Choice,store:Store):Node =
     styles=style({"width":"0","flex_grow":"1","height":"28"}),disabled=m.navigationLocked,onClick=pick)
   let heading=row(@[name,text(clock,key="time",variant="secondary",singleLine=true)],
     key="heading",styles=style({"width":"full","align":"center","gap":"8"}))
-  let detail=text(preview,key="preview",variant="secondary",singleLine=true,
-    styles=style({"width":"full","height":"20"}))
+  let detail=text(preview,key="preview",variant="secondary",singleLine=true,styles=m.rosterPreviewStyle())
   column(@[heading,detail],key="role-" & item.id,variant=(if item.id==m.scope.bot:"selected" else:"default"),
     styles=style({"width":"full","height":"72","justify":(if preview=="":"end" else:"center"),"px":"13"}))
+
+proc groupRoleRow(m:Model,item:GroupItem,store:Store):Node =
+  let select=action(store,model.openGroupFromList(item.id))
+  let name=leaf.button(item.title.short(14),key="pick",variant="ghost",leading=true,
+    styles=style({"width":"0","flex_grow":"1","height":"28"}),disabled=m.navigationLocked,onClick=select)
+  let stamp=minuteLabel(item.latest.at,"")
+  let clock=if stamp.len==16 and stamp[10]==' ':stamp[11..15] else:""
+  let unread=if item.unread>0: $item.unread & " 条未读" else:""
+  let heading=row(@[name,text(unread,key="unread",variant="secondary",singleLine=true),
+    text(clock,key="time",variant="secondary",singleLine=true)],key="heading",
+    styles=style({"width":"full","align":"center","gap":"6"}))
+  let content=if item.latest.text=="" and item.latest.attachment.id!="":item.latest.attachment.name else:item.latest.text
+  let preview=if item.latest.seq==0:"暂无消息" elif item.latest.kind=="decision":"本条模型处理未完成"
+    else:previewText(item.latest.author & " · " & content)
+  column(@[heading,text(preview,key="preview",variant="secondary",singleLine=true,styles=m.rosterPreviewStyle())],
+    key="group:" & item.id,styles=style({"width":"full","height":"72","px":"13"}))
 
 proc returnToChat(store:Store):Node =
   chip("返回聊天","return",ButtonIcon.arrowLeft,action(store,model.menu()))
@@ -316,10 +367,16 @@ proc roleList(m:Model,store:Store):seq[Node] =
     styles=style({"width":"full","height": $groupEntryHeight}),
     disabled=not m.bound or m.phase!=idle or m.navigationLocked,onClick=action(store,model.openGroups()))
   result.add divider("roles-rule")
-  result.add text("聊天角色",key="recent-heading",variant="secondary",
+  result.add text("对话",key="recent-heading",variant="secondary",
     styles=style({"width":"full","px":"10","height":"20"}))
+  var ordered:seq[tuple[stamp:string,node:Node]]
+  for role in m.roles:
+    ordered.add (m.recent(role.id).created.strip(chars={'Z'},leading=false),roleRow(m,role,store))
+  for group in m.groupRows:
+    ordered.add (group.latest.at.strip(chars={'Z'},leading=false),groupRoleRow(m,group,store))
+  ordered.sort(proc(a,b:typeof(ordered[0])):int = cmp(b.stamp,a.stamp))
   var entries:seq[Node]
-  for role in m.roles:entries.add roleRow(m,role,store)
+  for entry in ordered:entries.add entry.node
   if entries.len==0:entries.add text(m.status,key="loading",variant="secondary")
   if m.compact:
     result.add returnToChat(store)
@@ -350,6 +407,9 @@ proc historyItem(item:Choice,m:Model,store:Store):Node =
     if current:model.goBack()
     else:model.choose(model.scope.bot,item.id)
   var label=item.label.short(17)
+  if item.pinned: label = "置顶 · " & label
+  if item.favorite: label = "★ " & label
+  if item.archived: label = "归档 · " & label
   if m.sync.revision(item.id).unread:label="● 未读 · " & label
   if item.label=="新对话" and item.id!="default":label.add " · " & item.id.short(4)
   leaf.button(label,key="session-" & item.id,variant=(if current:"secondary" else:"ghost"),
@@ -359,17 +419,23 @@ proc history(m:Model,store:Store):Node =
   let filter=ui.input(m.filter,key="filter",placeholder="筛选历史记录",onChange=action(store,(model.filter=e.value)))
   let create=chip("新开对话","new",ButtonIcon.edit,action(store,model.newChat()),m.phase!=idle)
   var items= @[row(@[create,returnToChat(store)],
-    key="actions",styles=line),filter]
+    key="actions",styles=line),filter,
+    row(@[chip((if m.showArchived: "查看活跃会话" else: "已归档"),"archived",ButtonIcon.notebook,
+      action(store,(model.showArchived=not model.showArchived))),
+      chip((if m.showFavorites: "显示全部" else: "仅收藏"),"favorites",ButtonIcon.star,
+      action(store,(model.showFavorites=not model.showFavorites)))],key="filters",styles=line)]
   for current in [true,false]:
     var section:seq[Node]
-    for item in m.sessions:
-      if (item.id==m.scope.session)==current and
+    let ordered = m.sessions.sortedByIt(not it.pinned)
+    for item in ordered:
+      if item.archived == m.showArchived and (not m.showFavorites or item.favorite) and
+          (item.id==m.scope.session)==current and
           (m.filter=="" or unicode.toLower(m.filter) in unicode.toLower(item.label)):
         section.add historyItem(item,m,store)
     if section.len>0:
       items.add text(if current:"当前对话" else:"其他对话",key="group-" & $current,variant="secondary")
       items.add section
-  if items.len==2:items.add text("没有匹配的会话",key="empty",variant="secondary")
+  if items.len==3:items.add text("没有匹配的会话",key="empty",variant="secondary")
   ui.sheet(m.roles.label(m.scope.bot).short(9) & " · 历史记录",true,items,
     key="history",width=336,onDismiss=action(store,model.goBack()))
 
@@ -475,6 +541,9 @@ proc lookupNodes(m:Model,store:Store,msg:Message,detail:bool):seq[Node] =
     result.add tool("核对人工接管…","lookup-handoff",action(store,(
       model.selected=msg.id;model.handoffTarget=LookupTicket();model.panel=handoffPanel)),m.phase!=idle)
 
+proc answerOption(store: Store, msg: Message, id, label: string, blocked: bool): Node =
+  tool(label, "answer-" & id, action(store,model.chatMessageAction(msg,"answer",id)), blocked)
+
 proc readMessage(m:Model,store:Store,msg:Message):Node =
   let serial = m.epoch
   let isDocument = msg.documentId != ""
@@ -485,9 +554,23 @@ proc readMessage(m:Model,store:Store,msg:Message):Node =
       tool("引用","quote",action(store,model.quoteMessage(msg)),isDocument),
       tool("删除…","delete",action(store,(model.panel = confirmRemove)))],
       key="prompt-actions",styles=line)]
+  let blocked = m.phase != idle or m.navigationLocked
+  items.add tool((if msg.bookmarked: "取消消息收藏" else: "收藏消息"),"bookmark",
+    action(store,model.chatMessageAction(msg,"bookmark")),blocked or not (msg.shareable or msg.bookmarked))
+  items.add tool("从提问建立分支…","branch-question",action(store,model.beginBranch(msg,"question")),blocked)
+  if msg.status == "completed":
+    items.add tool("从回答建立分支…","branch-answer",action(store,model.beginBranch(msg,"answer")),blocked)
+  items.add tool("合并转发…","forward",action(store,model.beginForward(msg)),blocked or not msg.shareable)
+  if msg.answers.len > 1:
+    items.add text("选择用于后续上下文的回答",key="versions")
+    for i, answer in msg.answers:
+      let id = answer.id
+      let label = (if id == msg.answerId: "✓ " else: "") & "版本 " & $(i+1) & " · " &
+        (if answer.model == "": "模型未记录" else: answer.model)
+      items.add answerOption(store,msg,id,label,blocked or msg.answerId == id)
   if msg.reply != "":
     let doc = if isDocument: Reading(view:DocumentView(text:newlineText(msg.reply))) else: parseReading(msg.reply)
-    items.add row(@[text("回复",key="ai",styles=fillWidth,variant="secondary"),
+    items.add row(@[text("回复 · " & (if msg.replyModel == "": "模型未记录" else: msg.replyModel),key="ai",styles=fillWidth,variant="secondary"),
       tool("复制原文","copy-answer",action(store,model.toastCopy(msg.reply)))],
       key="answer-actions",styles=line)
     if isDocument:
@@ -520,9 +603,12 @@ proc readMessage(m:Model,store:Store,msg:Message):Node =
         items.add row(@[tool("上一批来源","prev-sources",action(store,(dec model.sourceListPage)),first==0),
           tool("下一批来源","next-sources",action(store,(inc model.sourceListPage)),last==msg.documentSources.len)],
           key="source-pages",styles=line)
+  if msg.reply!="":
+    items.add tool((if voiceActive():"停止朗读 / 识别" else:"本地朗读当前回答"),"local-read",
+      action(store,model.startVoice(msg.reply)),m.phase!=idle)
   if msg.reminder!="":
     items.add tool("查看提醒计划","reminder",action(store,model.openReminder(msg)))
-  if msg.reminder=="" and not m.older and msg.id == m.page.rows[^1].id:
+  if msg.reminder=="" and not msg.forwarded and msg.routing == m.sessionChoice.routing and not m.older and msg.id == m.page.rows[^1].id:
     let edit = action(store):
       model.editText = msg.content
       model.editId = msg.id
@@ -530,7 +616,7 @@ proc readMessage(m:Model,store:Store,msg:Message):Node =
     items.add row(@[tool("编辑并重发","edit",edit,not m.canSend or isDocument),
       tool((if msg.status=="completed":"重新生成" else:"重试回复"),"retry",
         action(store,(model.panel = confirmRetry)),not m.canSend)],key="retry-line",styles=line)
-  if not isDocument:
+  if not isDocument and not m.sessionChoice.temporary:
     items.add tool("保存提问为角色记忆…","remember",action(store,model.fromMessage(memoryList,msg)))
     items.add tool("作为协作材料…","delegate",action(store,model.fromMessage(teamRead,msg)))
   ui.scrollArea(ui.scrollAreaContent(items,"reader-body"),m.space(148),"reader")
@@ -549,6 +635,20 @@ const
   replyMinHeight=26
   documentMargin=4 # Leaf GTK text view, per side
 
+proc chatBody(value,key:string,width:int):Node =
+  when defined(windows):
+    # A native label's word-wrap measurement can grow to fit one long word.
+    # RichEdit keeps the original text and wraps within its allocated width.
+    let columns = max(1,width div 15)
+    var span = 0
+    for rune in value.runes:
+      if rune.isWhiteSpace: span = 0
+      else: inc span
+      if span > columns:
+        let height = documentTextHeight(value,max(32,width-8))
+        return documentPlain(value,key,float(clamp(height,32,documentPaneLimit)))
+  text(value,key=key,styles=bodyStyle().scrollWidth(width))
+
 proc answerBody(msg:Message,store:Store,readingWidth:int):Node =
   if msg.documentId == "" and msg.status=="completed" and msg.reply.find({'*','`','#','>','[','|','_'})>=0:
     let doc=parseReading(msg.reply)
@@ -562,7 +662,7 @@ proc answerBody(msg:Message,store:Store,readingWidth:int):Node =
         let width=readingWidth-2*turnInset-2*documentMargin
         let height=clamp(measuredHeight(doc.view,width),replyMinHeight,380)
       return docNode(doc,store,"rich",float(height))
-  text(msg.reply,key="answer",styles=bodyStyle())
+  chatBody(msg.reply,"answer",readingWidth-2*(turnInset+12)-nativeScrollGutter)
 
 proc messageActions(m:Model,store:Store,msg:Message):Node =
   let off=m.phase!=idle or m.navigationLocked
@@ -577,19 +677,20 @@ proc messageActions(m:Model,store:Store,msg:Message):Node =
     chip("详情","inspect",ButtonIcon.notebook,showMessage(store,msg.id),off)],
     key="actions",styles=layout)
 
-proc starter(store:Store,value:string,off:bool):Node =
+proc starter(store:Store,value:string,off:bool,width:int):Node =
   let pick=action(store):
     if model.ready and model.draft=="" and model.phase==idle and model.page.rows.len==0:
       model.draft=value
       inc model.reset
   leaf.button(value,key="idea-" & value,variant="outline",icon=ButtonIcon.arrowRight,leading=true,
-    styles=style({"width":"full","height":"38"}),onClick=pick,disabled=off)
+    styles=style({"width":"full","height":"38"}).scrollWidth(width),onClick=pick,disabled=off)
 
 proc timeline(m:Model,store:Store,height:float64):Node =
   var rows:seq[Node]
   let author=m.chatRole
   let role=author.label
   let width=columns(m.width).reading
+  let turnWidth=width-2*turnInset-nativeScrollGutter
   for i,msg in m.page.rows:
     let id=if validId(msg.id):msg.id else:"legacy:" & $i
     var turn:seq[Node]
@@ -609,15 +710,17 @@ proc timeline(m:Model,store:Store,height:float64):Node =
     of "interrupted":note("已中断")
     of "running":note("正在回复")
     else:discard
+    if msg.fallbackFrom != "":note("原回复失败 · " & msg.fallbackFrom.short(30))
     if caption!="":
-      turn.add row(@[text(caption,key="date",singleLine=true,variant="secondary")],
+      turn.add row(@[text(caption,key="date",singleLine=true,variant="secondary",styles=default(Styles).scrollWidth(turnWidth))],
         key="meta",styles=style({"width":"full","justify":"center"}))
+    let bubble=bubbleWidth(msg.content,width)
     let outgoing=core.ui(NodeKind.column,key="outgoing",children= @[
-      text(msg.content,key="question",styles=bodyStyle())],
+      chatBody(msg.content,"question",bubble-26)],
       attributes=style({"ui_role":"galleryBubble","ui_variant":"secondary"}),
-      styles=style({"width": $bubbleWidth(msg.content,width),"px":"13","py":"10","flex_shrink":"1"}))
+      styles=style({"width": $bubble,"px":"13","py":"10","flex_shrink":"1"}))
     if msg.quote!="":
-      let quoteMax=max(80,width-2*turnInset)
+      let quoteMax=max(80,turnWidth)
       turn.add row(@[text(quoteForMessage(m.page.rows,msg.quote,msg.quoteCreated),
         key="quote-note",singleLine=true,variant="secondary",styles=style({"max_width": $quoteMax}))],
         key="quote-row",styles=style({"width":"full","justify":"end"}))
@@ -625,13 +728,16 @@ proc timeline(m:Model,store:Store,height:float64):Node =
     if msg.reply!="":
       let replyBlock=formCard(@[
         row(@[portrait(author,"reply-avatar",20),
-          text(role.short(14),key="reply-label",variant="secondary",singleLine=true)],
+          text(role.short(14) & " · " & (if msg.replyModel == "": "模型未记录" else: msg.replyModel.short(20)),
+            key="reply-label",variant="secondary",singleLine=true,styles=default(Styles).scrollWidth(turnWidth-24-27))],
           key="reply-author",styles=style({"width":"full","gap":"7","align":"center","height":"22"})),
         answerBody(msg,store,width)],"reply-block",
         style({"width":"full","gap":"7","px":"12","py":"9"}))
       turn.add column(@[replyBlock,messageActions(m,store,msg)],key="response",
         styles=style({"width":"full","gap":"6"}))
     else:turn.add messageActions(m,store,msg)
+    if m.canFallback(msg.id):
+      turn.add tool("用备用模型重试…","fallback",action(store,model.beginFallback(msg.id)))
     for node in lookupNodes(m,store,msg,false):turn.add node
     rows.add core.ui(NodeKind.row,key=id,attributes=style({"ui_role":"galleryMessage","ui_message_id":id}),
       styles=style({"width":"full"}),children= @[column(turn,key="turn",
@@ -640,15 +746,12 @@ proc timeline(m:Model,store:Store,height:float64):Node =
     var items= @[titleText("和" & role.short(12) & "聊点什么？","hello"),
       text("直接提问，或拖入文本文件、图片或 PDF",key="help",variant="secondary")]
     if m.ready and not m.older:
-      var unlocked=true
-      for session in m.sessions:
-        if session.id==m.scope.session and session.source!="":unlocked=false
-      items.add text(m.modelLabel.short(16) & (if unlocked:" · 首条消息前可切换一次" else:" · 模型已锁定"),
-        key="initial-model",variant="secondary")
+      items.add text(m.modelLabel.short(20),key="initial-model",variant="secondary")
+      let ideaWidth=min(290,width-nativeScrollGutter)
       var ideas:seq[Node]
       for idea in ["帮我列一份这周的食材采购清单","把学校通知整理成时间和待办事项","周六早上 8:30 提醒我带水壶"]:
-        ideas.add starter(store,idea,m.draft!="" or m.phase!=idle)
-      items.add column(ideas,key="ideas",styles=style({"width": $min(290,width-20),"gap":"4"}))
+        ideas.add starter(store,idea,m.draft!="" or m.phase!=idle,ideaWidth)
+      items.add column(ideas,key="ideas",styles=style({"width": $ideaWidth,"gap":"4"}))
     rows.add column(items,key="welcome",styles=style({"width":"full","align":"center","gap":"11","py": $max(12,(int(height)-230) div 2)}))
     return ui.scrollArea(ui.scrollAreaContent(rows,"intro"),height,"welcome-view")
   let view=ui.scrollArea(ui.scrollAreaContent(rows,"turns"),height,"history")
@@ -735,9 +838,13 @@ proc conversation(m:Model,store:Store):Node =
   let busy=m.phase!=idle or m.navigationLocked
   let g=columns(m.width)
   let small=g.reading<550
+  let splitHeader=when defined(windows):g.reading<420 else:false
   var head:seq[Node]
   if m.compact:head.add menuButton(store,m.navigationLocked)
-  let title=if m.scope.session=="default":"默认会话" else:m.sessions.label(m.scope.session)
+  let session = m.sessionChoice
+  let title = (if session.archived: "已归档 · " else: "") &
+    (if session.label == "": "默认对话" else: session.label) &
+    (if session.temporary:" · 历史保留" else:"")
   if not small:head.add portrait(m.chatRole,"header-avatar")
   head.add column(@[titleText(m.roles.label(m.scope.bot),"title"),
     text(title,key="session-label",variant="secondary",singleLine=true,
@@ -751,17 +858,22 @@ proc conversation(m:Model,store:Store):Node =
     model.searchRange=thisChat
     model.panel=search
     model.note=""
-  head.add iconKey("查找消息","search",ButtonIcon.search,find,busy)
+  var headTools= @[iconKey("查找消息","search",ButtonIcon.search,find,busy)]
   let showHistory=action(store):
     if model.phase!=idle or model.navigationLocked:return
     model.filter=""
     model.panel=historyPanel
   let historyLabel=if m.sync.anyUnread:"● 未读" elif small:"历史记录" else:"历史"
-  head.add (if small and not m.sync.anyUnread:iconKey(historyLabel,"history-button",ButtonIcon.clock,showHistory,busy)
+  headTools.add (if small and not m.sync.anyUnread:iconKey(historyLabel,"history-button",ButtonIcon.clock,showHistory,busy)
     else:chip(historyLabel,"history-button",ButtonIcon.clock,showHistory,busy))
-  head.add iconKey("工作区工具","services",ButtonIcon.sidebar,action(store,model.newDesk()),busy or not m.ready)
-  head.add iconKey("更多","manage",ButtonIcon.moreHorizontal,route(store,management),busy)
-  let header=row(head,key="head",styles=style({"width":"full","height":"52","gap":"6",
+  headTools.add iconKey("工作区工具","services",ButtonIcon.sidebar,action(store,model.newDesk()),busy or not m.ready)
+  headTools.add iconKey("更多","manage",ButtonIcon.moreHorizontal,route(store,management),busy)
+  let header=if splitHeader:
+    column(@[
+      row(head,key="head-identity",styles=style({"width":"full","height":"42","gap":"6","px":"10","align":"center"})),
+      row(headTools,key="head-tools",styles=style({"width":"full","height":"40","gap":"6","px":"10","align":"center","justify":"end"}))],
+      key="head",styles=style({"width":"full"}))
+  else:row(head & headTools,key="head",styles=style({"width":"full","height":"52","gap":"6",
     "px":(if small:"10" else:"18"),"align":"center"}))
   let disable=not m.ready or m.older or m.phase==posting or m.checkFrom==posting
   let editor=ui.textarea(m.draft,key="composer-" & $m.scope.bot.len & "-" & m.scope.bot & m.scope.session,
@@ -786,7 +898,7 @@ proc conversation(m:Model,store:Store):Node =
   # the bar is too narrow to fit four captions plus the primary action.
   let icons=g.reading<370
   proc composerTool(label,key:string,glyph:ButtonIcon,cmd:Callback,off:bool):Node =
-    if icons:iconKey(label,key,glyph,cmd,off)
+    if icons or splitHeader:iconKey(label,key,glyph,cmd,off)
     else:chip(label,key,glyph,cmd,off)
   var actions= @[composerTool("材料","attach",ButtonIcon.file,route(store,attachment),busy or m.older),
     composerTool(m.modelLabel.short(if icons:16 elif small:4 else:8),"model",ButtonIcon.star,route(store,catalog),busy)]
@@ -797,6 +909,8 @@ proc conversation(m:Model,store:Store):Node =
   actions.add composerTool("文档","documents",ButtonIcon.notebook,action(store,model.openDocuments()),
     busy or not m.ready or m.checkFrom != idle)
   var strip:seq[Node]
+  if voiceActive():
+    strip.add tool("停止本地语音","voice-stop",action(store,(stopVoice();model.note="已停止本地语音")))
   if m.older or (m.checkFrom!=idle and m.phase==idle):
     strip.add chip((if m.older:"回到最新" else:"刷新"),"refresh",ButtonIcon.refresh,action(store,model.refresh()),m.phase!=idle)
   elif m.documentReceiptHold and m.page.rows.len > 0:
@@ -826,7 +940,8 @@ proc conversation(m:Model,store:Store):Node =
   if strip.len>0:parts.add row(strip,key="strip",styles=line)
   parts.add bar
   let composer=column(parts,key="composer",styles=style({"width":"full","gap":"6"}))
-  let lane=column(@[timeline(m,store,m.space(178+(if m.autoLookup:78 else:0)+(if strip.len>0:32 else:0)+(if m.quote!="":32 else:0))),composer],
+  let lane=column(@[timeline(m,store,m.space(178+(if splitHeader:30 else:0)+(if m.autoLookup:78 else:0)+
+    (if strip.len>0:32 else:0)+(if m.quote!="":32 else:0))),composer],
     key="lane",styles=style({"width": $g.reading,"gap":"7"}))
   column(@[header,divider("header-rule"),lane],key="chat",variant="primary",
     styles=style({"width":"0","flex_grow":"1","align":"center","height": $(m.room-3)}))
@@ -846,8 +961,11 @@ proc rootView(m:Model,store:Store):Node =
     nodes.add conversation(m,store)
     if m.panel==historyPanel:nodes.add history(m,store)
     elif m.panel==navigation:
-      nodes.add ui.dialog("聊天对象",true,m.roleList(store),key="people-dialog",
-        width=float(clamp(m.width-156,264,312)),onDismiss=action(store,model.goBack()))
+      var people=m.roleList(store)
+      when defined(windows):
+        people= @[column(people,key="people-items",styles=style({"width": $m.peopleDialogContentWidth,"gap":"12"}))]
+      nodes.add ui.dialog("聊天对象",true,people,key="people-dialog",
+        width=float(m.peopleDialogWidth),onDismiss=action(store,model.goBack()))
   else:nodes.add details(m,store)
   row(nodes,key="workspace",styles=style({"width":"full","gap":"1","align":"start"}))
 
@@ -866,8 +984,8 @@ let Desktop = defineComponent[int, Store]("Desktop",
       m.desk.form==overview and m.desk.image!="" and m.desk.control!=""))
     abuComposer(cint(m.token != "" and m.panel == home and not m.editingRole and not m.older),m.revision)
     var children = @[host(rootView(m,store))]
-    let watching=m.bound and (m.panel==groupsPanel or (m.ready and not m.syncDisabled and m.phase==idle and m.checkFrom==idle and
-        not m.editingRole and m.panel in {home,historyPanel}))
+    let watching=voiceActive() or (m.bound and (m.panel==groupsPanel or (m.phase==idle and m.checkFrom==idle and
+        not m.editingRole and m.panel in {home,historyPanel,navigation})))
     when defined(windows):
       if watching:children.add component(ChatWatch,store,key="chat-watch")
     else:
@@ -891,6 +1009,7 @@ proc main(): int =
   if installMask() == 0: return 1
   defer: removeMask()
   defer: abuCleanup()
+  defer: stopVoice()
   startClient()
   defer: closeClient()
   when not defined(windows):

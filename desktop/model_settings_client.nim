@@ -15,6 +15,7 @@ proc readSharedModels*(m: var Model) =
   if m.phase != idle or not m.bound or m.panel notin {modelSettings,sharedModels}: return
   m.panel = sharedModels
   m.modelEditor = ModelEditor()
+  m.modelTools = ModelTools()
   inc m.reset
   m.note = ""
   m.request(readingModelConfig)
@@ -64,6 +65,7 @@ proc setProviderKey*(m: var Model, value: string) =
 
 proc setProviderUrl*(m: var Model, value: string) =
   if not m.providerIdle or value == m.modelEditor.currentBase: return
+  m.modelTools = ModelTools()
   if m.modelEditor.currentKey != "":
     m.setProviderKey("")
     inc m.reset
@@ -73,6 +75,7 @@ proc setProviderUrl*(m: var Model, value: string) =
 proc selectProvider*(m: var Model, index: int) =
   if not m.providerIdle or index notin 0..m.modelEditor.draft.providers.len: return
   m.modelEditor.provider = index
+  m.modelTools = ModelTools()
   m.modelEditor.pickingProvider = false
   inc m.reset
   m.note = ""

@@ -12,7 +12,9 @@ import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
+import local.abu.data.GroupItem
 import local.abu.data.TaskScheduleClient
+import local.abu.notifications.GroupNoticeDelivery
 import local.abu.notifications.InMemoryScheduleNotificationStore
 import local.abu.notifications.NotificationPayload
 import local.abu.notifications.NotificationRoute
@@ -24,7 +26,9 @@ import local.abu.notifications.TaskEventSyncEngine
 import local.abu.notifications.TaskNotificationDispatcher
 import local.abu.notifications.WORK_DATA_OWNER_KEY
 import local.abu.notifications.buildTaskEventsWorkRequest
+import local.abu.notifications.groupNotificationId
 import local.abu.notifications.notificationOwnerKey
+import local.abu.notifications.reconcileGroupNotices
 import local.abu.notifications.stableEventNotificationId
 import local.abu.ui.model.AuthMode
 import local.abu.ui.model.InMemoryConnectionStorage
@@ -83,6 +87,102 @@ class ScheduleNotificationsTest {
         override fun cancelAll() {
             cancelAllCalls++
         }
+    }
+
+    private class GroupNoticeFixture {
+        val owner = notificationOwnerKey("https://home.example.com", "bob")
+        val active = mutableMapOf<String, GroupNoticeDelivery?>()
+        val posted = mutableListOf<NotificationPayload>()
+        val cancelled = mutableListOf<String>()
+        var seen = emptyMap<String, Long>()
+        var ready = false
+        var failPost = false
+
+        fun sync(vararg rooms: GroupItem) {
+            seen = reconcileGroupNotices(owner, !ready, rooms.toList(), seen, active.toMap(),
+                cancel = { id -> cancelled += id; active.remove(id) },
+                post = { payload ->
+                    if (failPost) false else {
+                        posted += payload
+                        val room = requireNotNull(payload.route.groupId)
+                        assertEquals(owner, payload.tag)
+                        assertEquals(groupNotificationId(owner, room), payload.id)
+                        active[room] = payload.groupNotice
+                        true
+                    }
+                })
+            ready = true
+        }
+    }
+
+    private fun room(id: String, notify: Long, mention: Long = 0, unread: Int = 1, muted: Boolean = false) =
+        GroupItem(id, "Test room", "alice", "", unread = unread, notify = notify, mention = mention, muted = muted)
+
+    @Test
+    fun withdrawnMentionCancelsOnlyItsDeliveredNoticeWithoutReplayingUnread() {
+        val fixture = GroupNoticeFixture()
+        val other = room("other", 20)
+        fixture.sync(room("group", 10), other)
+        assertTrue(fixture.posted.isEmpty())
+
+        fixture.sync(room("group", 11, mention = 11, unread = 2), other.copy(notify = 21))
+        assertEquals(GroupNoticeDelivery(11, true), fixture.active["group"])
+        assertEquals(GroupNoticeDelivery(21, false), fixture.active["other"])
+        fixture.sync(room("group", 0), other.copy(notify = 21))
+        assertEquals(listOf("group"), fixture.cancelled)
+        assertNull(fixture.active["group"])
+        assertEquals(GroupNoticeDelivery(21, false), fixture.active["other"])
+        assertEquals(11L, fixture.seen["group"])
+
+        fixture.sync(room("group", 10), other.copy(notify = 21))
+        assertEquals(2, fixture.posted.size)
+        fixture.sync(room("group", 12), other.copy(notify = 21))
+        assertEquals(GroupNoticeDelivery(12, false), fixture.active["group"])
+    }
+
+    @Test
+    fun checksTheDisplayedEventEvenWhenTheDirectoryKeepsAnotherUnreadSequence() {
+        val fixture = GroupNoticeFixture()
+        fixture.sync(room("group", 10))
+        fixture.sync(room("group", 13, mention = 11, unread = 3))
+        assertEquals(GroupNoticeDelivery(11, true, through = 13), fixture.active["group"])
+
+        // Notification metadata still deduplicates if the process stopped before persisting its cursor.
+        fixture.seen = emptyMap()
+        fixture.sync(room("group", 0, mention = 11, unread = 2))
+        assertTrue(fixture.cancelled.isEmpty())
+        fixture.sync(room("group", 13, unread = 1))
+        assertEquals(listOf("group"), fixture.cancelled)
+        assertEquals(1, fixture.posted.size)
+
+        fixture.sync(room("group", 14, mention = 11, unread = 2))
+        assertEquals(GroupNoticeDelivery(14, false), fixture.active["group"])
+        fixture.sync(room("group", 14))
+        assertEquals(GroupNoticeDelivery(14, false), fixture.active["group"])
+        assertEquals(listOf("group"), fixture.cancelled)
+    }
+
+    @Test
+    fun hidesLegacyMutedReadAndDepartedRoomNoticesAndDoesNotRetryMutedHistory() {
+        val fixture = GroupNoticeFixture()
+        fixture.sync(room("legacy", 5), room("muted", 5), room("read", 5))
+        fixture.active["legacy"] = null
+        fixture.active["departed"] = GroupNoticeDelivery(7, true)
+        fixture.sync(room("legacy", 5), room("muted", 6, muted = true), room("read", 0, unread = 0))
+        assertEquals(setOf("legacy", "muted", "read", "departed"), fixture.cancelled.toSet())
+        assertTrue(fixture.active.isEmpty())
+        assertNull(fixture.seen["departed"])
+        fixture.sync(room("muted", 6))
+        assertTrue(fixture.posted.isEmpty())
+        fixture.failPost = true
+        fixture.sync(room("muted", 7))
+        assertEquals(6L, fixture.seen["muted"])
+        fixture.failPost = false
+        fixture.sync(room("muted", 7))
+        assertEquals(GroupNoticeDelivery(7, false), fixture.active["muted"])
+        fixture.sync()
+        assertTrue(fixture.seen.isEmpty())
+        assertTrue(fixture.active.isEmpty())
     }
 
     @Test

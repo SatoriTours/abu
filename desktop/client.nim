@@ -1,5 +1,5 @@
 ## State transitions run on the UI thread. A job is never retried implicitly.
-import std/[json, strutils, unicode, monotimes, times, tables]
+import std/[json, strutils, unicode, monotimes, times, tables, sequtils]
 import ./[protocol, transport, vault, features, alerts, model_config, model_preferences, bot_share]
 export startClient, closeClient
 
@@ -177,8 +177,9 @@ proc fetchModels*(m:var Model) =
 
 include model_settings_client
 include group_client
+include model_tools_client
 
-proc newChat*(m:var Model,modelId="",source="") =
+proc newChat*(m:var Model,modelId="",source="",temporary=false) =
   if m.navigationLocked or m.phase != idle or m.sessions.len == 0 or m.token == "": return
   if m.sessions.len >= 50:
     m.note = "每个角色最多 50 个会话"
@@ -190,12 +191,81 @@ proc newChat*(m:var Model,modelId="",source="") =
   if choice.source != "":
     body["modelSource"] = %choice.source
     body["modelId"] = %choice.id
+  if temporary:
+    body["temporary"] = %true
+    body["title"] = %"临时聊天"
   m.request(creating,$body)
 
+proc reviewModelSwitch*(m: var Model, item: Choice) =
+  if m.phase != idle or m.checkFrom != idle or not m.ready or m.older or m.sessionChoice.archived: return
+  m.switchChoice = item
+  m.panel = confirmModelSwitch
+
 proc setModel*(m:var Model,id:string) =
-  if m.phase != idle or m.token == "": return
+  if m.phase != idle or m.token == "" or m.panel != confirmModelSwitch or id != m.switchChoice.id: return
   m.request(changingModel,$(%*{"botId":m.scope.bot,"modelId":id,
-    "modelSource":(if id == "": "default" else: "selected")}))
+    "modelSource":(if id == "": "default" else: "selected"),
+    "confirm":true,"routingRevision":m.sessionChoice.routing,"destinationId":m.switchChoice.destination}))
+
+proc organizeChat*(m: var Model, field: string, enabled: bool) =
+  if m.phase != idle or not m.bound: return
+  var body = %*{"botId":m.scope.bot}
+  body[field] = %enabled
+  m.request(chatAction, $body, before="organize")
+
+proc chatMessageAction*(m: var Model, item: Message, op: string, answer = "") =
+  if m.phase != idle or not m.bound or not validId(item.id): return
+  m.scope.message = item.id
+  var body = %*{"botId":m.scope.bot,"sessionId":m.scope.session}
+  if op == "bookmark": body["bookmarked"] = % (not item.bookmarked)
+  else: body["answerId"] = %answer
+  m.request(chatAction, $body, before=op)
+
+proc beginBranch*(m: var Model, item: Message, part: string) =
+  if m.phase != idle or not m.bound: return
+  m.scope.message = item.id
+  m.branchPart = part
+  m.branchAnswer = if part == "answer": item.answerId else: ""
+  m.branchId = newId()
+  m.panel = branchPanel
+
+proc confirmBranch*(m: var Model) =
+  if m.phase != idle or m.panel != branchPanel or not m.bound: return
+  m.request(chatAction,$(%*{"botId":m.scope.bot,"id":m.branchId,"messageId":m.scope.message,
+    "part":m.branchPart,"answerId":m.branchAnswer}),before="branch")
+
+proc beginForward*(m: var Model,item: Message) =
+  if m.phase != idle or not m.bound or not item.shareable: return
+  m.forwardId = newId()
+  m.forwarding = @[item.id]
+  m.forwardBot = ""
+  m.forwardSession = ""
+  m.forwardGroup = ""
+  m.forwardConfirm = ""
+  m.forwardContent = ""
+  m.forwardSessions = @[]
+  m.panel = forwardPanel
+  m.request(chatAction,before="forwardGroups")
+
+proc chooseForwardBot*(m: var Model,id: string) =
+  if m.phase != idle or m.panel != forwardPanel or not m.bound or id == m.scope.bot or not validId(id): return
+  m.forwardBot = id
+  m.forwardSession = ""
+  m.forwardGroup = ""
+  m.forwardSessions = @[]
+  m.request(chatAction, id, before="forwardTargets")
+
+proc forwardChat*(m: var Model) =
+  if m.phase != idle or m.panel != forwardPanel or not m.bound or m.forwarding.len == 0 or
+      (m.forwardGroup == "" and m.forwardSession == ""): return
+  var body = %*{"id":m.forwardId,"botId":m.scope.bot,"sessionId":m.scope.session,"messages":m.forwarding}
+  if m.forwardGroup != "":
+    body["groupTarget"] = %m.forwardGroup
+  else:
+    body["botTarget"] = %m.forwardBot
+    body["sessionTarget"] = %m.forwardSession
+  if m.forwardConfirm != "": body["confirm"] = %m.forwardConfirm
+  m.request(chatAction,$body,before=(if m.forwardConfirm == "": "forwardPreview" else: "forwardSend"))
 
 proc renameChat*(m:var Model,title:string) =
   if m.phase != idle or m.token == "": return
@@ -241,10 +311,14 @@ proc searchServer*(m:var Model, more=false) =
     for role in m.roles:
       if role.id == m.historySearch.bot: enabled = true
     let query = unicode.strip(m.query)
-    if not enabled or query.runeLen notin 1..120:
+    if (m.searchRange != allRoles and not enabled) or
+        (not m.historySearch.bookmarks or query != "") and query.runeLen notin 1..120:
       m.note = "请选择角色并输入 1–120 字关键词"
       return
-    var body = %*{"query":query,"botId":m.historySearch.bot,"limit":20}
+    var body = %*{"query":query,"limit":20}
+    if m.searchRange == allRoles: body["allRoles"] = %true
+    else: body["botId"] = %m.historySearch.bot
+    if m.historySearch.bookmarks: body["bookmarked"] = %true
     if m.searchRange == thisChat: body["sessionId"] = %m.scope.session
     try:
       var bounds:seq[DateTime]
@@ -344,13 +418,18 @@ proc recover*(m:var Model) =
     inc m.recoveries
     m.request(recovering)
 
-proc replyBody(m:Model):JsonNode =
+proc replyBody(m:Model, routing=true):JsonNode =
   let s = m.scope
-  %*{"botId":s.bot,"sessionId":s.session,"messageId":s.message,"runId":s.run}
+  result = %*{"botId":s.bot,"sessionId":s.session,"messageId":s.message,"runId":s.run}
+  if routing:
+    for row in m.page.rows:
+      if row.id == s.message and row.routing != "":
+        result["routingRevision"] = %row.routing
+        break
 
 proc stopReply*(m:var Model) =
   if m.phase == streaming:
-    m.request(stopping,$m.replyBody())
+    m.request(stopping,$m.replyBody(false))
   elif m.phase in {idle,recovering} and m.running:
     let row = m.page.rows[^1]
     if not validId(row.run):
@@ -358,7 +437,7 @@ proc stopReply*(m:var Model) =
       return
     m.scope.message = row.id
     m.scope.run = row.run
-    m.request(stopping,$m.replyBody())
+    m.request(stopping,$m.replyBody(false))
 
 proc showLatest*(m:var Model) =
   if m.phase != idle or not m.bound or not m.ready or m.checkFrom != idle or m.panel != home: return
@@ -369,7 +448,57 @@ proc showLatest*(m:var Model) =
 
 proc canSend*(m:Model):bool =
   m.phase == idle and m.checkFrom == idle and m.ready and m.page.configured and
-    not m.older and not m.running and m.token != "" and m.panel != documentsPanel
+    not m.older and not m.running and not m.sessionChoice.archived and m.token != "" and m.panel != documentsPanel
+
+proc canFallback*(m:Model, id:string):bool =
+  m.phase == idle and m.checkFrom == idle and m.ready and not m.older and not m.sessionChoice.archived and
+    m.bound and m.page.rows.len > 0 and m.page.rows[^1].id == id and m.page.rows[^1].fallbackAllowed and
+    m.page.rows[^1].status == "failed" and m.page.rows[^1].reply == ""
+
+proc fallbackBody(m:Model, target = Choice(), confirmation = ""):JsonNode =
+  result = %*{"botId":m.scope.bot,"sessionId":m.scope.session,"messageId":m.selected,
+    "runId":m.modelTools.id,"routingRevision":m.modelTools.fallbackRouting}
+  var selection = newJObject()
+  if target.destination != "":
+    selection = %*{"modelId":target.id,"destinationId":target.destination}
+  if confirmation != "":
+    selection["confirm"] = %confirmation
+    result["retry"] = %true
+  result["fallback"] = selection
+
+proc beginFallback*(m:var Model, id:string) =
+  if not m.canFallback(id):return
+  m.selected = id
+  m.panel = modelFallbackPanel
+  m.modelTools = ModelTools(id:newId(),question:m.page.rows[^1].content,fallbackRouting:m.sessionChoice.routing)
+  m.note = ""
+  m.request(modelTool,$m.fallbackBody(),before="fallbackOptions")
+
+proc chooseFallback*(m:var Model, target:Choice) =
+  if m.panel != modelFallbackPanel or not m.canFallback(m.selected) or target.destination == "":return
+  m.modelTools.fallbackTarget = target
+  m.note = ""
+  m.request(modelTool,$m.fallbackBody(target),before="fallbackPreview")
+
+proc confirmFallback*(m:var Model) =
+  if m.panel != modelFallbackPanel or not m.canFallback(m.selected):return
+  let d = m.modelTools
+  if d.data == nil or not d.data.hasKey("confirm") or d.data.opt("scope") != "question_only" or
+      d.data.opt("question") != m.page.rows[^1].content or d.question != m.page.rows[^1].content or
+      d.data{"vision"}.getBool() != d.fallbackTarget.vision or m.sessionChoice.routing != d.fallbackRouting:
+    m.note = "预览已变化，请返回重新核对"
+    return
+  let confirmation = d.data.opt("confirm")
+  if confirmation.len != 64:return
+  let body = m.fallbackBody(d.fallbackTarget,confirmation)
+  m.scope.message = m.selected
+  m.scope.run = d.id
+  m.modelTools = ModelTools()
+  m.page.rows[^1].status = "running"
+  m.panel = home
+  m.note = ""
+  inc m.tail
+  m.request(streaming,$body)
 
 proc lookupEligible*(m:Model):bool =
   m.quote=="" and m.material.name=="" and not m.reminderIntent
@@ -424,7 +553,7 @@ include document_client
 proc retryReply*(m:var Model, expected="") =
   if not m.canSend or m.page.rows.len == 0: return
   let last = m.page.rows[^1]
-  if last.reminder!="" or (expected != "" and expected != last.id):return
+  if last.forwarded or last.routing != m.sessionChoice.routing or last.reminder!="" or (expected != "" and expected != last.id):return
   if last.documentId != "" and (m.panel != confirmRetry or expected != last.id):return
   if not validId(last.id):
     m.note = "旧版消息标识不支持重新生成"
@@ -445,7 +574,7 @@ proc retryReply*(m:var Model, expected="") =
 proc editLatest*(m:var Model,text:string) =
   if not m.canSend or m.page.rows.len == 0: return
   let id = m.page.rows[^1].id
-  if m.page.rows[^1].documentId != "":
+  if m.page.rows[^1].forwarded or m.page.rows[^1].routing != m.sessionChoice.routing or m.page.rows[^1].documentId != "":
     m.note = "文档消息不能原地编辑，请重新预览并作为新消息发送"
     return
   if not validId(id) or (m.editId != "" and id != m.editId) or text.runeLen notin 1..4000 or text.isSpace:
@@ -466,7 +595,7 @@ proc sendMessage*(m:var Model,confirmed=false) =
   if m.draft.len == 0 or m.draft.isSpace or m.draft.runeLen > 4000:
     m.note = "请输入 1–4000 字的消息"
     return
-  if m.material.name != "" and m.material.destination == "":
+  if m.material.name != "" and (m.material.destination == "" or m.material.routing != m.sessionChoice.routing):
     m.panel = attachment
     m.note = "请核对目标并附加材料，或移除材料"
     return
@@ -477,6 +606,7 @@ proc sendMessage*(m:var Model,confirmed=false) =
   m.scope.run = newId()
   m.note = ""
   var body = %*{"botId":m.scope.bot,"sessionId":m.scope.session,"id":m.scope.message,"content":m.draft}
+  if m.sessionChoice.routing != "": body["routingRevision"] = %m.sessionChoice.routing
   if m.quote != "": body["quoteId"] = %m.quote
   if m.material.name != "":
     try: body["material"] = m.material.wire(m.activeModel)
@@ -501,8 +631,9 @@ proc remind*(m:var Model) =
   m.autoLookup=false
   m.lookupPost=false
   m.panel=home
-  m.request(posting,$(%*{"botId":m.scope.bot,"sessionId":m.scope.session,
-    "id":m.scope.message,"content":m.draft,"reminder":true}))
+  var body = %*{"botId":m.scope.bot,"sessionId":m.scope.session,"id":m.scope.message,"content":m.draft,"reminder":true}
+  if m.sessionChoice.routing != "": body["routingRevision"] = %m.sessionChoice.routing
+  m.request(posting,$body)
 
 proc consumeDraft(m:var Model) =
   m.asChat=false
@@ -615,6 +746,9 @@ proc apply(m: var Model, u: Update) =
     m.clearFailed = failed
     m.note = if phase == signingIn: "账号或密码不正确" else: "登录已过期，请重新登录"
     return
+  if phase == modelTool:
+    m.applyModelTool(u)
+    return
   if phase in {readingModelConfig,savingModelConfig}:
     m.applyModelConfig(phase,u)
     return
@@ -681,7 +815,15 @@ proc apply(m: var Model, u: Update) =
     of exporting: m.note = "导出失败，请核对连接、文件夹写权限及目标是否已存在"
     of loadingSummary: m.note = if u.status in [404,405,501]:
       "服务器不支持早期摘录，或此会话已删除" else: "无法读取早期摘录，请重试"
-    of changingModel: m.note = "模型已锁定或不可用，请用此模型新建对话"
+    of changingModel: m.note = "模型或会话状态已变化，请刷新后核对"
+    of chatAction:
+      m.note = case u.code
+        of "chat_forward_changed": "原消息或目标已变化，请重新预览"
+        of "chat_forward_too_long": "合并内容超出目标长度限制，请减少所选消息"
+        of "message_cannot_be_bookmarked","message_cannot_be_forwarded": "消息有受限来源或仍在生成"
+        of "session_archived": "请先恢复已归档的会话"
+        else: "操作未确认，请核对会话与目标"
+      if u.code == "chat_forward_changed": m.forwardConfirm = ""
     of loadingModels:
       if m.note == "": m.note = "无法读取模型目录，请重试"
       else: m.note.add "；模型目录刷新失败，请重试"
@@ -741,8 +883,33 @@ proc apply(m: var Model, u: Update) =
       if item.id == m.scope.session: item = u.list[0]
     m.panel = home
     if phase == changingModel:
-      m.material = Material()
+      m.material.destination = ""
+      m.documents.grant = DocumentGrant()
       m.loadPage()
+  of chatAction:
+    if u.list.len == 1 and u.code == "organize":
+      for item in m.sessions.mitems:
+        if item.id == m.scope.session: item = u.list[0]
+      if m.panel == confirmAITitle: m.panel = management
+    elif u.code == "branch":
+      m.sessions.insert(u.list[0],0)
+      m.choose(m.scope.bot,u.list[0].id)
+    elif u.code == "bookmark" or u.code == "answer":
+      for row in m.page.rows.mitems:
+        if row.id == u.message.id: row = u.message
+    elif u.code == "forwardGroups":
+      m.groupRows = u.group.rooms
+    elif u.code == "forwardTargets":
+      m.forwardSessions = u.list
+    elif u.code == "forwardPreview":
+      m.forwardTitle = u.resource
+      m.forwardContent = u.forwardContent
+      m.forwardConfirm = u.searchCursor
+    elif u.code == "forwardSend":
+      m.forwardConfirm = ""
+      m.forwarding = @[]
+      m.panel = home
+      m.note = "已合并转发"
   of deleting:
     m.ready=false
     m.forgetRecent(m.scope.bot)
@@ -856,8 +1023,9 @@ type ChatFollower* = object
   scope:Scope
   binding:Binding
   pending,reading,baseline:bool
-  retry:MonoTime
+  retry,groupRetry:MonoTime
   failures:int
+  groupDisabled:bool
 
 proc pauseChat*(f:var ChatFollower) =
   if f.pending:
@@ -868,13 +1036,14 @@ proc pauseChat*(f:var ChatFollower) =
 proc chatDue*(f:ChatFollower,active,tail:bool):bool =
   if not active:return f.binding!=Binding()
   if f.pending:return watchWaiting() or (tail and not f.reading)
+  if not f.groupDisabled and getMonoTime()>=f.groupRetry:return true
   getMonoTime()>=f.retry
 
 proc tickChat*(f:var ChatFollower,m:var Model,foreground,atTail:bool):bool =
   # This is a separate request lane: it never changes phase, epoch, composer
   # reset or the Leaf jump-to-tail serial. UI commands always take priority.
-  if not foreground or not m.bound or not m.ready or m.syncDisabled or
-      m.phase!=idle or m.checkFrom!=idle or m.editingRole or m.panel notin {home,historyPanel}:
+  if not foreground or not m.bound or
+      m.phase!=idle or m.checkFrom!=idle or m.editingRole or m.panel notin {home,historyPanel,navigation}:
     f.pauseChat()
     return
   if f.binding!=m.binding or f.epoch!=m.epoch or f.scope!=m.scope:
@@ -898,6 +1067,13 @@ proc tickChat*(f:var ChatFollower,m:var Model,foreground,atTail:bool):bool =
       m.note="登录已过期，请重新登录"
       f.pauseChat()
       return true
+    if u.phase==groupWork:
+      let rooms=if u.status==200:u.group.rooms else: @[]
+      result=m.groupRows!=rooms
+      m.groupRows=rooms
+      f.groupDisabled=u.status in [404,405]
+      f.groupRetry=now+initDuration(seconds=if u.status==200:3 else:6)
+      return
     if m.recoverMissingChat(u.missing):
       f.pauseChat()
       return true
@@ -928,6 +1104,14 @@ proc tickChat*(f:var ChatFollower,m:var Model,foreground,atTail:bool):bool =
       result=true
     # Let the new page render before testing native viewport visibility.
     return
+  if not f.pending and not f.groupDisabled and now>=f.groupRetry:
+    inc f.serial
+    f.pending=true
+    f.reading=true
+    watch Job(phase:groupWork,epoch:f.serial,server:m.server,username:m.username,
+      binding:m.binding,token:m.token,group:GroupCall(action:groupDirectory))
+    return
+  if not m.ready or m.syncDisabled or m.panel==navigation:return
   if now<f.retry or (f.pending and (not read or f.reading)):return
   inc f.serial
   f.pending=true
@@ -946,6 +1130,32 @@ proc observeTasks*(m:var Model) =
   submit Job(phase:observing,epoch:m.epoch,scope:m.scope,server:m.server,
     username:m.username,binding:m.binding,token:m.token)
 
+proc observeGroups(m:var Model,rooms:seq[GroupItem]) =
+  if not m.alerts.enabled:return
+  m.groupNoticeQueue.keepItIf(block:
+    let queued=it
+    rooms.anyIt(it.id==queued.id and not it.muted and it.unread>0 and it.notify>=queued.notify))
+  if m.groupNoticesReady:
+    for room in rooms:
+      if room.muted or room.unread==0:continue
+      var previous:int64
+      for state in m.groupNotices:
+        if state.id==room.id:previous=state.notify
+      if room.notify>previous:
+        var index= -1
+        for i, queued in m.groupNoticeQueue:
+          if queued.id==room.id:
+            index=i
+            break
+        let special=room.mention>previous or (index>=0 and m.groupNoticeQueue[index].special)
+        let notice=(id:room.id,notify:room.notify,special:special)
+        if index<0:m.groupNoticeQueue.add notice
+        else:m.groupNoticeQueue[index]=notice
+  m.groupNotices=rooms
+  m.groupNoticesReady=true
+  if m.groupNoticeActive!="" and not rooms.anyIt(it.id==m.groupNoticeActive and not it.muted and it.unread>0 and it.notify>0):
+    m.groupNoticeActive=""
+
 proc drain*(m: var Model): bool =
   # Bound work per frame; all accepted deltas share one Leaf state write.
   for i in 0..<512:
@@ -962,6 +1172,7 @@ proc drain*(m: var Model): bool =
       else:
         m.alerts.failed=true
         if u.msg.status==200:
+          if u.msg.groupsLoaded:m.observeGroups(u.msg.group.rooms)
           try:
             if m.observe(parseJson(u.msg.resource)):m.alerts.due=true
             m.alerts.failed=false

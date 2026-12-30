@@ -16,6 +16,74 @@ class GroupsClientTest {
         assertFailsWith<IllegalArgumentException> { appendGroupBotMention("", "../other") }
     }
 
+    @Test fun latestBeforeDeltaResetAndExactReceipt() = runBlocking {
+        val headers = headersOf(HttpHeaders.ContentType, "application/json")
+        val line = """{"seq":70,"kind":"human","author":"bob","text":"Visible","at":"2026-12-29T12:00:00Z"}"""
+        HttpClient(MockEngine { req ->
+            when (req.url.encodedPath) {
+                "/api/groups" -> respond("""{"groups":[{"id":"room","title":"Room","owner":"bob","latest":$line,"unread":2}],"invitations":[]}""", headers = headers)
+                "/api/groups/room/messages/send-id" -> respond("""{"id":"send-id","text":"Original"}""", headers = headers)
+                "/api/groups/room/read" -> {
+                    assertEquals("""{"seq":70,"generation":"new"}""", (req.body as OutgoingContent.ByteArrayContent).bytes().decodeToString())
+                    respond("""{"ok":true}""", headers = headers)
+                }
+                else -> {
+                    val query = req.url.parameters
+                    val (cursor, rows, flags) = when (query["page"]) {
+                        "latest" -> Triple(70, "[$line]", """"more":true,"generation":"" """)
+                        "before" -> {
+                            assertEquals("70", query["before"])
+                            Triple(65, "[${line.replace("70", "65")}]", """"more":false,"generation":"" """)
+                        }
+                        "after" -> {
+                            assertEquals("70", query["after"])
+                            Triple(70, "[$line]", """"more":false,"generation":"new","reset":true""")
+                        }
+                        else -> error("missing page mode")
+                    }
+                    respond("""{"id":"room","title":"Room","owner":"bob","members":["bob"],"bots":[],"invitations":[],"messages":$rows,"cursor":$cursor,$flags}""", headers = headers)
+                }
+            }
+        }) { followRedirects = false }.use { http ->
+            val client = GroupsClient(http, "https://abu.example.test", false)
+            val token = "token"
+            assertEquals(2, client.directory(token).groups.single().unread)
+            val latest = client.timeline(token, "room")
+            assertEquals(70L, latest.cursor)
+            assertTrue(latest.more)
+            assertEquals(65L, client.timeline(token, "room", "", before = 70).cursor)
+            val reset = client.timeline(token, "room", "", after = 70)
+            assertTrue(reset.reset)
+            assertEquals("Original", client.savedText(token, "room", "send-id"))
+            client.acknowledge(token, "room", reset.cursor, requireNotNull(reset.generation))
+        }
+    }
+
+    @Test fun pinnedQuestionAndRevisedReceiptKeepTheOriginalPayload() = runBlocking {
+        val headers = headersOf(HttpHeaders.ContentType, "application/json")
+        val fields = """"text":"Question","quote":11,"attachment":"notes","ask":"abu","destination":"ready" """
+            .trim()
+        HttpClient(MockEngine { request ->
+            val body = (request.body as OutgoingContent.ByteArrayContent).bytes().decodeToString()
+            assertEquals(HttpMethod.Post, request.method)
+            when (request.url.encodedPath) {
+                "/api/groups/room/messages" -> {
+                    assertEquals("""{"id":"question",$fields}""", body)
+                    respond("""{"ok":true}""", HttpStatusCode.Created, headers)
+                }
+                "/api/groups/room/messages/question" -> {
+                    assertEquals("""{$fields}""", body)
+                    respond("""{"id":"question","text":"Edited","revised":true,"matches":true}""", headers = headers)
+                }
+                else -> error("unexpected group route")
+            }
+        }) { followRedirects = false }.use { http ->
+            val client = GroupsClient(http, "https://abu.example.test", false)
+            client.send("token", "room", "question", "Question", 11, "notes", "abu", "ready")
+            assertTrue(client.verifyReceipt("token", "room", "question", "Question", 11, "notes", "abu", "ready"))
+        }
+    }
+
     @Test fun usesDirectedJoinAndStableSendIdAndChecksCursor() = runBlocking {
         val headers = headersOf(HttpHeaders.ContentType, "application/json")
         var sends = 0

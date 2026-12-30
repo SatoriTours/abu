@@ -62,7 +62,7 @@ proc documentParts(parts:seq[DocumentPart],width:int):seq[Node] =
   var blockText = ""
   for i,part in parts:
     if blockText != "": blockText.add "\n\n"
-    blockText.add documentPosition(part.segment,part.page) & "\n" & part.text
+    blockText.add documentPosition(part.segment,part.page) & (if part.ocr: " · OCR" else: "") & "\n" & part.text
     if i mod 3 == 2 or i == parts.high:
       result.addDocumentPane(blockText,"passages-" & $i,width)
       blockText = ""
@@ -101,7 +101,7 @@ proc pdfQuestionButton(store:Store,id:string,page:int,serial:uint64,busy:bool):N
   tool("就第 " & $page & " 页提问…","ask-page-" & $page,ask,busy)
 
 proc documentHitRow(store:Store,hit:DocumentHit,i:int,serial:uint64,busy:bool):Node =
-  let caption = hit.source.name & " · " & documentPosition(hit.source.segment,hit.source.page)
+  let caption = hit.source.name & " · " & documentPosition(hit.source.segment,hit.source.page) & (if hit.source.ocr:" · OCR" else:"")
   column(@[
     leaf.button(caption,key="locate",variant="ghost",leading=true,styles=wide,disabled=busy,
       onClick=action(store,model.openDocumentHit(hit,serial))),
@@ -111,6 +111,12 @@ proc documentSourceRow(store:Store,msg:Message,cite:DocumentSource,i:int,serial:
   leaf.button(cite.name & " · " & documentPosition(cite.segment,cite.page),
     key="source-" & $i,variant="ghost",leading=true,styles=wide,
     onClick=action(store,model.openDocumentSource(msg,cite,serial)))
+
+proc folderButton(store:Store,id,name:string,selected,off:bool):Node =
+  tool((if selected:"✓ " else:"") & name,"folder-" & id,action(store,model.chooseDocumentFolder(id,name)),off)
+
+proc folderMoveButton(store:Store,doc:DocumentInfo,id,name:string,off:bool):Node =
+  tool(name,"move-" & id,action(store,model.moveDocumentFolder(doc,id)),off)
 
 proc documentScreen(m:Model,store:Store):Node =
   let d = m.documents
@@ -132,6 +138,21 @@ proc documentScreen(m:Model,store:Store):Node =
         tool("当前会话","temporary",action(store,model.documentRange(temporaryDocs)),busy or d.area == temporaryDocs),
         tool("个人知识库","library",action(store,model.documentRange(libraryDocs)),busy or d.area == libraryDocs)],
         key="ranges",styles=line)
+      if d.area==libraryDocs and d.folders!=nil:
+        items.add folderButton(store,"","所有文件夹",d.folder=="",busy)
+        for folder in d.folders:
+          let id=folder.opt("id")
+          items.add folderButton(store,id,folder.opt("name"),d.folder==id,busy)
+        items.add ui.field(@[ui.label("文件夹名称",key="label"),
+          ui.input(d.folderName,key="name",disabled=busy,onChange=action(store,(model.documents.folderName=e.value)))],key="folder-name")
+        items.add tool("新建文件夹","create-folder",action(store,model.writeDocumentFolder("create","",0)),
+          busy or d.folderName.isSpace)
+        for folder in d.folders:
+          let id=folder.opt("id")
+          let rev=folder{"revision"}.getInt()
+          if id==d.folder:
+            items.add tool("保存文件夹名称","rename-folder",action(store,model.writeDocumentFolder("rename",id,rev)),busy or d.folderName.isSpace)
+            items.add tool("删除空文件夹","delete-folder",action(store,model.writeDocumentFolder("delete",id,rev)),busy)
       items.add row(@[
         tool("导入本地文档…","import",action(store,model.chooseDocument()),busy or not d.listReady),
         tool("刷新清单","refresh",action(store,model.refreshDocuments()),busy)],key="list-actions",styles=line)
@@ -167,6 +188,7 @@ proc documentScreen(m:Model,store:Store):Node =
     if d.listReady and d.list.len == 0:
       items.add text("这个范围还没有文档",key="empty",variant="secondary")
     for item in d.list:
+      if d.folder!="" and item.folder!=d.folder:continue
       items.add listedDocumentRow(store,item,serial,item in d.selected,busy)
   of documentRead:
     let p = d.page
@@ -198,6 +220,11 @@ proc documentScreen(m:Model,store:Store):Node =
         if m.older: items.add text("正在查看较早的聊天记录。提问前请返回最新对话。",key="older-note",styles=bodyStyle())
         if d.area == temporaryDocs:
           items.add tool("复制到个人知识库…","copy",action(store,model.stageDocumentWrite(docCopy,serial)),busy)
+        if d.area==libraryDocs and d.folders!=nil:
+          if info.folder!="":items.add folderMoveButton(store,info,"","移出文件夹",busy)
+          for folder in d.folders:
+            let id=folder.opt("id")
+            if id!=info.folder:items.add folderMoveButton(store,info,id,"移到 " & folder.opt("name"),busy)
         items.add tool("删除文档…","delete",action(store,model.stageDocumentWrite(docDelete,serial)),busy)
   of documentQuestion:
     if d.id!="":items.add text(d.page.info.name,key="filename",styles=bodyStyle())
@@ -257,11 +284,19 @@ proc documentScreen(m:Model,store:Store):Node =
       disabled=not m.documentAuthorized(serial),onClick=send)
   of documentWrite:
     let w = d.write
-    items.add text(w.name,key="filename",styles=bodyStyle())
+    if w.name!="":items.add text(w.name,key="filename",styles=bodyStyle())
     case w.kind
     of docUpload:
-      items.add text("将把原文件（" & $w.raw.len & " 字节）上传到你登录的服务器：" & m.server,
-        key="upload-destination",styles=bodyStyle())
+      for index,file in w.batch:
+        items.add text(file.name & " · " & $file.raw.len & " 字节",key="file-" & $index,styles=bodyStyle())
+      items.add tool("再选一份…","add-file",action(store,model.chooseDocument()),
+        busy or d.attemptedUpload or w.batch.len>=8)
+      items.add text("确认后把清单中的文件上传到当前 Abu 服务器。",key="upload-destination",styles=bodyStyle())
+      if w.batch.anyIt(it.name.toLowerAscii.endsWith(".pdf")):
+        items.add text("扫描 PDF 可使用服务器本地 OCR，最多 12 个扫描页。失败不会跳页。",key="ocr-label",styles=bodyStyle())
+        items.add tool((if w.ocr=="":"✓ " else:"") & "只提取文字","ocr-off",action(store,(model.documents.write.ocr="")),busy or d.attemptedUpload)
+        items.add tool((if w.ocr=="eng":"✓ " else:"") & "本地 OCR 英语","ocr-en",action(store,(model.documents.write.ocr="eng")),busy or d.attemptedUpload)
+        items.add tool((if w.ocr=="eng+chi_sim":"✓ " else:"") & "本地 OCR 中英","ocr-zh",action(store,(model.documents.write.ocr="eng+chi_sim")),busy or d.attemptedUpload)
       items.add text("服务器保存展示名、解析后的正文和位置，不保留原文件字节；此操作不调用模型。",
         key="upload-storage",styles=bodyStyle())
       items.add text((if w.area == libraryDocs: "个人知识库：同账号跨会话、角色和设备保留，直到显式删除或删除账号。"
@@ -279,6 +314,8 @@ proc documentScreen(m:Model,store:Store):Node =
         onClick=action(store,model.confirmDocumentWrite(serial)))
     else: discard
     items.add tool("取消","cancel-write",action(store,model.documentListView()),busy)
+  for i, report in d.report:
+    items.add text(report,key="report-" & $i,styles=bodyStyle())
   let message = if m.phase == documentWork:
       (if d.work.kind == docLoadFile:"正在读取所选本地文件…"
        elif d.work.kind == docPreview:"正在核对模型和入选原文，未发送…"

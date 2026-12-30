@@ -67,7 +67,8 @@ type
     document*: DocumentResult
     config*: ModelConfig
     group*: GroupResult
-    code*: string
+    groupsLoaded*: bool
+    code*, forwardContent*: string
   Unauthorized = object of CatchableError
   Conflict = object of CatchableError
   ServiceError = object of CatchableError
@@ -175,7 +176,7 @@ proc exchange(client: NativeClient, job: Job, path, token: string,
     let tls = server.scheme == "https"
     let port = if server.port != "": parseInt(server.port) elif tls: 443 else: 80
     require(token.allCharsInSet({'!'..'~'}) and path.allCharsInSet({'!'..'~'}))
-    var headers = "Accept: " & accept & "\r\nContent-Type: " & content & "\r\nAbu-Chat-Workflows: 1\r\n"
+    var headers = "Accept: " & accept & "\r\nContent-Type: " & content & "\r\nAbu-Chat-Workflows: 1\r\nAbu-Chat-Organization: 1\r\nAbu-Chat-Knowledge: 1\r\n"
     if token != "": headers.add "Authorization: Bearer " & token & "\r\n"
     let request = abuHttpStart(newWideCString(server.hostname), port.cint, cint(tls),
       newWideCString($httpVerb), newWideCString("/api/" & path), newWideCString(headers), body.cstring, body.len.cint)
@@ -185,7 +186,7 @@ proc exchange(client: NativeClient, job: Job, path, token: string,
     let code = head.value.int
     let contentType = $cast[WideCString](head.data)
   else:
-    var headers = newHttpHeaders({"Accept":accept, "Content-Type":content, "Abu-Chat-Workflows":"1"})
+    var headers = newHttpHeaders({"Accept":accept, "Content-Type":content, "Abu-Chat-Workflows":"1", "Abu-Chat-Organization":"1","Abu-Chat-Knowledge":"1"})
     if token != "": headers["Authorization"] = "Bearer " & token
     let response = await client.request(job.server & "/api/" & path, httpVerb, body, headers)
     let code = response.code.int
@@ -207,9 +208,10 @@ proc exchange(client: NativeClient, job: Job, path, token: string,
   let registerPost = job.phase == registering and path == "auth/register"
   let registerError = registerPost and code in [400,403,404,405,409,413,429]
   let configError = path == modelConfigPath and code != 200
-  let groupError = job.phase == groupWork and code notin [200,201]
+  let groupError = (job.phase == groupWork or job.phase==observing and path=="groups") and code notin [200,201]
   let createConflict = job.phase in {creating,creatingRole} and code == 409
-  let codedError = registerError or configError or createConflict or groupError
+  let chatActionError = job.phase in {chatAction, changingModel,modelTool} and code notin [200,201]
+  let codedError = registerError or configError or createConflict or groupError or chatActionError
   if code == 409 and not (docError or codedError): raise newException(Conflict,"conflict")
   if job.phase == signingOut:
     require(code == 204)
@@ -218,10 +220,10 @@ proc exchange(client: NativeClient, job: Job, path, token: string,
     require(code == 201 or registerError)
   else:
     require(missing or docError or codedError or code == 200 or (code == 201 and
-      (job.phase in {posting,creating,creatingRole,business,handoffWork,groupWork} or
+      (job.phase in {posting,creating,creatingRole,business,handoffWork,groupWork,chatAction} or
        (job.phase == documentWork and job.document.kind in {docUpload,docCopy}))))
   let mime=contentType.split(';',1)[0].toLowerAscii
-  if codedError and (mime != accept or (not groupError and code notin [400,403,409])):
+  if codedError and (mime != accept or (not (groupError or chatActionError) and code notin [400,403,409])):
     var error = newException(ServiceError,"request rejected")
     error.status = code
     raise error
@@ -234,7 +236,7 @@ proc exchange(client: NativeClient, job: Job, path, token: string,
   let byteLimit =
     if docError or missing or codedError: 4096
     elif path == modelConfigPath: 96 * 1024
-    elif job.phase == groupWork: 512 * 1024
+    elif job.phase == groupWork: (if job.group.action==groupReadFile:6*1024*1024 else:2*1024*1024)
     elif documentStream: documentStreamBytes
     elif messageRows > 0: messageRows * chatMessageBytes + 1024
     elif path.startsWith("chat/messages/") or (docExchange and job.phase in {posting,editing}):
@@ -287,7 +289,9 @@ proc exchange(client: NativeClient, job: Job, path, token: string,
                     "invalid_request","invalid_model_config","model_key_required","model_config_changed",
                     "model_unavailable","group_not_found","group_invite_not_found","group_recipient_not_found",
                     "group_owner_required","group_member_limit","group_bot_limit","group_limit","group_history_full",
-                    "group_message_changed","group_roster_changed","bot_not_found"]:
+                    "group_message_changed","group_roster_changed","bot_not_found",
+                    "chat_forward_changed","chat_forward_too_long","message_cannot_be_bookmarked",
+                    "message_cannot_be_forwarded","session_archived","session_model_changed","comparison_target_changed","invalid_inference"]:
         error.code = reason
     except CatchableError: discard
     raise error
@@ -376,7 +380,7 @@ proc execute(client: NativeClient, job: Job, exportFile:ExportOutput=nil): Futur
   case job.phase
   of groupWork:
     let route=job.group.groupRoute()
-    let data=await client.exchange(job,route.path,job.token,job.body,verb=route.verb)
+    let data=await client.exchange(job,route.path,job.token,job.body,verb=route.verb,binary=job.group.action==groupUpload)
     result.group=parseGroupResult(data,job.group)
   of following:
     require(validId(scope.bot) and validId(scope.session))
@@ -398,7 +402,17 @@ proc execute(client: NativeClient, job: Job, exportFile:ExportOutput=nil): Futur
       result.page=await client.readPage(job,scope,"")
       result.hasPage=true
   of observing:
-    result.resource = $(await client.exchange(job,endpoint(taskList,scope,"","","",false).path,job.token))
+    try:
+      result.resource = $(await client.exchange(job,endpoint(taskList,scope,"","","",false).path,job.token))
+    except Unauthorized: raise
+    except CatchableError: discard
+    if job.username!="":
+      try:
+        let directory=await client.exchange(job,"groups",job.token)
+        result.group=parseGroupResult(directory,GroupCall(action:groupDirectory))
+        result.groupsLoaded=true
+      except Unauthorized: raise
+      except CatchableError: discard
   of business:
     let op = job.op
     let id = job.before
@@ -441,11 +455,20 @@ proc execute(client: NativeClient, job: Job, exportFile:ExportOutput=nil): Futur
     result.resource = $doc
   of documentWork:
     let call = job.document
-    let route = documentPath(call,scope)
+    let collections = "chat/documents/folders"
+    let route = if call.kind in {docFolderWrite,docMove} or call.kind==docUpload and call.batch.len>0:
+      "" else:documentPath(call,scope)
     case call.kind
     of docList:
       let j = await client.exchange(job,route,job.token)
       result.document.list = j.documentListResult(call.area)
+      if call.area==libraryDocs:
+        try:
+          let folders=await client.exchange(job,collections,job.token)
+          require(folders{"folders"}.kind==JArray and folders["folders"].len<=32)
+          result.document.folders=folders["folders"]
+        except ServiceError as e:
+          if e.status notin [404,405]:raise
     of docRead:
       let j = await client.exchange(job,route,job.token)
       result.document.page = j.documentPage(call)
@@ -456,12 +479,46 @@ proc execute(client: NativeClient, job: Job, exportFile:ExportOutput=nil): Futur
       let j = await client.exchange(job,route,job.token)
       result.document.hits = j.documentHits(call,scope)
       result.document.more = j.flag("more")
-    of docUpload,docCopy:
-      let j = await client.exchange(job,route,job.token,call.raw,post=true,binary=call.kind==docUpload)
+    of docUpload:
+      if call.batch.len==0:
+        let j=await client.exchange(job,route,job.token,call.raw,post=true,binary=true)
+        result.document.info=j.documentInfo()
+      else:
+        require(call.batch.len<=8)
+        for file in call.batch:
+          let item=DocumentRequest(kind:docUpload,area:call.area,name:file.name,raw:file.raw,key:file.key,
+            folder:call.folder,ocr:(if file.name.toLowerAscii.endsWith(".pdf"):call.ocr else:""))
+          try:
+            let j=await client.exchange(job,documentPath(item,scope),job.token,item.raw,post=true,binary=true)
+            require(j.documentInfo().name==file.name)
+            result.document.report.add file.name & " · 已导入"
+          except Unauthorized: raise
+          except ServiceError as e:
+            let reason = case e.code
+              of "invalid_document","empty_document": "文档无法解析或没有正文，请核对文件后重选"
+              of "pdf_no_text": "PDF 有扫描或空白页，可重新选择本地 OCR"
+              of "pdf_ocr_unavailable": "服务器缺少本地 OCR 引擎或所选语言包"
+              of "pdf_ocr_failed","pdf_ocr_no_text": "OCR 未完整识别，请检查语言和扫描质量"
+              of "pdf_ocr_limit","pdf_extraction_timeout": "识别页数或时长超限，可拆分后导入"
+              of "document_quota": "文档容量已满"
+              of "document_upload_conflict": "原回执或文件范围已变化，请刷新清单"
+              else: "请求未确认（" & $e.status & "）"
+            result.document.report.add file.name & " · " & reason
+            result.document.failed.add file
+          except CatchableError:
+            result.document.report.add file.name & " · 结果未知，可按原回执重试"
+            result.document.failed.add file
+    of docCopy:
+      let j = await client.exchange(job,route,job.token,post=true)
       let info = j.documentInfo()
-      require(if call.kind == docUpload: info.area == call.area and info.name == call.name
-              else: info.area == libraryDocs and info.id != call.id and info.name == call.name)
+      require(info.area == libraryDocs and info.id != call.id and info.name == call.name)
       result.document.info = info
+    of docFolderWrite:
+      let verb = (if call.mode=="delete": HttpDelete elif call.mode=="rename":HttpPut else:HttpPost)
+      let path=collections & (if verb==HttpPost:"" else:"/" & call.id)
+      discard await client.exchange(job,path,job.token,call.raw,verb=verb)
+    of docMove:
+      discard await client.exchange(job,"chat/documents/folder-moves/" & call.id,job.token,call.raw,verb=HttpPut)
     of docDelete:
       let j = await client.exchange(job,route,job.token,verb=HttpDelete)
       require(j.field("id") == call.id and j.flag("deleted"))
@@ -515,6 +572,53 @@ proc execute(client: NativeClient, job: Job, exportFile:ExportOutput=nil): Futur
     require(result.config.revision != expected.revision)
     expected.revision = result.config.revision
     require(result.config == expected)
+  of modelTool:
+    result.code = job.before
+    var data = newJObject()
+    let finance = "admin/model-finance"
+    case job.before
+    of "usage":
+      data = await client.exchange(job,"model-usage?botId=" & scope.bot & "&sessionId=" & scope.session,job.token)
+    of "inference","inferenceSave":
+      let path = "bots/" & scope.bot & "/inference"
+      data = await client.exchange(job,path,job.token,job.body,verb=(if job.body=="": HttpGet else: HttpPut))
+    of "options":
+      result.list = models(await client.exchange(job,"bots/models",job.token))
+    of "compare":
+      data = await client.exchange(job,"chat/model-comparison",job.token,job.body,true)
+    of "fallbackOptions","fallbackPreview":
+      data = await client.exchange(job,"chat/replies/fallback",job.token,job.body,true)
+      if job.before == "fallbackOptions": result.list = models(data)
+    of "groupKnowledgeSearch","groupKnowledgePreview","groupKnowledgeSend":
+      var sent=parseJson(job.body)
+      let id=sent.field("groupId")
+      require(validId(id))
+      sent.delete("groupId")
+      let path="groups/" & id & "/knowledge"
+      if job.before=="groupKnowledgeSearch":
+        data=await client.exchange(job,path & "?q=" & encodeUrl(sent.field("question")),job.token)
+      else:
+        data=await client.exchange(job,path,job.token,$sent,true)
+    of "prompts":
+      data=await client.exchange(job,"chat/prompts",job.token)
+    of "promptCreate","promptSave","promptDelete":
+      let id=parseJson(job.body).field("id")
+      require(validId(id))
+      let verb=if job.before=="promptCreate":HttpPost elif job.before=="promptSave":HttpPut else:HttpDelete
+      let path="chat/prompts" & (if verb==HttpPost:"" else:"/" & id)
+      data=await client.exchange(job,path,job.token,job.body,verb=verb)
+    of "probe","finance","financeSave":
+      let me = await client.exchange(job,"auth/me",job.token)
+      if me.field("username") != job.username: raise newException(Unauthorized,"identity changed")
+      case job.before
+      of "probe":
+        data = await client.exchange(job,modelConfigPath & "/probe",job.token,job.body,true)
+      else:
+        data = await client.exchange(job,finance,job.token,job.body,verb=(if job.body=="": HttpGet else: HttpPut))
+        result.forwardContent = $(await client.exchange(job,finance & "/usage",job.token))
+        result.list = models(await client.exchange(job,"bots/models",job.token))
+    else: require(false)
+    result.resource = $data
   of creatingRole:
     let requested = parseJson(job.body)
     let modelId = requested.opt("modelId")
@@ -547,6 +651,43 @@ proc execute(client: NativeClient, job: Job, exportFile:ExportOutput=nil): Futur
     if sent.hasKey("modelSource"):
       require(item.source == sent.field("modelSource") and item.modelId == sent.field("modelId"))
     result.list = @[item]
+  of chatAction:
+    result.code = job.before
+    case job.before
+    of "organize":
+      let j = await client.exchange(job,"chat/sessions/" & scope.session,job.token,job.body,verb=HttpPatch)
+      let row = j.choice(scope.bot)
+      require(row.id == scope.session)
+      result.list = @[row]
+    of "branch":
+      let j = await client.exchange(job,"chat/sessions/" & scope.session & "/branch",job.token,job.body,true)
+      let row = j.choice(scope.bot)
+      require(row.id == parseJson(job.body).field("id"))
+      result.list = @[row]
+    of "bookmark","answer":
+      let path = "chat/" & messagePath(scope.message) & "/" & job.before
+      let j = await client.exchange(job,path,job.token,job.body,verb=HttpPut)
+      var exact = scope
+      exact.run = ""
+      result.message = j.parseMessage(exact)
+    of "forwardGroups":
+      let j = await client.exchange(job,"groups",job.token)
+      result.group = parseGroupResult(j,GroupCall(action:groupDirectory))
+    of "forwardTargets":
+      require(validId(job.body))
+      let j = await client.exchange(job,"chat/sessions?botId=" & job.body,job.token)
+      result.list = j.choices(job.body)
+    of "forwardPreview","forwardSend":
+      let j = await client.exchange(job,"chat/forward",job.token,job.body,true)
+      if job.before == "forwardSend":
+        require(j.flag("ok"))
+      else:
+        result.resource = j.field("target")
+        result.forwardContent = j.field("content")
+        result.searchCursor = j.field("confirmation")
+        require(result.resource.len in 1..1024 and result.forwardContent.runeLen in 1..4000 and
+          result.searchCursor.len == 64)
+    else: require(false)
   of deleting, clearing, removing:
     require(validId(scope.session) and validId(scope.bot))
     var path = case job.phase
@@ -656,7 +797,8 @@ proc execute(client: NativeClient, job: Job, exportFile:ExportOutput=nil): Futur
         require(row.created == target.created)
         let matched = if target.match == "reply": row.reply else: row.content
         require(unicode.toLower(job.body) in unicode.toLower(matched) and
-          not row.usesSource and row.taskDelivery=="" and row.material=="" and row.quote=="" and
+          (not target.bookmarked or row.bookmarked) and (target.match != "reply" or row.status == "completed") and
+          not row.forwarded and not row.usesSource and row.taskDelivery=="" and row.material=="" and row.quote=="" and
           row.reminder=="" and row.documentId=="")
         result.page = Page(rows: @[row])
       else:
@@ -665,14 +807,16 @@ proc execute(client: NativeClient, job: Job, exportFile:ExportOutput=nil): Futur
       return
     if job.remoteSearch:
       let query = parseJson(job.body)
-      let bot = query.field("botId")
+      let all = query{"allRoles"}.getBool()
+      let bot = query.field("botId", optional=true)
       let session = query.field("sessionId",optional=true)
-      let role = roles.label(bot)
-      var allowed = false
+      var roleAllowed = all
       for candidate in roles:
-        if candidate.id == bot: allowed = true
-      require(validId(bot) and allowed)
-      let directory = choices(await client.exchange(job,"chat/sessions?botId=" & bot,job.token),bot)
+        if candidate.id == bot: roleAllowed = true
+      require(roleAllowed and (all or validId(bot)))
+      var directory: seq[Choice]
+      if not all:
+        directory = choices(await client.exchange(job,"chat/sessions?botId=" & bot,job.token),bot)
       let j = await client.exchange(job,"chat/search",job.token,job.body,true)
       require(j.field("sessionId",optional=true) == session)
       let rows = j{"hits"}
@@ -685,8 +829,12 @@ proc execute(client: NativeClient, job: Job, exportFile:ExportOutput=nil): Futur
         let excerpt = item.field("excerpt")
         require(validId(sid) and (session == "" or session == sid) and id.len in 1..128 and
           matched in ["content","reply"] and excerpt.runeLen <= 120 and created.len in 1..96)
-        result.hits.add Hit(epoch:job.epoch,bot:bot,role:role,session:sid,title:directory.label(sid),
-          id:id,created:created,match:matched,snippet:excerpt,remote:true)
+        let owner = if all: item.field("botId") else: bot
+        let role = roles.label(owner)
+        require(role != "" and validId(owner))
+        let label = if all: (if sid == "default": "默认对话" else: "会话 " & sid) else: directory.label(sid)
+        result.hits.add Hit(epoch:job.epoch,bot:owner,role:role,session:sid,title:label,
+          id:id,created:created,match:matched,snippet:excerpt,remote:true,bookmarked:query{"bookmarked"}.getBool())
       if j.flag("hasMore"):
         let cursor = j.field("nextCursor")
         require(rows.len > 0 and cursor.len in 1..19 and cursor.allCharsInSet(Digits) and
@@ -749,7 +897,8 @@ proc execute(client: NativeClient, job: Job, exportFile:ExportOutput=nil): Futur
       require((result.message.reminder!="")==body{"reminder"}.getBool and
         result.message.quote == body.field("quoteId",optional=true) and
         result.message.material == body{"material","name"}.getStr and
-        result.message.documentId == job.documentTurn)
+        result.message.documentId == job.documentTurn and
+        result.message.routing == body.field("routingRevision", optional=true))
       if job.documentTurn != "":
         require(j{"document"} == body{"document"} and result.message.documentIds==job.documentIds)
   of streaming:
@@ -787,6 +936,10 @@ proc execute(client: NativeClient, job: Job, exportFile:ExportOutput=nil): Futur
   of idle: discard
 
 proc transferRequest(job: Job, exportFile:ExportOutput=nil): Update =
+  if job.phase==groupWork and job.group.action==groupLoadFile:
+    let file=readDocumentFile(job.body,true)
+    return Update(epoch:job.epoch,phase:groupWork,status:(if file.code=="":200 else:0),code:file.code,
+      group:GroupResult(file:GroupFile(name:file.name,size:file.raw.len),raw:file.raw))
   if job.phase==rendering:
     let epoch=job.epoch
     let item=readMaterial(job.pdfPath,job.pageNumber,proc():bool = activeEpoch()!=epoch)
@@ -795,7 +948,11 @@ proc transferRequest(job: Job, exportFile:ExportOutput=nil): Update =
     let value = readDocumentFile(job.before)
     return Update(epoch:job.epoch,phase:documentWork,status:(if value.code == "": 200 else: 0),
       code:value.code,document:DocumentResult(name:value.name,raw:value.raw))
-  let deadline = getMonoTime() + initDuration(seconds=if job.phase in {streaming,exporting}: 150 elif job.phase==handoffWork: 75 else: 20)
+  let deadline = getMonoTime() + initDuration(seconds=if job.phase in {streaming,exporting} or job.phase==modelTool and job.before=="compare": 105
+    elif job.phase==handoffWork: 75
+    elif job.phase==documentWork and job.document.kind==docUpload: 120
+    elif job.phase==groupWork and job.group.action==groupUpload and job.group.ocr!="": 60
+    else: 20)
   when defined(windows):
     result = NativeClient(deadline:deadline).execute(job,exportFile)
   else:
@@ -821,6 +978,38 @@ when defined(windows):
   proc publishLocal(src,dest:WideCString):int32 {.stdcall,importc:"MoveFileW",dynlib:"kernel32".}
 
 proc transfer(job:Job):Update =
+  if job.phase==groupWork and job.group.action==groupReadFile:
+    if job.group.operation=="preview":
+      require(groupPdfPageAllowed(job.group.cursor,job.group.pdfPages))
+    result=transferRequest(job)
+    if job.group.operation=="save":
+      let path=job.body
+      require(path.isAbsolute and not fileExists(path) and not symlinkExists(path) and not dirExists(path))
+      let (file,tmp)=createTempFile(".abu-group-",".tmp",path.parentDir)
+      defer: discard tryRemoveFile(tmp)
+      try:
+        file.write(result.group.raw)
+        require(exportFlush(file)==0)
+      finally: file.close()
+      require(activeEpoch()==job.epoch)
+      when defined(windows):require(publishLocal(newWideCString(tmp),newWideCString(path))!=0)
+      else:createHardlink(tmp,path)
+      result.group.raw=""
+    elif result.group.file.mime=="application/pdf" and pdfAvailable():
+      try:
+        let (file,tmp)=createTempFile("abu-group-",".pdf")
+        defer: discard tryRemoveFile(tmp)
+        try: file.write(result.group.raw)
+        finally: file.close()
+        result.group.pdfPages=job.group.pdfPages
+        let count=if job.group.pdfPages==0:addr result.group.pdfPages else:nil
+        result.material=readMaterial(tmp,job.group.cursor.int,proc():bool=activeEpoch()!=job.epoch,count)
+      except CatchableError:
+        # Keep the freshly authorized attachment available for normal saving.
+        discard
+    elif result.group.file.mime.startsWith("image/"):
+      result.material=preview(result.group.file.name,result.group.raw)
+    return
   if job.phase!=exporting: return transferRequest(job)
   let path=job.exportPath
   require(path.isAbsolute and not fileExists(path) and not symlinkExists(path) and not dirExists(path))

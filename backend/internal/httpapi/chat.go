@@ -57,6 +57,15 @@ type Message struct {
 	CreatedAt       string             `json:"createdAt"`
 	Reply           string             `json:"reply,omitempty"`
 	ReplyStatus     string             `json:"replyStatus,omitempty"`
+	ReplyModel      string             `json:"replyModel,omitempty"`
+	FallbackRoute   string             `json:"fallbackRoute,omitempty"`
+	FallbackAllowed bool               `json:"fallbackAllowed,omitempty"`
+	FallbackFrom    string             `json:"fallbackFrom,omitempty"`
+	AnswerID        string             `json:"answerId,omitempty"`
+	Answers         []chatAnswer       `json:"answers,omitempty"`
+	Bookmarked      bool               `json:"bookmarked,omitempty"`
+	RoutingRevision string             `json:"routingRevision,omitempty"`
+	Forwarded       bool               `json:"forwarded,omitempty"`
 }
 
 // Session is one named conversation of one role. A role's default session is implicit until it
@@ -67,10 +76,18 @@ type Session struct {
 	Title     string `json:"title"`
 	CreatedAt string `json:"createdAt"`
 	UpdatedAt string `json:"updatedAt"`
-	// ModelID and ModelSource are the session's immutable routing snapshot. Both empty means a
-	// legacy session that keeps following the role model (the pre-feature behavior).
-	ModelID     string `json:"modelId,omitempty"`
-	ModelSource string `json:"modelSource,omitempty"`
+	// Both model fields empty means a legacy session that follows the role model.
+	ModelID         string `json:"modelId,omitempty"`
+	ModelSource     string `json:"modelSource,omitempty"`
+	RoutingRevision string `json:"routingRevision,omitempty"`
+	Pinned          bool   `json:"pinned,omitempty"`
+	Favorite        bool   `json:"favorite,omitempty"`
+	Archived        bool   `json:"archived,omitempty"`
+	AITitle         bool   `json:"aiTitle,omitempty"`
+	ManualTitle     bool   `json:"manualTitle,omitempty"`
+	TitleAttempted  bool   `json:"titleAttempted,omitempty"`
+	BranchKey       string `json:"branchKey,omitempty"`
+	Temporary       bool   `json:"temporary,omitempty"`
 }
 
 // chatSnapshot is the on-disk form. Sessions and messages share one file, so a session rename
@@ -96,6 +113,8 @@ type activeReply struct {
 }
 
 type chatStore struct {
+	meterOwner  string
+	comparisons int
 	documentKey string
 	syncWatches map[string]*chatWatch
 	syncEpoch   string
@@ -106,6 +125,8 @@ type chatStore struct {
 	autoArmed           map[[2]string]autoMemoryCandidate
 	autoWork            *autoMemoryWork
 	closing             bool
+	titleRunning        bool
+	cancelTitle         context.CancelFunc
 	collabStorageFailed bool
 	mu                  sync.Mutex
 
@@ -164,6 +185,12 @@ func NewChatHandlerWithBots(path, token string, provider model.Completer, bots *
 		db.Close()
 		return nil, err
 	}
+	for i := range sessions {
+		row := &sessions[i]
+		if !row.TitleAttempted && row.BranchKey == "" && row.Title != defaultSessionTitle && row.Title != newSessionTitle {
+			row.ManualTitle = true
+		}
+	}
 	var documentKey string
 	if err = db.QueryRow("SELECT identity FROM meta").Scan(&documentKey); err != nil {
 		db.Close()
@@ -205,6 +232,7 @@ func NewChatHandlerWithBots(path, token string, provider model.Completer, bots *
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /api/chat/replies", store.reply)
 	mux.HandleFunc("POST /api/chat/replies/stream", store.replyStream)
+	mux.HandleFunc("POST /api/chat/replies/fallback", func(w http.ResponseWriter, r *http.Request) { store.planReply(w, r) })
 	mux.HandleFunc("POST /api/chat/replies/cancel", store.cancelReply)
 	mux.HandleFunc("POST /api/chat/replies/handoff", store.lookupHandoff)
 	mux.HandleFunc("GET /api/chat/sync", store.chatSync)
@@ -213,10 +241,16 @@ func NewChatHandlerWithBots(path, token string, provider model.Completer, bots *
 	mux.HandleFunc("POST /api/chat/sessions", store.createSession)
 	mux.HandleFunc("PUT /api/chat/sessions/{id}", store.renameSession)
 	mux.HandleFunc("PUT /api/chat/sessions/{id}/model", store.setSessionModel)
+	mux.HandleFunc("PATCH /api/chat/sessions/{id}", store.updateSession)
+	mux.HandleFunc("POST /api/chat/sessions/{id}/branch", store.branchChat)
 	mux.HandleFunc("DELETE /api/chat/sessions/{id}", store.deleteSession)
 	mux.HandleFunc("POST /api/chat/search", store.search)
 	mux.HandleFunc("GET /api/chat/messages", store.history)
 	mux.HandleFunc("GET /api/chat/messages/{id}", store.messageByID)
+	mux.HandleFunc("PUT /api/chat/messages/{id}/bookmark", store.bookmarkMessage)
+	mux.HandleFunc("PUT /api/chat/messages/{id}/answer", store.selectChatAnswer)
+	mux.HandleFunc("POST /api/chat/forward", store.forwardChat)
+	mux.HandleFunc("POST /api/chat/model-comparison", store.compareModels)
 	mux.HandleFunc("POST /api/chat/messages", store.createMessage)
 	mux.HandleFunc("PUT /api/chat/messages/{id}", store.editMessage)
 	mux.HandleFunc("DELETE /api/chat/messages", store.clearMessages)
@@ -594,7 +628,7 @@ func (s *chatStore) historyPage(q historyQuery) ([]Message, int, string) {
 		return nil, 500, "storage_failed"
 	}
 	for i := range rows {
-		rows[i] = s.visibleMessage(rows[i])
+		rows[i] = publicChatMessage(s.visibleMessage(rows[i]))
 	}
 	return rows, 200, ""
 }
@@ -616,7 +650,7 @@ func (s *chatStore) createMessage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 768<<10))
-	fields, ok := scopedBody(raw, []string{"id", "content"}, []string{"sessionId", "material", "quoteId", "reminder", "document"})
+	fields, ok := scopedBody(raw, []string{"id", "content"}, []string{"sessionId", "material", "quoteId", "reminder", "document", "routingRevision"})
 	var input struct {
 		Message
 		Material *chatMaterial `json:"material"`
@@ -661,7 +695,7 @@ func (s *chatStore) createMessage(w http.ResponseWriter, r *http.Request) {
 		}
 		m, e := readOne[Message](s, "kind='message' AND bot=? AND id=?", bot.ID, input.ID)
 		if e == nil {
-			if m.Content != input.Content || m.SessionID != sessionID || m.QuoteID != input.QuoteID || (m.ReminderPlanID != "") != input.Reminder || (m.MaterialName != "") != (input.Material != nil) || !sameDocumentSelection(m.Document, input.Document) {
+			if m.Content != input.Content || m.SessionID != sessionID || m.RoutingRevision != input.RoutingRevision || m.QuoteID != input.QuoteID || (m.ReminderPlanID != "") != input.Reminder || (m.MaterialName != "") != (input.Material != nil) || !sameDocumentSelection(m.Document, input.Document) {
 				apiError(w, 409, "id_conflict")
 				return
 			}
@@ -675,7 +709,7 @@ func (s *chatStore) createMessage(w http.ResponseWriter, r *http.Request) {
 					return
 				}
 			}
-			writeJSON(w, 200, s.visibleMessage(m))
+			writeJSON(w, 200, publicChatMessage(s.visibleMessage(m)))
 			return
 		}
 		if !errors.Is(e, sql.ErrNoRows) {
@@ -686,8 +720,11 @@ func (s *chatStore) createMessage(w http.ResponseWriter, r *http.Request) {
 			apiError(w, 409, "reply_in_progress")
 			return
 		}
+		if !s.checkSessionSend(w, bot.ID, sessionID, input.RoutingRevision) {
+			return
+		}
 		now := nowStamp()
-		message := Message{ID: input.ID, BotID: bot.ID, SessionID: sessionID, Content: input.Content, CreatedAt: now, Document: input.Document}
+		message := Message{ID: input.ID, BotID: bot.ID, SessionID: sessionID, Content: input.Content, CreatedAt: now, Document: input.Document, RoutingRevision: input.RoutingRevision}
 		if input.Document != nil {
 			p, _, dest, modelCode, modelStatus := s.resolveSessionModelLocked(bot, sessionID)
 			if modelCode != "" {
@@ -747,9 +784,14 @@ func (s *chatStore) createMessage(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			message.MaterialName = m.Name
-			stored = savedMaterial{*m, bot.ID, sessionID, input.ID, dest}
+			stored = savedMaterial{*m, bot.ID, sessionID, input.ID, dest, input.RoutingRevision}
 		}
 		status, code := 500, "storage_failed"
+		temporary := s.isTemporarySession(bot.ID, sessionID)
+		if _, command := rememberCommand(message.Content); temporary && command {
+			apiError(w, 409, "long_term_memory_disabled")
+			return
+		}
 		if e := s.writeTurn(bot.ID, sessionID, now, func(tx *sql.Tx) error {
 			if input.Material != nil {
 				if e := putRow(tx, "material", stored); e != nil {
@@ -757,7 +799,8 @@ func (s *chatStore) createMessage(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 			if text, ok := rememberCommand(message.Content); ok && input.Document == nil && input.Material == nil && input.QuoteID == "" && !input.Reminder {
-				_, ms, mc := createMemory(tx, bot.ID, commandMemoryID(message.ID), text)
+				_, ms, mc := createMemoryEntry(tx, BotMemory{BotID: bot.ID, ID: commandMemoryID(message.ID), Text: text,
+					SourceSession: sessionID, SourceMessage: message.ID, SourceCreated: message.CreatedAt})
 				if mc != "" {
 					status, code = ms, mc
 					if ms >= 500 {
@@ -771,7 +814,7 @@ func (s *chatStore) createMessage(w http.ResponseWriter, r *http.Request) {
 			apiError(w, status, code)
 			return
 		}
-		if input.Document == nil && input.Material == nil && input.QuoteID == "" && !input.Reminder {
+		if !temporary && input.Document == nil && input.Material == nil && input.QuoteID == "" && !input.Reminder {
 			s.armAutoMemoryLocked(message)
 		}
 		writeJSON(w, 201, message)
@@ -861,6 +904,12 @@ func (s *chatStore) editMessage(w http.ResponseWriter, r *http.Request) {
 		if !ok {
 			return
 		}
+		if m.Forwarded || !s.checkSessionSend(w, bot.ID, sessionID, m.RoutingRevision) {
+			if m.Forwarded {
+				apiError(w, 409, "forwarded_message_has_no_reply")
+			}
+			return
+		}
 		latest, e := scopedPage[Message](s.rowStore, "message", bot.ID, sessionID, "", 1)
 		if e != nil || len(latest) != 1 {
 			apiError(w, 500, "storage_failed")
@@ -876,6 +925,8 @@ func (s *chatStore) editMessage(w http.ResponseWriter, r *http.Request) {
 		}
 		m.Content, m.Reply, m.ReplyStatus = input.Content, "", ""
 		m.RunID, m.Lookup = "", nil
+		m.Answers, m.AnswerID, m.ReplyModel = nil, "", ""
+		m.FallbackRoute, m.FallbackFrom = "", ""
 		if e = s.writeTurn(bot.ID, sessionID, nowStamp(), func(tx *sql.Tx) error { return putRow(tx, "message", m) }); e != nil {
 			apiError(w, 500, "storage_failed")
 			return

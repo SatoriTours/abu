@@ -64,7 +64,7 @@ go run ./cmd/abu -model-env "$HOME/.config/abu/model.env"
 ABU_MODEL_CATALOG=[{"id":"read-image","name":"读图助手","model":"vision-model-on-your-server","vision":true}]
 ```
 
-客户端用 `Abu-Chat-Workflows: 1` 获取工作流字段。`GET /api/bots/models` 平铺各提供商的可用模型，供所有账号选择。角色设置 `modelId`，服务端按该 ID 路由到对应提供商、模型及密钥，空值代表服务端默认模型。会话可在开始聊天前通过 `PUT /api/chat/sessions/{id}/model` 选择继承角色或指定模型，已保存的会话选择保持固定。所选模型被移除时，可新建会话选择可用模型。发送材料或确认文档时，服务端按预览冻结的目标校验。聊天按会话模型选择，协作按角色模型选择。普通后台文本任务、网页监控分析及小程序生成使用服务端默认模型。见[角色说明](bots.md)和[文档确认流程](documents.md)。
+客户端用 `Abu-Chat-Workflows: 1` 获取工作流字段。`GET /api/bots/models` 平铺各提供商的可用模型，供所有账号选择。角色设置 `modelId`，服务端按该 ID 路由到对应提供商、模型及密钥，空值代表服务端默认模型。会话可继承角色模型，也可在会话中通过 `PUT /api/chat/sessions/{id}/model` 确认切换后续消息使用的模型。所选模型被移除时，可直接为该会话重新选择。无部分回复的普通文本失败轮可对该轮单独确认使用备用模型，见[失败后用备用模型重试](chat-collaboration.md#失败后用备用模型重试)。发送材料或确认文档时，服务端按预览冻结的目标校验。聊天按会话模型选择，协作按角色模型选择。普通后台文本任务、网页监控分析及小程序生成使用服务端默认模型。见[角色说明](bots.md)和[文档确认流程](documents.md)。
 
 群聊中的 BOT 以原角色选定的模型逐个判断是否发言。只发送该角色职责和有限群上下文，包括触发的真人消息。参见[邀请群聊](bots.md#邀请群聊)。
 

@@ -157,8 +157,11 @@ internal class PreviewTargetCoordinator(
         if (!current()) return PreviewPrepareResult.Stale
         val bot = bots().firstOrNull { it.id == targetBot }
             ?: return PreviewPrepareResult.Failed("目标角色已不可用，请刷新后重试。")
-        val effectiveId = effectiveSessionModelId(bot, sessions.info(targetBot, targetSession))
+        val info = sessions.info(targetBot, targetSession)
+        if (info?.archived == true) return PreviewPrepareResult.Failed("目标会话已归档，请恢复后重新预览。")
+        val effectiveId = effectiveSessionModelId(bot, info)
         val frozen = freezeRouteTarget(targetBot, bots(), models(), effectiveId)
+            ?.copy(routingRevision = info?.routingRevision.orEmpty())
             ?: return PreviewPrepareResult.Failed("该会话的模型不在服务器目录或缺少路由指纹，不能发送材料。")
         if (!current()) return PreviewPrepareResult.Stale
         return PreviewPrepareResult.Ready(frozen, effectiveId)
@@ -171,6 +174,7 @@ internal class PreviewTargetCoordinator(
         expectedModelId: String,
         expectedDestinationId: String,
         material: local.abu.data.ChatMaterial?,
+        expectedRoutingRevision: String = "",
     ): PreviewSendResult {
         if (!isCurrent(targetGeneration)) return PreviewSendResult.Stale
         val prepared = prepare(targetGeneration)
@@ -179,7 +183,8 @@ internal class PreviewTargetCoordinator(
             is PreviewPrepareResult.Failed -> return PreviewSendResult.Failed(prepared.message)
             is PreviewPrepareResult.Ready -> {
                 if (prepared.frozen.modelId != expectedModelId ||
-                    prepared.frozen.destinationId != expectedDestinationId
+                    prepared.frozen.destinationId != expectedDestinationId ||
+                    prepared.frozen.routingRevision != expectedRoutingRevision
                 ) {
                     return PreviewSendResult.Failed("该会话的模型已确定或路由已变化，材料未发送；请重新预览确认。")
                 }
@@ -194,6 +199,7 @@ internal class PreviewTargetCoordinator(
                 botId = botId,
                 sessionId = sessionId,
                 material = material,
+                routingRevision = expectedRoutingRevision,
             )
             PreviewSendResult.Sent(receipt, isCurrent(targetGeneration))
         } catch (e: Exception) {

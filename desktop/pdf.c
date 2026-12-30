@@ -5,6 +5,7 @@
 #define _WIN32_WINNT 0x0A00
 #endif
 #include <stdint.h>
+#include <limits.h>
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
@@ -30,6 +31,7 @@ static DWORD *pdfDetail;
 typedef struct {
     wchar_t path[8192];
     DWORD page,size;
+    UINT32 pageCount;
 #ifdef ABU_PDF_TEST
     DWORD detail;
 #endif
@@ -94,7 +96,7 @@ int abuPdfChild(const char *id){
     int code=4;
     if(localFile(s->path,&input) && SUCCEEDED(CreateStreamOnHGlobal(NULL,TRUE,&output))){
         PDF_TRACE(0);
-        code=renderPage(input,output,s->page);
+        code=renderPage(input,output,s->page,&s->pageCount);
         STATSTG stat; ULONG n;
         if(!code){
             code=5;
@@ -167,7 +169,7 @@ Render *abuPdfStart(const char *path,int page){
 fail:
     abuPdfClose(r);return NULL;
 }
-int abuPdfPoll(Render *r,void *dest){
+int abuPdfPoll(Render *r,void *dest,int *pages){
     if(GetTickCount64()>=r->end)return -1;
     DWORD state=WaitForSingleObject(r->process,25),code;
     if(state==WAIT_TIMEOUT)return 0;
@@ -177,6 +179,7 @@ int abuPdfPoll(Render *r,void *dest){
                     code,r->data->detail);
 #endif
     if(code || !r->data->size || r->data->size>LIMIT)return -1;
+    if(r->data->pageCount<=INT_MAX)*pages=(int)r->data->pageCount;
     memcpy(dest,r->data->pixels,r->data->size);return r->data->size;
 }
 #else
@@ -207,7 +210,7 @@ void abuPdfClose(Render *r){
     close(r->fd);free(r);
 }
 Render *abuPdfStart(const char *path,int page){
-    if(path[0]!='/' || path[1]=='/' || page<1 || page>9999)return NULL;
+    if(path[0]!='/' || path[1]=='/' || page<0 || page>9999)return NULL;
     struct open_how how={.flags=O_RDONLY|O_CLOEXEC|O_NONBLOCK,.resolve=RESOLVE_NO_SYMLINKS};
     int input=syscall(SYS_openat2,AT_FDCWD,path,&how,sizeof how);
     if(input<0)return NULL;
@@ -223,6 +226,8 @@ Render *abuPdfStart(const char *path,int page){
     snprintf(number,sizeof number,"%d",page);
     char *args[]={"/usr/bin/pdftoppm","-f",number,"-l",number,"-singlefile","-scale-to","1440",
                   "-jpeg","-jpegopt","quality=82","-",NULL};
+    char *info[]={"/usr/bin/pdfinfo","-",NULL};
+    char **command=page?args:info;
     char *env[]={"LC_ALL=C","HOME=/nonexistent",NULL};
     Render *r=calloc(1,sizeof *r);
     posix_spawn_file_actions_t actions;
@@ -233,14 +238,15 @@ Render *abuPdfStart(const char *path,int page){
            !posix_spawn_file_actions_adddup2(&actions,output[1],1) &&
            !posix_spawn_file_actions_addopen(&actions,2,"/dev/null",O_WRONLY,0) &&
            !posix_spawn_file_actions_addclosefrom_np(&actions,3) &&
-           !posix_spawn(&r->pid,args[0],&actions,NULL,args,env);
+           !posix_spawn(&r->pid,command[0],&actions,NULL,command,env);
         posix_spawn_file_actions_destroy(&actions);
     }
     close(input);close(output[1]);
     if(!ok){close(output[0]);free(r);return NULL;}
     r->fd=output[0];r->end=millis()+8000;return r;
 }
-int abuPdfPoll(Render *r,void *dest){
+int abuPdfPoll(Render *r,void *dest,int *pages){
+    (void)pages;
     if(millis()>=r->end)return -1;
     struct pollfd p={r->fd,POLLIN,0};
     int ready=poll(&p,1,25);

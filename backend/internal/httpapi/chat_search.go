@@ -28,23 +28,26 @@ const (
 // empty means every session of the role; BeforeSeq follows the seq cursor from
 // newest to oldest.
 type chatSearchQuery struct {
-	BotID     string
-	SessionID string
-	Text      string
-	From      time.Time
-	To        time.Time
-	BeforeSeq int64
-	Limit     int
-	ExcludeID string
-	Combine   bool
-	Excerpt   int
-	Ctx       context.Context
+	BotID      string
+	Authorized []string
+	Bookmarked bool
+	SessionID  string
+	Text       string
+	From       time.Time
+	To         time.Time
+	BeforeSeq  int64
+	Limit      int
+	ExcludeID  string
+	Combine    bool
+	Excerpt    int
+	Ctx        context.Context
 }
 
 // chatSearchHit names one stored message without copying attachments, memories or
 // other private metadata. Match says which ordinary text matched.
 type chatSearchHit struct {
 	Seq       int64  `json:"-"`
+	BotID     string `json:"botId,omitempty"`
 	MessageID string `json:"messageId"`
 	SessionID string `json:"sessionId"`
 	CreatedAt string `json:"createdAt"`
@@ -65,8 +68,23 @@ func (s *chatStore) searchMessages(q chatSearchQuery) ([]chatSearchHit, error) {
 	if q.Excerpt < 1 {
 		q.Excerpt = chatSearchExcerptRunes
 	}
-	query := "SELECT seq,data FROM records WHERE kind='message' AND bot=?"
-	args := []any{q.BotID}
+	query := "SELECT seq,data FROM records WHERE kind='message'"
+	var args []any
+	if q.Authorized == nil {
+		query += " AND bot=?"
+		args = append(args, q.BotID)
+	} else {
+		if len(q.Authorized) == 0 {
+			return []chatSearchHit{}, nil
+		}
+		query += " AND bot IN (?" + strings.Repeat(",?", len(q.Authorized)-1) + ")"
+		for _, id := range q.Authorized {
+			args = append(args, id)
+		}
+	}
+	if q.Bookmarked {
+		query += " AND json_extract(data,'$.bookmarked')=1"
+	}
 	if q.SessionID != "" {
 		query += " AND session=?"
 		args = append(args, q.SessionID)
@@ -100,7 +118,9 @@ func (s *chatStore) searchMessages(q chatSearchQuery) ([]chatSearchHit, error) {
 		}
 		var match, excerpt string
 		var ok bool
-		if q.Combine {
+		if q.Bookmarked && q.Text == "" {
+			match, excerpt, ok = "content", clipped(m.Content, q.Excerpt), true
+		} else if q.Combine {
 			match, excerpt, ok = chatQAHit(m, q.Text, q.Excerpt)
 		} else {
 			match = "content"
@@ -113,8 +133,12 @@ func (s *chatStore) searchMessages(q chatSearchQuery) ([]chatSearchHit, error) {
 		if !ok {
 			continue
 		}
-		hits = append(hits, chatSearchHit{Seq: seq, MessageID: m.ID, SessionID: m.SessionID,
-			CreatedAt: m.CreatedAt, Match: match, Excerpt: excerpt})
+		hit := chatSearchHit{Seq: seq, MessageID: m.ID, SessionID: m.SessionID,
+			CreatedAt: m.CreatedAt, Match: match, Excerpt: excerpt}
+		if q.Authorized != nil {
+			hit.BotID = m.BotID
+		}
+		hits = append(hits, hit)
 		if len(hits) == q.Limit {
 			break
 		}
@@ -244,12 +268,14 @@ func validChatSearchQuery(query string) bool {
 }
 
 type chatSearchRequest struct {
-	Query     string `json:"query"`
-	SessionID string `json:"sessionId"`
-	From      string `json:"from"`
-	To        string `json:"to"`
-	Limit     int    `json:"limit"`
-	Cursor    string `json:"cursor"`
+	AllRoles   bool   `json:"allRoles"`
+	Bookmarked bool   `json:"bookmarked"`
+	Query      string `json:"query"`
+	SessionID  string `json:"sessionId"`
+	From       string `json:"from"`
+	To         string `json:"to"`
+	Limit      int    `json:"limit"`
+	Cursor     string `json:"cursor"`
 }
 
 type chatSearchResponse struct {
@@ -266,9 +292,11 @@ func (s *chatStore) search(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, taskBodyLimit))
-	fields, ok := scopedBody(raw, []string{"query"}, []string{"sessionId", "from", "to", "limit", "cursor"})
+	fields, ok := scopedBody(raw, nil, []string{"query", "sessionId", "from", "to", "limit", "cursor", "allRoles", "bookmarked"})
 	var input chatSearchRequest
-	if err != nil || !ok || json.Unmarshal(raw, &input) != nil || !validChatSearchQuery(input.Query) {
+	if err != nil || !ok || json.Unmarshal(raw, &input) != nil ||
+		(!input.Bookmarked || input.Query != "") && !validChatSearchQuery(input.Query) ||
+		input.AllRoles && (fields["botId"] != nil || fields["sessionId"] != nil) {
 		apiError(w, 400, "invalid_search")
 		return
 	}
@@ -319,21 +347,45 @@ func (s *chatStore) search(w http.ResponseWriter, r *http.Request) {
 		}
 		before = parsed
 	}
-	bot, ok := s.bots.resolve(w, botID)
-	if !ok {
-		return
-	}
-	if sessionID != "" {
+	q := chatSearchQuery{BotID: botID, SessionID: sessionID, Text: input.Query,
+		From: from, To: to, BeforeSeq: before, Limit: limit + 1, Excerpt: chatSearchExcerptRunes,
+		Bookmarked: input.Bookmarked, Ctx: r.Context()}
+	var hits []chatSearchHit
+	if input.AllRoles {
+		q.Authorized = []string{}
+		if s.bots == nil {
+			q.Authorized = append(q.Authorized, defaultBotID)
+		} else {
+			s.bots.mu.RLock()
+			defer s.bots.mu.RUnlock()
+			for _, bot := range s.bots.records {
+				if bot.ID != s.bots.pendingDeleteID {
+					q.Authorized = append(q.Authorized, bot.ID)
+				}
+			}
+		}
 		s.mu.Lock()
-		exists := s.hasSessionLocked(bot.ID, sessionID)
+		hits, err = s.searchMessages(q)
 		s.mu.Unlock()
-		if !exists {
+	} else {
+		found := true
+		status, code := s.bots.withBotReadLock(botID, func(Bot) {
+			s.mu.Lock()
+			defer s.mu.Unlock()
+			found = sessionID == "" || s.hasSessionLocked(botID, sessionID)
+			if found {
+				hits, err = s.searchMessages(q)
+			}
+		})
+		if code != "" {
+			apiError(w, status, code)
+			return
+		}
+		if !found {
 			apiError(w, 404, "session_not_found")
 			return
 		}
 	}
-	hits, err := s.searchMessages(chatSearchQuery{BotID: bot.ID, SessionID: sessionID, Text: input.Query,
-		From: from, To: to, BeforeSeq: before, Limit: limit + 1, Excerpt: chatSearchExcerptRunes, Ctx: r.Context()})
 	if err != nil {
 		if r.Context().Err() != nil {
 			return
@@ -375,7 +427,7 @@ func (s *chatStore) messageByID(w http.ResponseWriter, r *http.Request) {
 		apiError(w, status, code)
 		return
 	}
-	writeJSON(w, 200, m)
+	writeJSON(w, 200, publicChatMessage(m))
 }
 
 func (s *chatStore) messagePage(botID, sessionID, id string) (Message, int, string) {

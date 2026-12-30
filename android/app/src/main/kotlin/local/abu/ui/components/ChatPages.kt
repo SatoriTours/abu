@@ -39,9 +39,13 @@ internal fun ChatSessionListPage(
     onCreate: (String) -> Unit,
     onRename: (ChatSessionInfo) -> Unit,
     onDelete: (ChatSessionInfo) -> Unit,
+    onOrganize: (ChatSessionInfo, String, Boolean) -> Unit,
 ) {
     val colors = MaterialTheme.colorScheme
     var title by remember { mutableStateOf("") }
+    var archived by remember { mutableStateOf(false) }
+    var favorites by remember { mutableStateOf(false) }
+    var menu by remember { mutableStateOf<String?>(null) }
     Column(Modifier.fillMaxSize().background(colors.background).wrapContentWidth().widthIn(max = 720.dp)) {
         Row(
             Modifier.fillMaxWidth().padding(start = 8.dp, end = 16.dp, top = 8.dp, bottom = 4.dp),
@@ -82,12 +86,16 @@ internal fun ChatSessionListPage(
         error?.takeIf { it.isNotBlank() }?.let {
             Text(it, Modifier.padding(horizontal = 18.dp, vertical = 6.dp), style = MaterialTheme.typography.bodySmall, color = colors.error)
         }
+        Row(Modifier.padding(horizontal = 16.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            FilterChip(archived, { archived = !archived }, label = { Text("已归档") })
+            FilterChip(favorites, { favorites = !favorites }, label = { Text("仅收藏") })
+        }
         LazyColumn(
             Modifier.fillMaxSize(),
             contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            itemsIndexed(sessions, key = { _, item -> item.id }) { _, item ->
+            itemsIndexed(sessions.filter { it.archived == archived && (!favorites || it.favorite) }.sortedByDescending { it.pinned }, key = { _, item -> item.id }) { _, item ->
                 val selected = item.id == currentId
                 Surface(
                     modifier = Modifier
@@ -109,7 +117,7 @@ internal fun ChatSessionListPage(
                     ) {
                         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                             Text(
-                                (if (item.id in unread) "● 未读 · " else "") + item.title,
+                                (if (item.pinned) "置顶 · " else "") + (if (item.favorite) "★ " else "") + (if (item.id in unread) "● 未读 · " else "") + item.title,
                                 style = MaterialTheme.typography.bodyMedium,
                                 fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
                                 maxLines = 1,
@@ -124,17 +132,22 @@ internal fun ChatSessionListPage(
                                 overflow = TextOverflow.Ellipsis,
                             )
                         }
-                        TextButton(
-                            enabled = !busy,
-                            onClick = { onRename(item) },
-                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
-                        ) { Text("改名") }
-                        if (item.id != DEFAULT_SESSION_ID) {
-                            TextButton(
-                                enabled = !busy,
-                                onClick = { onDelete(item) },
-                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
-                            ) { Text("删除", color = colors.error) }
+                        Box {
+                            TextButton(enabled = !busy, onClick = { menu = item.id }) { Text("管理") }
+                            DropdownMenu(menu == item.id, onDismissRequest = { menu = null }) {
+                                DropdownMenuItem(text = { Text(if (item.pinned) "取消置顶" else "置顶") }, onClick = {
+                                    menu = null; onOrganize(item, "pinned", !item.pinned)
+                                })
+                                DropdownMenuItem(text = { Text(if (item.favorite) "取消收藏" else "收藏会话") }, onClick = {
+                                    menu = null; onOrganize(item, "favorite", !item.favorite)
+                                })
+                                DropdownMenuItem(text = { Text(if (item.archived) "恢复会话" else "归档会话") }, onClick = {
+                                    menu = null; onOrganize(item, "archived", !item.archived)
+                                })
+                                DropdownMenuItem(text = { Text("手动改名") }, onClick = { menu = null; onRename(item) })
+                                if (item.id != DEFAULT_SESSION_ID) DropdownMenuItem(text = { Text("删除", color = colors.error) },
+                                    onClick = { menu = null; onDelete(item) })
+                            }
                         }
                     }
                 }

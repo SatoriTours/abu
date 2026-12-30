@@ -82,7 +82,7 @@ func (b *Browser) runAgentTask(ctx context.Context, session *browserSession, tas
 		onStep(1)
 	}
 	prompt := fmt.Sprintf("Task: %s\nReviewed read-only page text:\n%s", task.Content, projected)
-	reply, err := provider.Complete(ctx, []model.Message{
+	reply, err := provider.Complete(model.WithCall(ctx, model.CallScope{Owner: b.meterOwner, Role: task.BotID, Session: task.SessionID, Kind: "browser_task"}), []model.Message{
 		{Role: "system", Content: browserAgentSystemPrompt},
 		{Role: "user", Content: prompt},
 	})

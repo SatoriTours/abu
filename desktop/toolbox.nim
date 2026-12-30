@@ -1,4 +1,5 @@
 # Included in abu.nim. Callback arguments capture one immutable row, never a loop index.
+import std/times
 type Cards = seq[Node]
 
 proc caption(op:Operation):string =
@@ -125,25 +126,69 @@ proc editMemory(s:Store,record:JsonNode=nil,source=""):Callback =
     model.desk.record=record
     model.desk.text=if record==nil:source else:record.field("text")
     model.desk.shared=record!=nil and record.flag("shared")
+    model.desk.memoryOrigin=""
+    model.desk.memoryCategory=if record==nil:"" else:record.opt("category")
+    model.desk.memoryTags=if record==nil:"" else:record{"tags"}.getElems().mapIt(it.getStr()).join("、")
+    let expiry=if record==nil:0'i64 else:record{"expiresAt"}.getBiggestInt()
+    model.desk.memoryExpiry=if expiry==0:"" else:fromUnix(expiry).utc.format("yyyy-MM-dd")
 
 proc memoryCards(c:var Cards,m:Model,s:Store) =
   let d=m.desk
   let bot=m.scope.bot
+  if d.form==memorySourceForm:
+    c.hint("原消息 · " & d.record.opt("createdAt"))
+    c.show(s,d.record.opt("content"),100)
+    if d.record.opt("reply")!="":c.show(s,d.record.opt("reply"),100)
+    c.button("返回记忆",action(s,(model.desk.form=overview)))
+    return
+  if d.form==memoryMergeForm:
+    c.hint("选择合入的记忆，编辑合并正文。共享和有效期取较严格的一方。")
+    for item in d.data["memories"]:
+      let source=item
+      if source.opt("id")!=d.record.opt("id"):
+        c.button((if source.opt("id")==d.target:"✓ " else:"") & source.opt("text").short(45),
+          action(s,(model.desk.target=source.opt("id"))))
+    c.editor(m,s,512)
+    let merge=action(s):
+      let current=model.desk
+      for item in current.data["memories"]:
+        if item.opt("id")==current.target:
+          model.prepareAction(memoryMerge,current.record.opt("id"),%*{"botId":model.scope.bot,
+            "sessionId":model.scope.session,"sourceId":current.target,"text":current.text,
+            "revision":current.record.revision,"sourceRevision":item.revision},"确认合并并移除来源记忆？")
+    c.button("核对合并",merge,d.target=="" or d.text.isSpace)
+    return
   if d.form==memoryForm:
     c.hint("仅此角色拥有。共享允许同账号其他角色在普通回复中使用。")
     c.editor(m,s,512)
+    c.add ui.field(@[ui.label("分类",key="label"),ui.input(d.memoryCategory,key="value",
+      onChange=action(s,(model.desk.memoryCategory=e.value)))],key="memory-category")
+    c.add ui.field(@[ui.label("标签，以顿号分隔",key="label"),ui.input(d.memoryTags,key="value",
+      onChange=action(s,(model.desk.memoryTags=e.value)))],key="memory-tags")
+    c.add ui.field(@[ui.label("UTC 到期日 YYYY-MM-DD，空为长期",key="label"),ui.input(d.memoryExpiry,key="value",
+      onChange=action(s,(model.desk.memoryExpiry=e.value)))],key="memory-expiry")
     if d.record!=nil:
       c.button((if d.shared:"✓ 已共享 · 改为私有" else:"私有 · 允许共享"),
         action(s,(model.desk.shared=not model.desk.shared)))
     let saveMemory=action(s):
       let v=model.desk
       if v.text.isSpace or v.text.runeLen notin 1..512: model.note="请输入 1–512 字"
-      elif v.record==nil:
-        let id=newId()
-        model.prepareAction(memoryAdd,id,%*{"botId":bot,"id":id,"text":v.text},"新建私有记忆：\n" & v.text)
       else:
-        model.prepareAction(memoryEdit,v.record.field("id"),%*{"botId":bot,"text":v.text,
-          "revision":v.record.revision,"shared":v.shared},(if v.shared:"共享给同账号全部角色：\n" else:"仅此角色使用：\n") & v.text)
+        try:
+          let expiry=if v.memoryExpiry=="":0'i64 else:parse(v.memoryExpiry,"yyyy-MM-dd",utc()).toTime.toUnix()
+          let tags=v.memoryTags.split("、").mapIt(strutils.strip(it)).filterIt(it!="")
+          var body= %*{"botId":bot,"sessionId":model.scope.session,"text":v.text,
+            "category":v.memoryCategory,"tags":tags,"expiresAt":expiry}
+          if v.record==nil:
+            let id=newId()
+            body["id"] = %id
+            if v.memoryOrigin!="":body["sourceMessageId"] = %v.memoryOrigin
+            model.prepareAction(memoryAdd,id,body,"新建私有记忆：\n" & v.text)
+          else:
+            body["revision"] = %v.record.revision
+            body["shared"] = %v.shared
+            model.prepareAction(memoryEdit,v.record.field("id"),body,"保存并保留所选共享范围？")
+        except ValueError: model.note="请填写有效的 UTC 到期日"
     c.button("保存记忆",saveMemory)
     return
   let state=d.data["auto"]
@@ -154,11 +199,26 @@ proc memoryCards(c:var Cards,m:Model,s:Store) =
      else:"停止提炼，不删除已有记忆。")))
   c.button("新增私有记忆",editMemory(s),state.flag("atCapacity"))
   if d.data["memories"].len==0:c.hint("此角色还没有记忆")
+  c.add ui.field(@[ui.label("搜索正文、分类或标签",key="label"),ui.input(d.memorySearch,key="value",
+    onChange=action(s,(model.desk.memorySearch=e.value)))],key="memory-search")
+  let filter=unicode.toLower(unicode.strip(d.memorySearch))
   for item in d.data["memories"]:
+    let tags=item{"tags"}.getElems().mapIt(it.getStr()).join("、")
+    if filter!="" and filter notin unicode.toLower(item.opt("text") & "\n" & item.opt("category") & "\n" & tags):continue
+    if item.opt("category")!="":c.hint(item.opt("category"))
+    if tags!="":c.hint(tags)
+    if item{"conflicts"}.getElems().len>0:c.hint("分类或内容可能有冲突，请核对。")
+    let expiry=item{"expiresAt"}.getBiggestInt()
+    if expiry!=0:c.hint("到期 UTC " & fromUnix(expiry).utc.format("yyyy-MM-dd") &
+      (if expiry<=getTime().toUnix():" · 已过期" else:""))
     c.hint((if item.flag("shared"):"共享" else:"私有") & (if item.opt("source")=="automatic":" · 自动提炼" else:" · 手动"))
     c.show(s,item.field("text"),70)
+    let row=item
+    if row.opt("sourceMessage")!="":c.button("核对来源",linkTo(s,memorySource,row.opt("id")))
+    if d.data["memories"].len>1:c.button("选择合并…",action(s,(
+      model.desk.record=row;model.desk.form=memoryMergeForm;model.desk.text=row.opt("text");model.desk.target="")))
     c.options(@[tool("编辑与共享","edit",editMemory(s,item)),tool("删除…","del",confirm(s,memoryDelete,
-      item.field("id"),%*{"botId":bot,"revision":item.revision},"删除此记忆？\n" & item.field("text")))])
+      item.field("id"),%*{"botId":bot,"sessionId":m.scope.session,"revision":item.revision},"删除此记忆？\n" & item.field("text")))])
 
 proc teamCards(c:var Cards,m:Model,s:Store) =
   let d=m.desk

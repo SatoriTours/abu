@@ -1,19 +1,20 @@
-import std/[json, strutils, sets, unicode, sysrand, uri, base64, tables]
+import std/[json, strutils, sets, unicode, sysrand, uri, base64, tables, monotimes]
 import ./group_wire
 export group_wire
 
 type
   Operation* = enum
     noOp, roleRead, roleWrite, roleDelete,
-    memoryList, memoryAdd, memoryEdit, memoryDelete, autoRead, autoSet,
+    memoryList, memoryAdd, memoryEdit, memoryDelete, memoryMerge, memorySource, autoRead, autoSet,
     teamRead, teamSet, teamStart, teamCancel,
     taskList, taskRead, taskAdd, taskCancel, planList, planHistory, planRead, planAdd,
     planPause, planDelete, reminderDraft, todoRead, todoSave,
     mailStatus, mailStart, mailConfirm, mailCancel, mailInbox, mailRead, mailDisconnect,
     webStatus, webEnsure, webGrant, webOpen, webClaim, webRelease, webClose, webInput,
     webScreen, webTasks, webStart, webCancel, webResume
-  Form* = enum overview, roleForm, memoryForm, teamForm, taskForm, planForm, todoForm, confirmForm, taskDiscardForm, shareRoleForm
+  Form* = enum overview, roleForm, memoryForm, memoryMergeForm, memorySourceForm, teamForm, taskForm, planForm, todoForm, confirmForm, taskDiscardForm, shareRoleForm
   Desk* = object
+    memorySearch*, memoryCategory*, memoryTags*, memoryExpiry*, memoryOrigin*: string
     view*, op*, confirm*: Operation
     form*, prior*: Form
     data*, record*, payload*: JsonNode
@@ -26,7 +27,8 @@ type
   Scope* = object
     bot*, session*, message*, run*: string
   Choice* = object
-    id*, label*, modelId*, source*, destination*, face*: string
+    id*, label*, modelId*, source*, destination*, face*, routing*: string
+    pinned*, favorite*, archived*, aiTitle*, manualTitle*, temporary*: bool
     vision*: bool
   ModelPreference* = object
     source*, id*: string
@@ -52,7 +54,7 @@ type
   BotShare* = object
     name*, avatar*, instructions*, modelId*: string
   Material* = object
-    name*, mime*, data*, modelId*, destination*: string
+    name*, mime*, data*, modelId*, destination*, routing*: string
   Draft* = object
     server*, username*, bot*, session*, text*, quote*: string
     attachment*: Material
@@ -64,33 +66,38 @@ type
     epoch*: uint64
     bot*, role*, title*: string
     session*, before*, id*, snippet*, created*, match*: string
-    remote*: bool
+    remote*, bookmarked*: bool
   HistorySearch* = object
     bot*, fromTime*, toTime*, body*, cursor*: string
-    local*, filtersOpen*: bool
+    local*, filtersOpen*, bookmarks*: bool
   DocumentArea* = enum temporaryDocs, libraryDocs
   DocumentOp* = enum noDocumentOp, docList, docRead, docSearch, docLoadFile,
-    docUpload, docCopy, docDelete, docPreview
+    docUpload, docCopy, docDelete, docPreview, docFolderWrite, docMove
   DocumentViewMode* = enum documentList, documentRead, documentQuestion,
     documentReview, documentWrite
   DocumentInfo* = object
-    id*, name*, format*, created*: string
+    id*, name*, format*, created*, folder*: string
     area*: DocumentArea
     count*, bytes*: int
   DocumentPart* = object
     segment*, page*: int
+    ocr*: bool
     text*: string
   DocumentSource* = object
     id*, name*, bot*, session*: string
+    ocr*: bool
     area*: DocumentArea
     segment*, page*: int
   DocumentHit* = object
     source*: DocumentSource
     excerpt*: string
+  DocumentUpload* = object
+    name*, raw*, key*: string
   DocumentRequest* = object
     kind*: DocumentOp
     area*: DocumentArea
-    id*, name*, key*, raw*, query*, mode*, question*: string
+    id*, name*, key*, raw*, query*, mode*, question*, folder*, ocr*: string
+    batch*: seq[DocumentUpload]
     offset*, limit*, page*: int
     selected*: seq[DocumentInfo]
   DocumentPage* = object
@@ -104,6 +111,9 @@ type
     target*: Choice
     selection*: string
   DocumentResult* = object
+    folders*: JsonNode
+    failed*: seq[DocumentUpload]
+    report*: seq[string]
     info*: DocumentInfo
     list*: seq[DocumentInfo]
     page*: DocumentPage
@@ -113,7 +123,8 @@ type
     name*, raw*: string
   Panel* = enum home, servicesPanel, serviceMenu, navigation, historyPanel, management, rename, catalog, search, reading, settings, editForm,
     attachment, confirmDelete, confirmClear, confirmRemove, confirmRetry, confirmSend, confirmLink, documentsPanel, exportPanel, summaryPanel, handoffPanel,
-    modelSettings, sharedModels, groupsPanel
+    modelSettings, sharedModels, groupsPanel, confirmModelSwitch, confirmAITitle, forwardPanel, branchPanel, modelUsagePanel,
+    modelInferencePanel, modelComparePanel, modelFinancePanel, modelFallbackPanel, groupKnowledgePanel, promptPanel
   LookupTicket* = object
     id*, url*: string
     revision*, expires*: int64
@@ -123,8 +134,12 @@ type
     sources*: seq[string]
     ticket*: LookupTicket
   Message* = object
+    fallbackAllowed*: bool
+    fallbackFrom*: string
     lookup*: seq[LookupStep]
-    usesSource*: bool
+    usesSource*, bookmarked*, forwarded*: bool
+    answerId*, replyModel*, routing*: string
+    answers*: seq[tuple[id, model: string]]
     taskDelivery*: string
     id*, content*, reply*, status*, created*, run*, quote*, quoteCreated*, material*, reminder*, documentId*: string
     documentSelection*: string
@@ -143,16 +158,20 @@ type
   Phase* = enum idle, signingIn, registering, loadingRoles, creatingRole, loadingSessions, creating, loadingPage,
     posting, streaming, stopping, checking, signingOut, loadingModels, renaming, deleting,
     clearing, removing, changingModel, editing, searching, locating, rendering, restoring, recovering, business, observing, following, documentWork, exporting, loadingSummary, handoffWork,
-    readingModelConfig, savingModelConfig, groupWork
+    readingModelConfig, savingModelConfig, groupWork, chatAction, modelTool
   Binding* = object
     server, username, token:string
   DocumentGrant* = object
     epoch*: uint64
     binding*: Binding
-    bot*, session*: string
+    bot*, session*, routing*: string
     call*: DocumentRequest
     preview*: DocumentPreview
   DocumentDesk* = object
+    folders*: JsonNode
+    folder*, folderName*: string
+    report*: seq[string]
+    attemptedUpload*: bool
     owner*: Binding
     bot*, session*: string
     area*: DocumentArea
@@ -175,6 +194,16 @@ type
     enabled*, initialized*, due*, failed*:bool
     seen*:seq[string]
     pending*:uint64
+  ModelTools* = object
+    data*, totals*: JsonNode
+    options*: seq[Choice]
+    picks*: seq[string]
+    kind*, question*, id*, rate*, priceIn*, priceOut*, capacity*, daily*, monthly*, currency*: string
+    temperature*, output*, reasoning*: string
+    preview*, streamUsage*, acceptsTemperature*, acceptsReasoning*, completionTokens*: bool
+    candidates*: seq[string]
+    fallbackTarget*: Choice
+    fallbackRouting*: string
   Model* = object
     sync*:ChatSnapshot
     documents*: DocumentDesk
@@ -194,8 +223,23 @@ type
     handoffTarget*: LookupTicket
     roles*, sessions*, catalogItems*: seq[Choice]
     newModel*: ModelPreference
+    showArchived*, showFavorites*: bool
+    switchChoice*: Choice
+    branchPart*, branchId*, branchAnswer*: string
+    forwarding*: seq[string]
+    forwardId*, forwardBot*, forwardSession*, forwardGroup*: string
+    forwardTitle*, forwardContent*, forwardConfirm*: string
+    forwardSessions*: seq[Choice]
     modelEditor*: ModelEditor
+    modelTools*: ModelTools
     groups*: GroupDesk
+    groupRows*: seq[GroupItem]
+    groupNotices*: seq[GroupItem]
+    groupNoticesReady*: bool
+    groupNoticeQueue*: seq[tuple[id:string,notify:int64,special:bool]]
+    groupNoticeActive*: string
+    groupNoticeAt*: MonoTime
+    groupComposers*: seq[GroupComposer]
     drafts*: seq[Draft]
     recents*: seq[Recent]
     hits*: seq[Hit]
@@ -303,6 +347,14 @@ proc choice*(j: JsonNode, bot = ""): Choice =
   if result.modelId.len > 0: require(validId(result.modelId))
   if bot != "":
     result.source = j.field("modelSource", optional=true)
+    result.routing = j.field("routingRevision",optional=true)
+    require(result.routing == "" or validId(result.routing))
+    result.pinned = j{"pinned"}.getBool()
+    result.favorite = j{"favorite"}.getBool()
+    result.archived = j{"archived"}.getBool()
+    result.aiTitle = j{"aiTitle"}.getBool()
+    result.manualTitle = j{"manualTitle"}.getBool()
+    result.temporary = j{"temporary"}.getBool()
     require(result.source in ["","default","selected"] and
       (result.source == "selected") == (result.modelId != ""))
   result.label = j.field(if bot == "": "name" else: "title")
@@ -400,6 +452,10 @@ proc matches*(b:Binding,server,user,token:string):bool =
 
 proc bound*(m:Model):bool = m.binding.matches(m.server,m.username,m.token)
 
+proc sessionChoice*(m: Model): Choice =
+  for item in m.sessions:
+    if item.id == m.scope.session: return item
+
 include document_protocol
 
 proc historyId(j: JsonNode, key: string): string =
@@ -456,6 +512,20 @@ proc parseMessage*(j: JsonNode, scope: Scope): Message =
   result.quoteCreated = j.field("quoteCreated",optional=true)
   result.material = j.field("materialName",optional=true)
   result.usesSource = if j.hasKey("usesSource"):j.flag("usesSource") else:false
+  result.bookmarked = j{"bookmarked"}.getBool()
+  result.forwarded = j{"forwarded"}.getBool()
+  result.routing = j.field("routingRevision",optional=true)
+  result.replyModel = j.field("replyModel",optional=true)
+  result.fallbackAllowed = j{"fallbackAllowed"}.getBool()
+  result.fallbackFrom = j.field("fallbackFrom",optional=true)
+  result.answerId = j.field("answerId",optional=true)
+  let answers = j{"answers"}
+  if answers != nil:
+    require(answers.kind == JArray and answers.len <= 32)
+    for answer in answers:
+      let id = answer.field("id")
+      require(validId(id))
+      result.answers.add (id, answer.field("model",optional=true))
   result.taskDelivery=j.field("taskDeliveryId",optional=true)
   require(result.taskDelivery=="" or validId(result.taskDelivery))
   require(result.quote.len <= 128 and result.quoteCreated.len <= 96 and
@@ -596,6 +666,9 @@ proc accepts*(m: Model, epoch: uint64): bool = m.epoch == epoch
 proc bindVerified*(m:var Model,token:string) =
   if m.binding.server!=m.server or m.binding.username!=m.username:
     m.recents.setLen(0)
+    m.groups=GroupDesk()
+    m.groupRows.setLen(0)
+    m.groupComposers.setLen(0)
   m.binding=Binding(server:m.server,username:m.username,token:token)
   m.token=token
 
@@ -617,7 +690,7 @@ proc reminderIntent*(m:Model):bool =
 
 proc navigationLocked*(m:Model):bool =
   m.phase in {signingIn,registering,restoring,signingOut,posting,editing,checking,stopping,exporting,
-    savingModelConfig} or (m.phase==groupWork and m.groups.call.action notin {groupDirectory,groupRead}) or
+    savingModelConfig, chatAction, modelTool} or (m.phase==groupWork and m.groups.call.action notin {groupDirectory,groupRead,groupStatus,groupAcknowledge}) or
     (m.phase == documentWork and m.documents.work.kind in {docUpload,docCopy,docDelete}) or
     m.checkFrom in {posting,editing,streaming}
 
@@ -668,6 +741,10 @@ proc rememberChat*(m:var Model) =
   if m.recents.len>=32:m.recents.delete(0)
   m.recents.add item
 
+proc shareable*(m: Message): bool =
+  not (m.usesSource or m.forwarded) and m.status != "running" and m.lookup.len == 0 and
+    m.documentId == "" and m.material == "" and m.quote == "" and m.reminder == "" and m.taskDelivery == ""
+
 proc selectChat*(m: var Model, bot, session: string) =
   if m.navigationLocked:return
   inc m.epoch
@@ -677,12 +754,19 @@ proc selectChat*(m: var Model, bot, session: string) =
   inc m.revision
   m.desk = Desk()
   m.modelEditor = ModelEditor()
+  m.modelTools = ModelTools()
   m.documents = DocumentDesk()
   m.documentPost = DocumentPost()
   m.documentReceiptHold = false
   m.exportPath = ""
   m.exportChooser = 0
   m.earlySummary = ""
+  m.forwarding = @[]
+  m.forwardConfirm = ""
+  m.forwardContent = ""
+  m.forwardSessions = @[]
+  m.branchId = ""
+  m.switchChoice = Choice()
   m.autoLookup = false
   m.lookupPost = false
   m.handoffTarget = LookupTicket()

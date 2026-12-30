@@ -182,7 +182,7 @@ func (s *chatStore) startAutoMemoryLocked(plan *replyPlan, m Message) {
 	if full, err := s.memoryAtCapacity(m.BotID); err != nil || full {
 		return
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), autoMemoryTimeout)
+	ctx, cancel := context.WithTimeout(model.WithCall(context.Background(), model.CallScope{Owner: s.meterOwner, Role: m.BotID, Session: m.SessionID, Kind: "memory"}), autoMemoryTimeout)
 	work := &autoMemoryWork{plan.key, m.ID, plan.active.runID, cancel}
 	s.autoWork = work
 	s.workersDone.Add(1)
@@ -239,7 +239,8 @@ func (s *chatStore) extractAutoMemory(ctx context.Context, work *autoMemoryWork,
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
-			_, _, code := createMemoryWithSource(tx, bot, automaticMemoryID(work.id), text, "automatic")
+			_, _, code := createMemoryEntry(tx, BotMemory{BotID: bot, ID: automaticMemoryID(work.id), Text: text, Source: "automatic",
+				SourceSession: session, SourceMessage: current.ID, SourceCreated: current.CreatedAt})
 			if code != "" {
 				return errors.New(code)
 			}

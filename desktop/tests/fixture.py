@@ -129,6 +129,10 @@ class Api(BaseHTTPRequestHandler):
             return self.reply(None, 204)
         if user == "expired" or user in revoked:
             return self.reply({}, 401)
+        if self.command == "GET" and path == "/api/groups":
+            return self.reply(dict(groups=[], invitations=[]))
+        if self.command == "GET" and path == "/api/tasks":
+            return self.reply(dict(tasks=[]))
         if path == "/api/bots/models":
             return self.reply(dict(models=[
                 dict(id="",name="默认模型",vision=False,destinationId="local"),
@@ -139,7 +143,7 @@ class Api(BaseHTTPRequestHandler):
             return self.reply(dict(data, revision=1), 201)
         if path == "/api/bots":
             return self.reply(dict(bots=[dict(id="abu", name="阿布"), dict(id="star", name="星河")]))
-        bot = data["botId"]
+        bot = data.get("botId", "abu") if path == "/api/chat/search" else data["botId"]
         sid = data.get("sessionId", "default")
         items = sessions.setdefault((user, bot), [
             dict(id="default", botId=bot, title="默认对话", createdAt=now, updatedAt=now)])
@@ -165,7 +169,11 @@ class Api(BaseHTTPRequestHandler):
                 return self.reply(dict(id=sid, botId=bot, deleted=True, deletedMessages=len(old)))
             assert self.command == "PUT"
             if path.endswith("/model"):
-                if target.get("modelSource") or pages.get((user, bot, sid)):
+                if data.get("confirm"):
+                    if data.get("routingRevision") != target.get("routingRevision", ""):
+                        return self.reply(dict(error="session_model_changed"), 409)
+                    target["routingRevision"] = "fixture-route-1"
+                elif target.get("modelSource") or pages.get((user, bot, sid)):
                     return self.reply({},409)
                 target.update(modelSource=data["modelSource"], modelId=data["modelId"])
             else:
@@ -174,10 +182,11 @@ class Api(BaseHTTPRequestHandler):
         if path == "/api/chat/search":
             assert self.command == "POST" and not route.query and "query" in data
             candidates = [row for (owner, role, session), page in pages.items()
-                          if owner == user and role == bot and ("sessionId" not in data or session == sid)
+                          if owner == user and (data.get("allRoles") or role == bot) and ("sessionId" not in data or session == sid)
                           for row in reversed(page)]
             matches = [dict(messageId=r["id"], sessionId=r["sessionId"], createdAt=r["createdAt"],
-                            match="content", excerpt=r["content"][:120])
+                            match="content", excerpt=r["content"][:120],
+                            **({"botId":r["botId"]} if data.get("allRoles") else {}))
                        for r in candidates if data["query"].casefold() in r["content"].casefold()
                        and not r.get("materialName")]
             start = int(data.get("cursor", "0"))

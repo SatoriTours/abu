@@ -22,7 +22,7 @@ type lookupStep struct {
 // Keep the same boundary for new questions and historical hits. Forget
 // requests and bare prompts are private too, but never create a saved memory.
 func (m Message) lookupTextAllowed() bool {
-	if m.Document != nil || m.MaterialName != "" || m.QuoteID != "" || m.ReminderPlanID != "" || m.TaskDeliveryID != "" {
+	if m.Forwarded || m.Document != nil || m.MaterialName != "" || m.QuoteID != "" || m.ReminderPlanID != "" || m.TaskDeliveryID != "" {
 		return false
 	}
 	if _, command := rememberCommand(m.Content); command {

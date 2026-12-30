@@ -98,6 +98,9 @@ proc sharedModelsView(m: Model, store: Store): seq[Node] =
     result.add tool("从草稿移除","confirm-remove",action(store,model.removeSharedItem(index)),not canEdit)
     result.add tool("保留模型","keep-item",action(store,(model.modelEditor.removing=0)),busy)
     return
+  result.add probeControls(m,store)
+  if m.modelTools.preview or m.modelTools.candidates.len > 0:
+    return
   result.add row(@[titleText((if providerName == "":"新提供商" else:providerName.short(15)),"provider-title",true),
     tool("切换提供商…","switch-provider",action(store,(model.modelEditor.pickingProvider=true)),not canEdit)],
     key="provider-menu",styles=line)

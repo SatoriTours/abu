@@ -669,7 +669,12 @@ func (s *TaskAPI) run() {
 		if provider := model.Snapshot(s.provider); provider != nil {
 			text := s.runNext(provider)
 			delivered := s.deliverPending()
-			generated := (s.plans == nil || s.plans.foreground.Load() && s.plans.active()) && s.generated.runNext(s.workerCtx, model.Snapshot(s.provider), s.timeout, s.draftTimeout)
+			var owner string
+			if s.plans != nil {
+				owner = s.plans.meterOwner
+			}
+			parent := model.WithCall(s.workerCtx, model.CallScope{Owner: owner, Kind: "generated"})
+			generated := (s.plans == nil || s.plans.foreground.Load() && s.plans.active()) && s.generated.runNext(parent, model.Snapshot(s.provider), s.timeout, s.draftTimeout)
 			if text || delivered || generated {
 				continue
 			}
@@ -705,7 +710,12 @@ func (s *TaskAPI) runNext(provider model.Completer) bool {
 		s.mu.Unlock()
 		return false
 	}
-	ctx, cancel := context.WithTimeout(s.workerCtx, s.timeout)
+	var owner string
+	if s.plans != nil {
+		owner = s.plans.meterOwner
+	}
+	parent := model.WithCall(s.workerCtx, model.CallScope{Owner: owner, Role: row.BotID, Session: row.SessionID, Kind: "task"})
+	ctx, cancel := context.WithTimeout(parent, s.timeout)
 	f := &taskFlight{seq: seq, bot: row.BotID, id: row.ID, cancel: cancel}
 	s.flight = f
 	s.mu.Unlock()

@@ -203,6 +203,9 @@ internal fun AbuApp(
     }
     var groupsOpen by remember(sessionEpoch, groupsClient) { mutableStateOf(false) }
     var groupSeed by remember(sessionEpoch, groupsClient) { mutableStateOf<Bot?>(null) }
+    var initialGroup by remember(sessionEpoch, groupsClient) { mutableStateOf("") }
+    var groupNoticeNavigation by remember { mutableIntStateOf(0) }
+    var groupRows by remember(sessionEpoch, groupsClient) { mutableStateOf(emptyList<local.abu.data.GroupItem>()) }
 
     val tasks = remember(http) {
         val client = TaskClient(http, baseUrl)
@@ -400,6 +403,23 @@ internal fun AbuApp(
             ) null else local.abu.ui.model.legacyAccountKeyOf(url, username, mode),
         )
 
+    val durableGroupDrafts = remember(context) { local.abu.ui.model.SharedPrefsDraftStorage(context, durable = true) }
+    fun groupDrafts(url: String, user: String): DraftStorage =
+        AccountScopedDraftStorage(durableGroupDrafts, accountKeyOf(url, user, AuthMode.ACCOUNT))
+
+    val groupComposer = remember(groupsClient, connection.persisted) {
+        val storage = if (connection.persisted) groupDrafts(activeServerUrl, connection.username)
+            else InMemoryDraftStorage()
+        local.abu.ui.model.GroupComposerStore(storage, if (groupsClient != null && connection.persisted)
+            PendingSendStore(context.noBackupFilesDir.resolve(local.abu.ui.model.GROUP_PENDING),
+                activeServerUrl, connection.username, activeToken) else null)
+    }
+
+    fun clearGroupChat(url: String, user: String, token: String) {
+        runCatching { groupDrafts(url, user).removeBot(local.abu.ui.model.GROUP_DRAFTS) }
+        PendingSendStore(context.noBackupFilesDir.resolve(local.abu.ui.model.GROUP_PENDING), url, user, token).clearAll()
+    }
+
     fun newChatSession(url: String, token: String, adoptLegacyDrafts: Boolean): ChatSession {
         val username = if (connection.authMode == AuthMode.ACCOUNT) connection.username else ""
         val store = if (token.isBlank()) null else PendingSendStore(
@@ -435,6 +455,26 @@ internal fun AbuApp(
     }
 
     var selectedChat by remember { mutableStateOf<String?>(null) }
+    val watchGroupRows = !groupsOpen && navState.currentTab == NavTab.CHAT &&
+        navState.sidePage == null && selectedChat == null && lifecycle == Lifecycle.State.RESUMED
+    LaunchedEffect(groupsClient, watchGroupRows) {
+        val client = groupsClient ?: return@LaunchedEffect
+        if (!watchGroupRows) return@LaunchedEffect
+        val token = activeToken
+        while (true) {
+            try {
+                groupRows = client.directory(token).groups
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                groupRows = emptyList()
+                val status = (e as? local.abu.data.GroupRequestException)?.status
+                if (status == 401) handleUnauthorized(token)
+                if (status in setOf(401, 404, 405)) break
+            }
+            kotlinx.coroutines.delay(3_000)
+        }
+    }
     var chatRefreshTick by remember { mutableIntStateOf(0) }
     var discardBotEditor by remember { mutableStateOf(false) }
     var materialPreview by remember { mutableStateOf<MaterialPreviewUiState?>(null) }
@@ -543,6 +583,7 @@ internal fun AbuApp(
     fun purgeAccountLocalResiduals(previousUrl: String, previousUsername: String, previousToken: String) {
         purgeDiskMiniAppCaches(previousUrl, previousToken)
         purgeAccountPendingStores(context.noBackupFilesDir, previousUrl, previousUsername, previousToken)
+        clearGroupChat(previousUrl, previousUsername, previousToken)
         notifications.clearIdentity(previousUrl, previousUsername)
     }
 
@@ -550,6 +591,7 @@ internal fun AbuApp(
     val latestClearSession by rememberUpdatedState(::clearActiveSessionState)
     val latestPurgeAccountData by rememberUpdatedState(::purgeAccountLocalResiduals)
 
+    val latestClearGroupChat by rememberUpdatedState(::clearGroupChat)
     val auth = remember(connection, authClient, health) {
         AuthController(
             connection = connection,
@@ -557,6 +599,7 @@ internal fun AbuApp(
             checkHealth = { targetUrl -> health.check(overrideBaseUrl = targetUrl) },
             onActivateSession = { url, tok, clearDrafts -> latestActivateSession(url, tok, clearDrafts) },
             onClearSession = { prevUrl, prevTok -> latestClearSession(prevUrl, prevTok) },
+            onClearGroupChat = { url, user, tok -> latestClearGroupChat(url, user, tok) },
             onPurgeAccountLocalData = { url, user, tok -> latestPurgeAccountData(url, user, tok) },
             savedConnections = savedConnections,
         )
@@ -616,14 +659,33 @@ internal fun AbuApp(
                 if (auth.canManageFamilyAccount &&
                     notificationOwnerKey(auth.serverUrl, auth.username) == route.ownerKey
                 ) {
-                    navState.openTasks(route.botId)
-                    route.botId?.let { botId ->
-                        tasks.selectBot(botId)
-                        schedules.selectBot(botId)
-                    }
-                    sessionScope.launch { tasks.refresh() }
-                    if (schedules.selectedBotId != null) {
-                        sessionScope.launch { schedules.refresh() }
+                    val group = route.groupId
+                    if (group != null) {
+                        val client = groupsClient
+                        val token = activeToken
+                        val authorized = if (client == null) false else try {
+                            client.directory(token).groups.any { it.id == group }
+                        } catch (e: kotlinx.coroutines.CancellationException) { throw e
+                        } catch (_: Exception) { false }
+                        if (authorized && token == activeToken &&
+                            notificationOwnerKey(auth.serverUrl, auth.username) == route.ownerKey) {
+                            navState.resetToHome()
+                            selectedChat = null
+                            groupSeed = null
+                            initialGroup = group
+                            groupNoticeNavigation++
+                            groupsOpen = true
+                        }
+                    } else {
+                        navState.openTasks(route.botId)
+                        route.botId?.let { botId ->
+                            tasks.selectBot(botId)
+                            schedules.selectBot(botId)
+                        }
+                        sessionScope.launch { tasks.refresh() }
+                        if (schedules.selectedBotId != null) {
+                            sessionScope.launch { schedules.refresh() }
+                        }
                     }
                 }
                 onConsumeNotificationRoute()
@@ -999,8 +1061,10 @@ internal fun AbuApp(
             sessionId = current.targetSessionId.ifBlank { DEFAULT_SESSION_ID },
             modelId = frozen.modelId,
             destinationId = frozen.destinationId,
+            routingRevision = frozen.routingRevision,
         )
-        if (slot.destinationId.isBlank() || slot.destinationId != frozen.destinationId || slot.modelId != frozen.modelId) {
+        if (slot.destinationId.isBlank() || slot.destinationId != frozen.destinationId ||
+            slot.modelId != frozen.modelId || slot.routingRevision != frozen.routingRevision) {
             materialPreview = current.copy(
                 pendingSendSlot = null,
                 sendError = routeBlockUserMessage(RouteBlockReason.ROUTE_CHANGED, frozen, targetBotName),
@@ -1027,6 +1091,7 @@ internal fun AbuApp(
                     expectedModelId = slot.modelId,
                     expectedDestinationId = slot.destinationId,
                     material = chatMaterial,
+                    expectedRoutingRevision = slot.routingRevision,
                 )
                 if (!previewCoordinator.isCurrent(targetGeneration)) return@launch
                 val receipt = when (sent) {
@@ -1077,6 +1142,7 @@ internal fun AbuApp(
                                 botId = slot.botId,
                                 runId = runId,
                                 sessionId = slot.sessionId,
+                                routingRevision = receipt.routingRevision,
                             ) { delta ->
                                 targetState.appendDelta(receipt.id, delta, runId)
                             }
@@ -1247,9 +1313,18 @@ internal fun AbuApp(
             Box(Modifier.weight(1f)) {
                 val sidePage = navState.sidePage
                 if (groupsOpen && groupsClient != null) {
-                    local.abu.ui.components.GroupsScreen(groupsClient, activeToken, connection.username,
-                        bots.bots, groupSeed, lifecycle == Lifecycle.State.RESUMED, handleUnauthorized,
-                        onClose = { groupsOpen = false; groupSeed = null })
+                    key(groupsClient, initialGroup, groupNoticeNavigation) {
+                        local.abu.ui.components.GroupsScreen(groupsClient, activeToken, connection.username,
+                            bots.bots, groupSeed, initialGroup, groupComposer,
+                            lifecycle == Lifecycle.State.RESUMED, handleUnauthorized,
+                            onNoticeCleared = { group ->
+                                runCatching {
+                                    AndroidTaskNotificationDispatcher(context)
+                                        .cancelGroupNotification(notificationOwnerKey(activeServerUrl, connection.username), group)
+                                }
+                            },
+                            onClose = { groupRows = emptyList(); groupsOpen = false; groupSeed = null; initialGroup = "" })
+                    }
                 } else if (sidePage == SidePage.BROWSER) {
                     val browserContext = navState.sidePageContext.orEmpty()
                     val browserBot = browserContext.substringBefore("|").takeIf { it.isNotBlank() }
@@ -1498,6 +1573,9 @@ internal fun AbuApp(
                                     ChatDetailScreen(
                                         client = chat,
                                         scheduleClient = scheduleClient,
+                                        loadForwardGroups = groupsClient?.let { groupClient ->
+                                            { groupClient.directory(chatToken).groups }
+                                        },
                                         token = chatToken,
                                         session = conversations,
                                         state = activeChatState,
@@ -1586,8 +1664,10 @@ internal fun AbuApp(
                                 conversations,
                                 onRefresh = { sessionScope.launch { bots.refresh() } },
                                 onChat = { id -> selectedChat = id; navState.openChatDetail() },
-                                onGroups = groupsClient?.let { { groupSeed = null; groupsOpen = true } },
-                                onInviteGroup = groupsClient?.let { { bot -> groupSeed = bot; groupsOpen = true } },
+                                groups = groupRows,
+                                onGroup = { id -> groupSeed = null; initialGroup = id; groupsOpen = true },
+                                onGroups = groupsClient?.let { { groupSeed = null; initialGroup = ""; groupsOpen = true } },
+                                onInviteGroup = groupsClient?.let { { bot -> groupSeed = bot; initialGroup = ""; groupsOpen = true } },
                             )
                         }
                     }

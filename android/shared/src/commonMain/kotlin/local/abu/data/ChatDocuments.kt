@@ -3,6 +3,8 @@ package local.abu.data
 import io.ktor.http.HttpMethod
 import kotlinx.serialization.json.*
 
+private fun JsonObject.optionalString(key: String) = this[key]?.jsonPrimitive?.contentOrNull
+
 const val MAX_DOCUMENT_UPLOAD_BYTES = 4 * 1024 * 1024
 
 sealed interface DocumentScope {
@@ -26,12 +28,12 @@ enum class DocumentMode(internal val wire: String) { Ask("ask"), Summarize("summ
 
 data class DocumentInfo(
     val id: String, val name: String, val format: String, val scope: DocumentArea,
-    val createdAt: String, val segmentCount: Int, val textBytes: Int,
+    val createdAt: String, val segmentCount: Int, val textBytes: Int, val folderId: String = "",
 )
 
-data class DocumentSegment(val segment: Int, val page: Int?, val text: String)
+data class DocumentSegment(val segment: Int, val page: Int?, val text: String, val ocr: Boolean = false)
 data class DocumentPage(val document: DocumentInfo, val segments: List<DocumentSegment>, val nextOffset: Int?)
-data class DocumentSource(val documentId: String, val name: String, val scope: DocumentArea, val segment: Int, val page: Int?)
+data class DocumentSource(val documentId: String, val name: String, val scope: DocumentArea, val segment: Int, val page: Int?, val ocr: Boolean = false)
 data class DocumentHit(val source: DocumentSource, val excerpt: String)
 data class DocumentSearch(val hits: List<DocumentHit>, val more: Boolean)
 
@@ -92,15 +94,16 @@ private fun JsonObject.document(expected: DocumentArea? = null): DocumentInfo = 
     string("createdAt").also { require(it.length in 1..64) },
     number("segmentCount").also { require(it in 1..MAX_SEGMENTS) },
     number("textBytes").also { require(it in 1..MAX_DOCUMENT_TEXT_BYTES) },
+    optionalString("folderId").orEmpty(),
 )
 
 private fun JsonObject.segments() = getValue("segments").jsonArray.also { require(it.size <= MAX_SEGMENTS) }.map {
     val row = it.jsonObject
-    DocumentSegment(row.position(), row.page(), row.string("text").also { text -> require(botCodePoints(text) in 1..1000) })
+    DocumentSegment(row.position(), row.page(), row.string("text").also { text -> require(botCodePoints(text) in 1..1000) }, "ocr" in row && row.flag("ocr"))
 }
 
 private fun JsonObject.source() = DocumentSource(
-    documentId(string("documentId")), string("name").safeDocumentName(), area(), position(), page(),
+    documentId(string("documentId")), string("name").safeDocumentName(), area(), position(), page(), "ocr" in this && flag("ocr"),
 )
 
 internal fun JsonObject.documentSources(): List<DocumentSource> =
@@ -133,12 +136,14 @@ private fun JsonObject.documentIds() = getValue("documentIds").jsonArray.also {
 }.also { require(it.distinct() == it) }
 
 suspend fun ChatClient.importDocument(
-    token: String, scope: DocumentScope, name: String, uploadId: String, bytes: ByteArray,
+    token: String, scope: DocumentScope, name: String, uploadId: String, bytes: ByteArray, folderId: String = "", ocr: String = "",
 ): DocumentInfo {
     if (bytes.size > MAX_DOCUMENT_UPLOAD_BYTES) throw ChatException("文件超过 4 MiB 上限", "document_limit")
     if (bytes.isEmpty()) throw ChatException("文件没有可读正文", "empty_document")
     return request(token, HttpMethod.Post, "documents", query = scope.query() +
-        listOf("name" to name.safeDocumentName(), "uploadId" to uploadKey(uploadId)), acceptCreated = true, rawBody = bytes) {
+        listOf("name" to name.safeDocumentName(), "uploadId" to uploadKey(uploadId)) +
+        folderId.takeIf(String::isNotEmpty)?.let { listOf("folder" to uploadKey(it)) }.orEmpty() +
+        ocr.takeIf(String::isNotEmpty)?.let { listOf("ocr" to it) }.orEmpty(), acceptCreated = true, rawBody = bytes) {
         it.document(scope.area).also { doc -> require(doc.name == name) }
     }
 }
@@ -168,12 +173,14 @@ suspend fun ChatClient.readDocument(
 }
 
 suspend fun ChatClient.searchDocuments(
-    token: String, scope: DocumentScope, query: String, id: String? = null,
+    token: String, scope: DocumentScope, query: String, id: String? = null, byQuestion: Boolean = false, folderId: String = "",
 ): DocumentSearch {
     require(query.isNotBlank() && botCodePoints(query) in 1..120 &&
         query.none { it.isISOControl() && it !in "\r\n\t" })
     val filter = id?.let { listOf("documentId" to documentId(it)) }.orEmpty()
-    return request(token, HttpMethod.Get, "documents/search", query = scope.query() + ("q" to query) + filter,
+    return request(token, HttpMethod.Get, "documents/search", query = scope.query() + ("q" to query) + filter +
+        (if (byQuestion) listOf("mode" to "question") else emptyList()) +
+        folderId.takeIf(String::isNotEmpty)?.let { listOf("folder" to uploadKey(it)) }.orEmpty(),
         limit = 256L * 1024) {
         val hits = it.getValue("hits").jsonArray.also { rows -> require(rows.size <= 30) }.map { row ->
             val hit = row.jsonObject
@@ -290,7 +297,7 @@ private fun validateMaterialBudget(documents: List<DocumentPreviewGroup>) {
 }
 
 internal val documentErrors = setOf(
-    "invalid_document", "empty_document", "pdf_encrypted", "pdf_no_text", "pdf_extraction_timeout", "unsafe_document", "unsupported_document_format", "pdf_extraction_unavailable",
+    "invalid_document", "empty_document", "pdf_encrypted", "pdf_no_text", "pdf_ocr_unavailable", "pdf_ocr_failed", "pdf_ocr_limit", "pdf_ocr_no_text", "document_folder_in_use", "pdf_extraction_timeout", "unsafe_document", "unsupported_document_format", "pdf_extraction_unavailable",
     "invalid_document_name", "invalid_document_upload_id", "invalid_document_query", "invalid_document_scope",
     "invalid_document_id", "invalid_document_page", "invalid_document_copy", "invalid_document_search", "invalid_document_preview",
     "document_limit", "document_quota", "document_busy", "document_no_match", "document_summary_limit",
@@ -304,7 +311,12 @@ internal fun documentErrorMessage(code: String): String? = when (code) {
     "invalid_document_name" -> "文件名不合法，请重命名后重新选择"
     "unsupported_document_format" -> "只支持 TXT、Markdown、CSV、DOCX 和 PDF"
     "pdf_encrypted" -> "PDF 已加密，无法提取正文。"
-    "pdf_no_text" -> "PDF 没有可提取正文，例如只有扫描图像。"
+    "pdf_no_text" -> "PDF 有无法提取文字的页。可重选文件并明确开启本地 OCR。"
+    "pdf_ocr_unavailable" -> "服务器没有可用的 Tesseract 或当前语言包，请安装后按原回执重试。"
+    "pdf_ocr_no_text" -> "至少一页没有识别到文字，整份文件未入库，请检查扫描质量或语言。"
+    "pdf_ocr_limit" -> "OCR 最多处理 12 个扫描页，请拆分文件再导入。"
+    "pdf_ocr_failed" -> "本地 OCR 失败，整份文件未入库。"
+    "document_folder_in_use" -> "请先移出文件夹内的文档。"
     "pdf_extraction_timeout" -> "服务器未能完整提取 PDF 正文，请拆分后重试。"
     "document_limit" -> "文件或解析正文超过文档上限，未导入；请拆分后再试"
     "invalid_document" -> "文件损坏、格式不符或不是有效的 UTF-8 文本"
@@ -322,3 +334,25 @@ internal fun documentErrorMessage(code: String): String? = when (code) {
     in documentErrors -> "文档参数无效，请重新选择或预览"
     else -> null
 }
+
+data class DocumentFolder(val id: String, val name: String, val revision: Long)
+suspend fun ChatClient.documentFolders(token: String): List<DocumentFolder> =
+    request(token, HttpMethod.Get, "documents/folders") { result ->
+        result.getValue("folders").jsonArray.map { element ->
+            val row = element.jsonObject
+            DocumentFolder(uploadKey(row.string("id")), row.string("name"), row.getValue("revision").jsonPrimitive.long)
+        }
+    }
+
+suspend fun ChatClient.writeDocumentFolder(token: String, folder: DocumentFolder, delete: Boolean = false) {
+    val method = if (delete) HttpMethod.Delete else if (folder.revision == 0L) HttpMethod.Post else HttpMethod.Put
+    val path = "documents/folders" + if (method == HttpMethod.Post) "" else "/" + uploadKey(folder.id)
+    request(token, method, path, buildJsonObject {
+        put("id",folder.id); put("name",folder.name); put("revision",folder.revision)
+    }, acceptCreated = true) { Unit }
+}
+
+suspend fun ChatClient.moveLibraryDocument(token: String, doc: DocumentInfo, folder: String): DocumentInfo =
+    request(token, HttpMethod.Put, "documents/folder-moves/${documentId(doc.id)}", buildJsonObject {
+        put("folderId", folder); put("previous", doc.folderId)
+    }) { it.document(DocumentArea.Library) }

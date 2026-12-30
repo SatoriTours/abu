@@ -44,7 +44,7 @@ func planChatContext(history []Message) chatContextPlan {
 	total := 0
 	for i := len(history) - 2; i >= 0; i-- {
 		m := history[i]
-		if m.Document != nil {
+		if m.Document != nil || m.Forwarded {
 			boundary = i
 			continue
 		}
