@@ -49,7 +49,7 @@ def exercise(app, win, probe):
         xd("mousemove", "--window", win, 3, 3)
         shot(win, name)
 
-    assert visible("label", "默认会话")
+    assert visible("label", "默认对话")
     assert visible("label", "发送")
     editor(False)
     check_screen("wide-light-chat")
@@ -65,7 +65,7 @@ def exercise(app, win, probe):
     check_screen("wide-light-focus")
     tap("深色外观")
     resize(win, 420, 740)
-    assert visible("label", "默认会话")
+    assert visible("label", "默认对话")
     assert not visible("label", "发送")  # Narrow's native icon still has a name.
     for caption in ["材料","文档","发送"]:
         x, y = probe.find(app, "button", caption)

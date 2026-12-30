@@ -1,42 +1,4 @@
 # Included by client; only this UI-thread state machine can enqueue a document job.
-proc documentFeedback(status:int,code:string,op:DocumentOp):string =
-  case code
-  of "document_not_found": "文档已删除或不可用"
-  of "bot_not_found","session_not_found": "原角色或会话已不可用，请回到聊天刷新"
-  of "pdf_encrypted": "PDF 已加密。请选用未加密的 PDF"
-  of "pdf_ocr_unavailable": "服务器缺少 Tesseract 或所选语言包，可修复后按原回执重试"
-  of "pdf_ocr_no_text": "至少一页无法识别文字，整份文件未入库，请检查扫描和语言"
-  of "pdf_ocr_limit": "超过 12 个扫描页，请拆分 PDF"
-  of "pdf_ocr_failed": "本地 OCR 失败，整份文件未入库"
-  of "pdf_no_text": "PDF 没有可提取的文字。扫描件可先做文字识别，或在「材料」中选发单页"
-  of "pdf_extraction_timeout": "整本 PDF 提取超时。可稍后手动重试，或拆分文档后重新导入"
-  of "pdf_extraction_unavailable": "整本 PDF 提取不可用（501）；请用原有「材料」入口预览并选发单页"
-  of "document_limit": "超出文档限制（文件 4 MiB、解析文本 256 KiB、最多 512 段）"
-  of "invalid_document_name": "文件名无效，请改用不含路径或控制字符的名称"
-  of "unsupported_document_format": "文档仅支持 TXT、Markdown、CSV、DOCX 和可完整提取文字的 PDF"
-  of "local_document_unreadable": "无法读取本地普通文件，文件可能已改变或不可用"
-  of "invalid_document","empty_document","unsafe_document": "没有可安全读取的正文：文件为空、损坏或格式无效"
-  of "document_quota": "文档或导入回执额度已满（账号 32 份、会话 8 份、持久回执 4096）"
-  of "document_busy": "服务器正忙，可以稍后手动重试"
-  of "document_upload_conflict": "原操作键与文件、范围不符，或原文档已删除。不会重建原文档"
-  of "document_in_use": "文档正在生成回复；请等回复结束，或回到聊天停止后再删除"
-  of "document_no_match": "没有实质命中，未调用模型。请用原文中更明确的关键词"
-  of "document_summary_limit": "全文超出总结或比较上限，未截断、未调用模型"
-  of "document_scope_changed","document_selection_changed","material_model_changed",
-      "session_model_unavailable","document_repreview_required":
-    "文档、会话或模型目标已变化或不可用，请刷新后重新预览确认"
-  of "reply_in_progress": "该会话已有回复在进行，请先核对历史"
-  else:
-    case status
-    of 404,405: (if op == docList: "此服务器未提供文档接口；原有材料和 PDF 单页不受影响"
-                 else: "文档接口或原位置不可用，请刷新核对")
-    of 501: "此服务器不支持这项文档操作（501），不会改用旧附件"
-    of 413: "超出文档大小限制"
-    of 415: "服务器不支持此文档格式"
-    of 429: "服务器正忙，可以稍后手动重试"
-    of 409: "文档或目标发生冲突，请刷新核对"
-    else: "无法核实文档操作，请检查连接或刷新"
-
 proc newDocumentDesk(m:Model,area=temporaryDocs,source=DocumentSource()):DocumentDesk =
   DocumentDesk(owner:m.binding,bot:m.scope.bot,session:m.scope.session,area:area,source:source)
 
@@ -337,7 +299,7 @@ proc documentResult(m:var Model,u:Update) =
       m.documents.hits = @[]
       m.documents.searched = false
     if call.kind == docUpload or call.kind == docCopy:
-      if u.status in [0,408,429,500,502,503,504]:
+      if u.status.documentWriteRetryable:
         m.note.add "；如重试将沿用同一操作键，不会重复建立文档"
       else:
         m.documents.write = DocumentRequest()

@@ -43,26 +43,48 @@ try:
   doAssert m.documents.area == temporaryDocs and m.documents.list.len == 0
 
   pick(pdf)
-  doAssert m.documents.write.kind==docUpload and m.documents.write.raw.startsWith("%PDF")
+  doAssert m.documents.write.kind==docUpload and m.documents.write.batch.len==1
+  doAssert m.documents.write.batch[0].raw.startsWith("%PDF")
   m.confirmDocumentWrite(m.epoch)
   settle()
-  doAssert "501" in m.note and m.documents.view == documentList
+  doAssert m.documents.view==documentList and m.documents.report.len==1
+  doAssert "page.pdf" in m.documents.report[0] and "501" in m.documents.report[0]
   for (name,feedback) in [("locked.pdf","PDF 已加密"),("scan.pdf","没有可提取的文字"),
       ("timeout.pdf","整本 PDF 提取超时")]:
     pick(pdf.parentDir / name)
     m.confirmDocumentWrite(m.epoch)
     settle()
-    doAssert feedback in m.note and m.documents.view==documentList,m.note
+    doAssert m.documents.view==documentList and m.documents.report.len==1,m.note
+    doAssert m.documents.report[0].startsWith(name) and feedback in m.documents.report[0],$m.documents.report
+  pick(pdf.parentDir / "ocr.pdf")
+  let ocrBatch = m.documents.write.batch
+  m.documents.write.ocr = "eng"
+  m.confirmDocumentWrite(m.epoch)
+  settle()
+  doAssert m.documents.view == documentWrite and m.documents.write.batch == ocrBatch
+  doAssert m.documents.report.len==1 and "缺少 Tesseract" in m.documents.report[0],$m.documents.report
+
+  m.confirmDocumentWrite(m.epoch)
+  settle()
+  doAssert m.documents.view == documentWrite and m.documents.write.batch == ocrBatch
+  doAssert m.documents.report.len==2 and "缺少 Tesseract" in m.documents.report[1],$m.documents.report
+  m.documentListView()
+  settle()
   pick(tooLarge)
   doAssert "超出" in m.note and m.documents.view == documentList
   pick(sample)
-  doAssert m.documents.write.raw == "PK\x03\x04\0synthetic bytes"
-  let key = m.documents.write.key
+  doAssert m.documents.write.batch.len==1
+  let upload = m.documents.write.batch[0]
+  doAssert upload.raw == "PK\x03\x04\0synthetic bytes" and upload.key!=""
+  pick(pdf.parentDir / "locked.pdf")
+  doAssert m.documents.write.batch.len==2
   m.sendMessage(true)
   doAssert m.phase == idle
   m.confirmDocumentWrite(m.epoch)
   settle()
-  doAssert m.documents.view == documentWrite and m.documents.write.key == key
+  doAssert m.documents.view == documentWrite and m.documents.write.batch == @[upload]
+  doAssert m.documents.report.len==2 and "服务器正忙" in m.documents.report[0] and
+    "PDF 已加密" in m.documents.report[1],$m.documents.report
   m.confirmDocumentWrite(m.epoch)
   settle()
   doAssert m.documents.list.len == 1 and m.documents.list[0].name == "资料 & copy.docx"

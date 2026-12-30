@@ -307,7 +307,8 @@ proc exchange(client: NativeClient, job: Job, path, token: string,
           "document_quota","document_busy","document_no_match","document_summary_limit",
           "invalid_document_name","invalid_document","empty_document","unsafe_document",
           "document_limit","unsupported_document_format","pdf_extraction_unavailable",
-          "pdf_encrypted","pdf_no_text","pdf_extraction_timeout",
+          "pdf_encrypted","pdf_no_text","pdf_extraction_timeout","pdf_ocr_unavailable",
+          "pdf_ocr_no_text","pdf_ocr_limit","pdf_ocr_failed",
           "invalid_document_query","invalid_document_scope","invalid_document_selection",
           "invalid_document_preview","document_source_conflict","reply_in_progress"]:
         error.code = reason
@@ -494,17 +495,9 @@ proc execute(client: NativeClient, job: Job, exportFile:ExportOutput=nil): Futur
             result.document.report.add file.name & " · 已导入"
           except Unauthorized: raise
           except ServiceError as e:
-            let reason = case e.code
-              of "invalid_document","empty_document": "文档无法解析或没有正文，请核对文件后重选"
-              of "pdf_no_text": "PDF 有扫描或空白页，可重新选择本地 OCR"
-              of "pdf_ocr_unavailable": "服务器缺少本地 OCR 引擎或所选语言包"
-              of "pdf_ocr_failed","pdf_ocr_no_text": "OCR 未完整识别，请检查语言和扫描质量"
-              of "pdf_ocr_limit","pdf_extraction_timeout": "识别页数或时长超限，可拆分后导入"
-              of "document_quota": "文档容量已满"
-              of "document_upload_conflict": "原回执或文件范围已变化，请刷新清单"
-              else: "请求未确认（" & $e.status & "）"
-            result.document.report.add file.name & " · " & reason
-            result.document.failed.add file
+            result.document.report.add file.name & " · " & documentFeedback(e.status,e.code,docUpload)
+            if e.status.documentWriteRetryable or e.code=="pdf_ocr_unavailable":
+              result.document.failed.add file
           except CatchableError:
             result.document.report.add file.name & " · 结果未知，可按原回执重试"
             result.document.failed.add file

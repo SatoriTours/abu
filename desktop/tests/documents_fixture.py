@@ -25,8 +25,9 @@ parts.append({"segment": 21, "text": "兰花是蓝色的。"})
 selection = dict(id=DOC, mode="ask", modelId="", destinationId="local",
                  selectionId=base64.urlsafe_b64encode(b"\0\x15"+bytes(32)).decode().rstrip("="))
 origin = None
+ocr_uploads = []
 uploads, copied, removed, posted, generated, late, errors = [], [], [], [], [], [], []
-pdf_added, previews, retries = [], {}, []
+pdf_added, pdf_rejected, previews, retries = [], [], {}, []
 
 
 def item(id):
@@ -49,6 +50,9 @@ class Documents(Api):
                 assert auth in {"Bearer fixture-"+u for u in ("old", "family", "other")}
                 assert self.headers["Abu-Chat-Workflows"] == "1"
                 suffix = path.removeprefix("/api/chat/documents")
+                if suffix == "/folders":
+                    assert self.command == "GET" and not query and user in {"family", "other"}
+                    return self.reply({"folders":[]})
                 if suffix.endswith("/preview"):
                     assert not query and self.command == "POST" and user == "family"
                     body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
@@ -112,19 +116,29 @@ class Documents(Api):
                     if user=="family" and library and pdf_added:records.append(item(PDF))
                     return self.reply({"documents":records})
                 if suffix == "" and self.command == "POST":
+                    keys_expected = {"name","uploadId","ocr"} if query["name"] == "ocr.pdf" else {"name","uploadId"}
+                    assert user == "family" and keys == keys_expected and query["uploadId"]
+                    assert self.headers["Content-Type"] == "application/octet-stream"
+                    if query["name"] == "ocr.pdf":
+                        assert not library and query["ocr"] == "eng"
+                        assert self.rfile.read(int(self.headers["Content-Length"])) == b"%PDF-1.5"
+                        pdf_rejected.append("ocr.pdf")
+                        ocr_uploads.append((scope, query["uploadId"]))
+                        return self.reply({"error":"pdf_ocr_unavailable"},422)
                     if query["name"]=="page.pdf":
                         assert not library and self.rfile.read(int(self.headers["Content-Length"]))==b"%PDF-1.5"
+                        pdf_rejected.append(query["name"])
                         return self.reply({"error":"pdf_extraction_unavailable"},501)
                     if query["name"] in PDF_ERRORS:
                         assert not library and self.rfile.read(int(self.headers["Content-Length"]))==b"%PDF-1.5"
+                        pdf_rejected.append(query["name"])
                         return self.reply({"error":PDF_ERRORS[query["name"]]},422)
                     if library:
-                        assert user=="family" and keys=={"name","uploadId"} and query["name"]=="整本.pdf"
+                        assert query["name"]=="整本.pdf"
                         assert self.rfile.read(int(self.headers["Content-Length"]))==b"%PDF-1.4 isolated"
                         pdf_added.append(query["uploadId"])
                         return self.reply(item(PDF),201)
-                    assert user == "family" and not library and keys == {"name","uploadId"}
-                    assert query["name"] == NAME and self.headers["Content-Type"] == "application/octet-stream"
+                    assert query["name"] == NAME
                     assert self.rfile.read(int(self.headers["Content-Length"])) == RAW
                     if not uploads:
                         origin = scope
@@ -134,7 +148,8 @@ class Documents(Api):
                         return self.reply({"error":"document_busy"}, 429)
                     return self.reply(item(DOC), 200)
                 if suffix == "/search":
-                    assert self.command == "GET" and live and keys == {"q","documentId"} and query["documentId"] == DOC
+                    assert self.command == "GET" and live and keys == {"q","documentId","mode"}
+                    assert query["documentId"] == DOC and query["mode"] == "question"
                     hits = []
                     if query["q"] == "兰花":
                         hits.append(dict(documentId=DOC, name=NAME, scope="temporary", segment=21, excerpt="兰花"))
@@ -212,7 +227,7 @@ if __name__ == "__main__":
         doc, pdf, huge, whole = (folder / n for n in (NAME, "page.pdf", "large.txt", "整本.pdf"))
         doc.write_bytes(RAW)
         pdf.write_bytes(b"%PDF-1.5")
-        for name in PDF_ERRORS:
+        for name in (*PDF_ERRORS, "ocr.pdf"):
             (folder / name).write_bytes(b"%PDF-1.5")
         whole.write_bytes(b"%PDF-1.4 isolated")
         with huge.open("wb") as f:
@@ -223,6 +238,9 @@ if __name__ == "__main__":
             subprocess.run([sys.argv[1], f"http://127.0.0.1:{server.server_port}", str(doc), str(pdf), str(huge), str(whole)],
                            check=True, timeout=70)
             assert not errors and len(uploads) == 2 and uploads[0] == uploads[1]
+            assert pdf_rejected == ["page.pdf", *PDF_ERRORS, "ocr.pdf", "ocr.pdf", "locked.pdf"] and len(pdf_added) == 1
+            assert len(ocr_uploads) == 2 and ocr_uploads[0] == ocr_uploads[1]
+            print("OCR unavailable 422: both attempts kept identical bytes, language, scope and uploadId")
             assert copied and copied[0] != uploads[0] and removed == [DOC]
             assert len(posted)==3 and len(generated)==4 and len(late)==1 and len(retries)==2
         finally:
