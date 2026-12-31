@@ -2,7 +2,6 @@ package local.abu.ui.components
 
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.*
@@ -16,7 +15,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
-import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.Role
@@ -25,7 +24,6 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.graphics.Color
 import kotlinx.coroutines.delay
 import local.abu.R
 import local.abu.data.GroupItem
@@ -54,6 +52,7 @@ internal fun ConversationListScreen(
     val keyboard = LocalSoftwareKeyboardController.current
     var rowMenuBotId by remember { mutableStateOf<String?>(null) }
     var shareBotId by remember(chats) { mutableStateOf<String?>(null) }
+    var headerMenuOpen by remember { mutableStateOf(false) }
     var now by remember { mutableStateOf(Instant.now()) }
     LaunchedEffect(Unit) {
         while (true) { delay(30_000); now = Instant.now() }
@@ -83,6 +82,7 @@ internal fun ConversationListScreen(
         val stamp = privateRows[key]?.second?.messages?.lastOrNull()?.createdAt ?: groupRows[key]?.latest?.at
         stamp?.let { runCatching { Instant.parse(it) }.getOrNull() } ?: Instant.MIN
     }
+    val searchHint = if (onGroups != null || groups.isNotEmpty()) "搜索角色、消息或群聊" else "搜索角色或消息"
 
     state.bots.firstOrNull { it.id == shareBotId }?.let { bot ->
         BotShareDialog(bot, onDismiss = { shareBotId = null }, onInvite = onInviteGroup?.let { { it(bot) } })
@@ -93,11 +93,11 @@ internal fun ConversationListScreen(
         contentPadding = PaddingValues(horizontal = 20.dp, vertical = 16.dp),
         verticalArrangement = Arrangement.spacedBy(0.dp),
     ) {
-        if (onGroups != null) item {
-            TextButton(onClick = onGroups) { Text("群聊与邀请") }
-        }
         item {
-            Row(Modifier.fillMaxWidth().padding(bottom = 18.dp), verticalAlignment = Alignment.CenterVertically) {
+            Row(
+                Modifier.fillMaxWidth().padding(bottom = 14.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
                 if (nav.searchOpen) {
                     IconButton(
                         onClick = { keyboard?.hide(); nav.closeSearch() },
@@ -108,9 +108,25 @@ internal fun ConversationListScreen(
                     AbuSearchPill(
                         value = nav.searchQuery,
                         onValueChange = nav::updateSearch,
-                        placeholder = "搜索角色或消息",
-                        contentDescription = "搜索角色或消息",
-                        modifier = Modifier.weight(1f).focusRequester(focus),
+                        placeholder = searchHint,
+                        contentDescription = searchHint,
+                        focusRequester = focus,
+                        modifier = Modifier.weight(1f),
+                        trailing = {
+                            if (nav.searchQuery.isNotEmpty()) {
+                                IconButton(
+                                    onClick = { nav.updateSearch(""); focus.requestFocus() },
+                                    modifier = Modifier.size(48.dp),
+                                ) {
+                                    Icon(
+                                        painterResource(R.drawable.ic_close),
+                                        "清空搜索",
+                                        Modifier.size(18.dp),
+                                        tint = colors.onSurfaceVariant,
+                                    )
+                                }
+                            }
+                        },
                     )
                     LaunchedEffect(Unit) { focus.requestFocus(); keyboard?.show() }
                 } else {
@@ -125,14 +141,7 @@ internal fun ConversationListScreen(
                         onClick = nav::openSearch,
                         modifier = Modifier.size(48.dp),
                     ) {
-                        Icon(painterResource(R.drawable.ic_search), "搜索角色或消息", Modifier.size(20.dp), tint = colors.onSurfaceVariant)
-                    }
-                    IconButton(
-                        onClick = onRefresh,
-                        enabled = state.hasToken && !state.busy,
-                        modifier = Modifier.size(48.dp),
-                    ) {
-                        Icon(painterResource(R.drawable.ic_refresh), "刷新角色", Modifier.size(19.dp), tint = colors.onSurfaceVariant)
+                        Icon(painterResource(R.drawable.ic_search), searchHint, Modifier.size(20.dp), tint = colors.onSurfaceVariant)
                     }
                     IconButton(
                         onClick = { keyboard?.hide(); state.startCreate() },
@@ -146,13 +155,41 @@ internal fun ConversationListScreen(
                             Icon(painterResource(R.drawable.ic_add_bot), "新建角色", Modifier.size(18.dp), tint = colors.onPrimary)
                         }
                     }
+                    Box {
+                        IconButton(
+                            onClick = { headerMenuOpen = true },
+                            modifier = Modifier.size(48.dp),
+                        ) {
+                            Icon(painterResource(R.drawable.ic_more), "更多操作", Modifier.size(20.dp), tint = colors.onSurfaceVariant)
+                        }
+                        DropdownMenu(expanded = headerMenuOpen, onDismissRequest = { headerMenuOpen = false }) {
+                            if (onGroups != null) {
+                                DropdownMenuItem(
+                                    text = { Text("群聊与邀请") },
+                                    onClick = {
+                                        headerMenuOpen = false
+                                        keyboard?.hide()
+                                        onGroups()
+                                    },
+                                )
+                            }
+                            DropdownMenuItem(
+                                text = { Text("刷新角色") },
+                                enabled = state.hasToken && !state.busy,
+                                onClick = {
+                                    headerMenuOpen = false
+                                    onRefresh()
+                                },
+                            )
+                        }
+                    }
                 }
             }
         }
         item {
             if (query.isNotEmpty()) {
                 Text("搜索结果 · ${rows.size + groupMatches.size}", style = MaterialTheme.typography.labelMedium,
-                    color = colors.onSurfaceVariant, modifier = Modifier.padding(bottom = 8.dp))
+                    color = colors.onSurfaceVariant, modifier = Modifier.padding(bottom = 4.dp))
             }
         }
         val notice = when {
@@ -160,7 +197,7 @@ internal fun ConversationListScreen(
             state.error != null -> state.error
             state.busy -> "正在读取角色…"
             rows.isEmpty() && groupMatches.isEmpty() && query.isNotEmpty() -> "没有匹配的对话，试试其他关键词。"
-            state.loaded && rows.isEmpty() && groupMatches.isEmpty() -> "还没有角色。点右上角的加号开始对话。"
+            state.loaded && rows.isEmpty() && groupMatches.isEmpty() -> "还没有角色。点右上方的加号开始对话。"
             state.bots.size >= 32 -> "角色已达 32 个。"
             else -> null
         }
@@ -169,38 +206,24 @@ internal fun ConversationListScreen(
                 if (state.busy) CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
                 Text(message, Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium,
                     color = if (state.error != null) colors.error else colors.onSurfaceVariant)
-                if (state.error != null && state.hasToken && !state.busy) TextButton(onClick = onRefresh) { Text("重试") }
+                if (state.error != null && state.hasToken && !state.busy) {
+                    TextButton(onClick = onRefresh, modifier = Modifier.heightIn(min = 48.dp)) { Text("重试") }
+                }
             }
         } }
-        if (query.isEmpty() && active.isNotEmpty()) item { GroupLabel("固定对话", colors) }
         items(active, key = { "private:${it.first.id}" }) { entry ->
             ConversationRow(entry, chats, state, nav, keyboard, rowMenuBotId,
                 { rowMenuBotId = it }, { shareBotId = it }, onChat, colors)
         }
-        if (query.isEmpty() && entries.isNotEmpty()) item { GroupLabel("全部对话", colors) }
+        if (query.isEmpty() && entries.isNotEmpty()) item { GroupLabel("最近对话", colors) }
         items(entries, key = { it }) { key ->
             val group = groupRows[key]
             if (group != null) {
-                Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp))
-                    .border(0.5.dp, colors.outlineVariant, RoundedCornerShape(12.dp))
-                    .clickable(role = Role.Button, onClickLabel = "打开群聊") { keyboard?.hide(); onGroup(group.id) }
-                    .padding(horizontal = 14.dp, vertical = 12.dp)) {
-                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Text(group.title, Modifier.weight(1f), style = MaterialTheme.typography.titleMedium,
-                            maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        if (group.unread > 0) Text("${group.unread} 条未读", color = colors.primary,
-                            style = MaterialTheme.typography.labelSmall)
-                        Text(formatRelativeChatTime(group.latest?.at, now, zone), color = colors.onSurfaceVariant,
-                            style = MaterialTheme.typography.labelSmall)
-                    }
-                    Text(groupPreview(group), color = colors.onSurfaceVariant, style = MaterialTheme.typography.bodyMedium,
-                        maxLines = 1, overflow = TextOverflow.Ellipsis)
-                }
+                GroupConversationRow(group, now, zone, keyboard, onGroup, colors)
             } else {
                 ConversationRow(privateRows.getValue(key), chats, state, nav, keyboard, rowMenuBotId,
                     { rowMenuBotId = it }, { shareBotId = it }, onChat, colors)
             }
-            Spacer(Modifier.height(8.dp))
         }
     }
 }
@@ -208,7 +231,7 @@ internal fun ConversationListScreen(
 @Composable
 private fun GroupLabel(label: String, colors: ColorScheme) {
     Text(label, style = MaterialTheme.typography.labelMedium, color = colors.onSurfaceVariant,
-        modifier = Modifier.padding(top = 18.dp, bottom = 4.dp))
+        modifier = Modifier.padding(top = 16.dp, bottom = 2.dp))
 }
 
 private fun groupPreview(group: GroupItem): String = group.latest?.let { line ->
@@ -219,6 +242,96 @@ private fun groupPreview(group: GroupItem): String = group.latest?.let { line ->
     } else line.text.lineSequence().firstOrNull().orEmpty().ifBlank { line.attachment?.name.orEmpty() }
     "${line.author} · $content"
 } ?: "暂无消息"
+
+@Composable
+private fun UnreadBadge(text: String, colors: ColorScheme) {
+    Text(
+        text,
+        Modifier
+            .clip(RoundedCornerShape(99.dp))
+            .background(colors.primary.copy(alpha = 0.12f))
+            .padding(horizontal = 7.dp, vertical = 1.dp),
+        style = MaterialTheme.typography.labelSmall,
+        color = colors.primary,
+        maxLines = 1,
+    )
+}
+
+@Composable
+private fun GroupConversationRow(
+    group: GroupItem,
+    now: Instant,
+    zone: ZoneId,
+    keyboard: androidx.compose.ui.platform.SoftwareKeyboardController?,
+    onGroup: (String) -> Unit,
+    colors: ColorScheme,
+) {
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(12.dp))
+            .clickable(role = Role.Button, onClickLabel = "打开群聊") { keyboard?.hide(); onGroup(group.id) }
+            .padding(horizontal = 6.dp, vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(11.dp),
+    ) {
+        Box(
+            Modifier.size(44.dp).clip(CircleShape).background(colors.primaryContainer),
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(
+                painterResource(R.drawable.ic_tab_chat),
+                contentDescription = null,
+                modifier = Modifier.size(22.dp),
+                tint = colors.onPrimaryContainer,
+            )
+        }
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+            Row(
+                Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Text(
+                    group.title,
+                    Modifier.weight(1f),
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.SemiBold,
+                    color = colors.onSurface,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                val time = formatRelativeChatTime(group.latest?.at, now, zone)
+                if (time.isNotEmpty()) {
+                    Text(
+                        time,
+                        Modifier.widthIn(max = 64.dp),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = colors.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        softWrap = false,
+                    )
+                }
+            }
+            Row(
+                Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Text(
+                    groupPreview(group),
+                    Modifier.weight(1f),
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = colors.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                if (group.unread > 0) UnreadBadge("${group.unread} 条未读", colors)
+            }
+        }
+    }
+}
 
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
@@ -231,43 +344,97 @@ private fun ConversationRow(
     val (bot, chat, row) = entry
     val working = chat.replyActivity != null || chat.messages.lastOrNull()?.replyStatus == "running"
     val selected = row.isPinned
-    Box(Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp))
-        .background(if (selected) colors.secondaryContainer else colors.surface)
-        .then(if (selected) Modifier.border(1.dp, colors.primary.copy(alpha = 0.18f), RoundedCornerShape(12.dp))
-            else Modifier.border(0.5.dp, colors.outlineVariant.copy(alpha = 0.6f), RoundedCornerShape(12.dp)))) {
-        Column(Modifier.fillMaxWidth().combinedClickable(role = Role.Button, onClickLabel = "打开对话",
-            onLongClickLabel = "角色操作", onClick = { keyboard?.hide(); onChat(bot.id) }, onLongClick = {
-                if (!state.busy) { keyboard?.hide(); setMenu(bot.id) }
-            }).padding(horizontal = 14.dp, vertical = 12.dp)) {
-            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(11.dp)) {
-                BotAvatar(
-                    size = 38.dp,
-                    avatar = bot.avatar,
-                    animate = working,
-                    working = working,
+    val shape = RoundedCornerShape(if (selected) 16.dp else 12.dp)
+    Box(Modifier.fillMaxWidth()) {
+        Row(
+            Modifier
+                .fillMaxWidth()
+                .clip(shape)
+                .then(if (selected) Modifier.background(colors.secondaryContainer) else Modifier)
+                .combinedClickable(
+                    role = Role.Button,
+                    onClickLabel = "打开对话",
+                    onLongClickLabel = "角色操作",
+                    onClick = { keyboard?.hide(); onChat(bot.id) },
+                    onLongClick = {
+                        if (!state.busy) { keyboard?.hide(); setMenu(bot.id) }
+                    },
                 )
-                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Text(row.name, Modifier.weight(1f), style = MaterialTheme.typography.titleMedium,
-                            fontWeight = FontWeight.SemiBold, color = colors.onSurface, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        if (chats.hasUnread(bot.id)) Text("未读", style = MaterialTheme.typography.labelSmall, color = colors.primary)
-                        if (row.timestamp.isNotEmpty()) Text(row.timestamp, style = MaterialTheme.typography.labelSmall, color = colors.onSurfaceVariant)
+                .padding(horizontal = if (selected) 14.dp else 6.dp, vertical = if (selected) 12.dp else 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(11.dp),
+        ) {
+            BotAvatar(
+                size = 44.dp,
+                avatar = bot.avatar,
+                animate = working,
+                working = working,
+            )
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                Row(
+                    Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Text(
+                        row.name,
+                        Modifier.weight(1f),
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.SemiBold,
+                        color = if (selected) colors.onSecondaryContainer else colors.onSurface,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    if (row.timestamp.isNotEmpty()) {
+                        Text(
+                            row.timestamp,
+                            Modifier.widthIn(max = 64.dp),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = if (selected) colors.onSecondaryContainer.copy(alpha = 0.65f) else colors.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            softWrap = false,
+                        )
                     }
-                    Text(when {
-                        working -> "正在生成回复…"
-                        row.lastMessagePreview.isNotEmpty() -> row.lastMessagePreview
-                        chat.busy -> "正在读取记录…"
-                        chat.error != null -> "记录未读取，打开后可刷新"
-                        chat.historyLoaded -> "还没有对话，来聊聊吧"
-                        else -> "打开对话"
-                    }, Modifier.fillMaxWidth(), style = MaterialTheme.typography.bodyMedium,
-                        color = if (working) colors.primary else colors.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
-                IconButton(enabled = !state.busy, onClick = { keyboard?.hide(); setMenu(bot.id) }) {
-                    Icon(painterResource(R.drawable.ic_more), "角色操作", Modifier.size(20.dp))
+                Row(
+                    Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Text(
+                        when {
+                            working -> "正在生成回复…"
+                            row.lastMessagePreview.isNotEmpty() -> row.lastMessagePreview
+                            chat.busy -> "正在读取记录…"
+                            chat.error != null -> "记录未读取，打开后可刷新"
+                            chat.historyLoaded -> "还没有对话，来聊聊吧"
+                            else -> "打开对话"
+                        },
+                        Modifier.weight(1f),
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = when {
+                            working -> colors.primary
+                            selected -> colors.onSecondaryContainer.copy(alpha = 0.72f)
+                            else -> colors.onSurfaceVariant
+                        },
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    if (chats.hasUnread(bot.id)) UnreadBadge("未读", colors)
                 }
+            }
+            IconButton(
+                enabled = !state.busy,
+                onClick = { keyboard?.hide(); setMenu(bot.id) },
+                modifier = Modifier.size(48.dp),
+            ) {
+                Icon(
+                    painterResource(R.drawable.ic_more),
+                    "角色操作",
+                    Modifier.size(20.dp),
+                    tint = if (selected) colors.onSecondaryContainer.copy(alpha = 0.7f) else colors.onSurfaceVariant,
+                )
             }
         }
         DropdownMenu(expanded = menuId == bot.id, onDismissRequest = { setMenu(null) }) {

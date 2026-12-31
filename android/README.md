@@ -161,7 +161,7 @@ python3 ../scripts/ci_release.py verify-apk \
 "$ANDROID_HOME/build-tools/37.0.0/apksigner" verify --print-certs app/build/outputs/apk/release/app-release.apk
 ```
 
-家庭账号入口与隔离切片已完成 Ktor `MockEngine` 单测、状态/隔离单测、Debug/Release 构建、Lint 与 Manifest 校验，并在指定设备 `192.168.2.138:5556`（Android 16 / API 36）使用 Debug 构建对接真实 Go 后端通过双账号注册/登录、私有机器人、真实模型回复、进程重启恢复、换号隔离及深浅双主题键盘/提示验收；正式版（Release）对接家庭正式受信 HTTPS 证书环境的实机联调尚未实测。
+家庭账号入口与隔离切片已完成 Ktor `MockEngine` 单测、状态/隔离单测、Debug/Release 构建、Lint 与 Manifest 校验，并在当时的指定设备（Android 16 / API 36，现已退役）上使用 Debug 构建对接真实 Go 后端通过双账号注册/登录、私有机器人、真实模型回复、进程重启恢复、换号隔离及深浅双主题键盘/提示验收；正式版（Release）对接家庭正式受信 HTTPS 证书环境的实机联调尚未实测。
 
 ## 应用内更新
 
@@ -215,12 +215,13 @@ python3 ../scripts/ci_release.py verify-apk \
 
 ## 本机开发连接
 
-后续安卓测试固定使用用户指定的 `adb connect 192.168.2.138:5556`，每条设备命令显式指定 `-s 192.168.2.138:5556`。只有用户明确要求才可更换地址；连接失败时报告，不自动选择其他在线设备。历史证据中的其他地址仅为当时记录。
+按[安卓测试设备](../AGENTS.md#安卓测试设备)规则，固定使用模拟器 `lab_android_36`（`10.215.0.210:5556`）。运行 `test-lab-android avd`，等待 `ready`，按 `test-lab` 核验设备身份和界面状态。后续命令在同一独占会话内执行。连接或核验失败时停止并报告，不切换设备。
+
 开发时沿用本机运行的 Abu 服务和 Debug APP 里已保存的连接。先检查该地址的 `/healthz`。已登录时，在「设置 → 服务器连接」核对地址，再打开对话确认历史消息能加载。首次连接时，在登录页点击「测试连接」。局域网直连时无需端口转发。
 
 断线测试使用独立的本机测试连接，保留手机 Wi-Fi、无线调试和现有服务。在 `android/` 下运行 `./gradlew :app:testDebugUnitTest --tests local.abu.ChatLoopbackRecoveryTest` 可检查发送回执丢失、停止生成和失败重试。该测试在本机模拟服务端响应，不调用真实模型。
 
-如果本机还没有服务，可在 `backend/` 运行 `go run ./cmd/abu`。默认只监听本机回环地址，此时在已授权设备上执行 `adb -s 192.168.2.138:5556 reverse tcp:8080 tcp:8080`，Debug APP 使用 `http://127.0.0.1:8080`。测试结束只移除本次创建且不再使用的转发和临时服务。
+如果本机还没有服务，可在 `backend/` 运行 `go run ./cmd/abu`。默认只监听本机回环地址，此时在已核验的会话内执行 `avd reverse --no-rebind tcp:8080 tcp:8080`，Debug APP 使用 `http://127.0.0.1:8080`。测试结束只移除本次创建且不再使用的转发和临时服务。
 Debug 构建允许本机回环与局域网 HTTP 便于开发调试；Release 构建强制 `https://` 且移除明文网络配置（家庭正式受信 HTTPS 部署与实机联调尚未实测）。
 
-最新聊天联调：已在授权设备发送并显示真实回复，重启后恢复历史通过；详见 ../docs/model-adapter.md。
+此前的聊天联调已在当时的授权设备上发送并显示真实回复，重启后恢复历史通过；详见 ../docs/model-adapter.md。

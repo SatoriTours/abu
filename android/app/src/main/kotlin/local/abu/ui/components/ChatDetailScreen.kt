@@ -36,9 +36,12 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.rotate
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.platform.LocalContext
@@ -105,6 +108,7 @@ import local.abu.ui.model.shouldShowTimeHeader
 import local.abu.ui.model.truncateCodePoints
 import local.abu.ui.model.workflowChatErrorMessage
 import local.abu.ui.navigation.AppNavigationState
+import local.abu.ui.theme.LocalAbuDark
 import java.util.UUID
 
 private const val CHAT_PAGE_LIMIT = 50
@@ -341,12 +345,12 @@ internal fun ChatDetailScreen(
         FocusedHistoryMessage(original, activeSessionTitle, onCloseFocusedHistory, jump?.let { index ->
             {
                 onCloseFocusedHistory()
-                scope.launch { listState.scrollToItem(index + if (state.hasMore) 1 else 0) }
+                scope.launch { listState.scrollToItem(chatMessageItemIndex(index, hasMore = state.hasMore, temporary = temporaryChat)) }
             }
         })
     }
-    fun messageStartIndex() = if (state.hasMore) 1 else 0
-    val headerOffset = messageStartIndex()
+    fun messageItemIndex(index: Int) = chatMessageItemIndex(index, hasMore = state.hasMore, temporary = temporaryChat)
+    val headerOffset = chatMessageStartIndex(hasMore = state.hasMore, temporary = temporaryChat)
 
     val matchingIndices = remember(state.messages, searchQuery, searchOpen) {
         val needle = searchQuery.trim()
@@ -361,7 +365,7 @@ internal fun ChatDetailScreen(
     LaunchedEffect(matchingIndices, headerOffset) {
         if (matchingIndices.isNotEmpty()) {
             searchCursor = matchingIndices.lastIndex
-            listState.scrollToItem(matchingIndices[searchCursor] + headerOffset)
+            listState.scrollToItem(messageItemIndex(matchingIndices[searchCursor]))
         } else {
             searchCursor = 0
         }
@@ -425,7 +429,7 @@ internal fun ChatDetailScreen(
     val lastMessageId = state.messages.lastOrNull()?.id
     LaunchedEffect(lastMessageId) {
         if (state.messages.isNotEmpty() && followTail && !searchOpen && !listState.isScrollInProgress) {
-            listState.scrollToItem(state.messages.lastIndex + headerOffset)
+            listState.scrollToItem(messageItemIndex(state.messages.lastIndex))
         }
     }
 
@@ -447,6 +451,11 @@ internal fun ChatDetailScreen(
         memoryPage == null && editingMessage == null && pendingDelete == null && !confirmClear &&
         !showDocuments && documentSourcesFor == null && missingDocumentTurn == null &&
         distillConfirmMessageId == null && !menuOpen && !composerMenuOpen && messageMenuId == null && replyMenuId == null
+    val showJumpToLatest by remember(state.messages.isNotEmpty(), searchOpen) {
+        derivedStateOf {
+            state.messages.isNotEmpty() && !searchOpen && listState.canScrollForward && !listState.isScrollInProgress
+        }
+    }
     val latestVisible by remember(lastMessageId) {
         derivedStateOf {
             val layout = listState.layoutInfo
@@ -495,7 +504,7 @@ internal fun ChatDetailScreen(
         if (state.streamingText.isEmpty() || listState.isScrollInProgress || searchOpen) return@LaunchedEffect
         val layout = listState.layoutInfo
         val tail = layout.visibleItemsInfo.lastOrNull() ?: return@LaunchedEffect
-        if (tail.index != state.messages.lastIndex + headerOffset) return@LaunchedEffect
+        if (tail.index != messageItemIndex(state.messages.lastIndex)) return@LaunchedEffect
         val overflow = tail.offset + tail.size - layout.viewportEndOffset + layout.afterContentPadding
         if (overflow in 1..(layout.viewportSize.height / 4)) listState.scrollBy(overflow.toFloat())
     }
@@ -558,9 +567,28 @@ internal fun ChatDetailScreen(
                 )
             }
             if (added > 0) {
-                val nextOffset = messageStartIndex()
-                listState.scrollToItem((added + nextOffset).coerceAtMost(state.messages.lastIndex + nextOffset))
+                listState.scrollToItem(
+                    chatLoadOlderScrollIndex(
+                        added = added,
+                        hasMore = state.hasMore,
+                        temporary = temporaryChat,
+                        lastMessageIndex = state.messages.lastIndex,
+                    ),
+                )
             }
+        }
+    }
+
+    suspend fun scrollToLatestBottom() {
+        val target = listState.layoutInfo.totalItemsCount - 1
+        if (target < 0) return
+        listState.scrollToItem(target)
+        repeat(4) {
+            val layout = listState.layoutInfo
+            val item = layout.visibleItemsInfo.lastOrNull { it.index == target } ?: return
+            val overflow = item.offset + item.size - layout.viewportEndOffset + layout.afterContentPadding
+            if (overflow <= 0 || !listState.canScrollForward) return
+            listState.scrollBy(overflow.toFloat())
         }
     }
 
@@ -961,11 +989,12 @@ internal fun ChatDetailScreen(
 
     fun createNewSession(rawTitle: String? = null, temporary: Boolean = false) {
         if (token.isBlank() || sessionBusy) return
-        val title = (rawTitle ?: newSessionTitle).trim().takeIf { it.isNotEmpty() }
-        if (title != null && title.codePointCount(0, title.length) > 60) {
-            sessionError = "会话标题最多 60 个字符"
+        val raw = rawTitle ?: newSessionTitle
+        sessionTitleError(raw)?.let {
+            sessionError = it
             return
         }
+        val title = raw.trim().takeIf { it.isNotEmpty() }
         sessionBusy = true
         sessionError = null
         scope.launch {
@@ -1260,7 +1289,8 @@ internal fun ChatDetailScreen(
                                 versionMessage = null
                                 changeTurn { client.selectAnswer(token, message, answer.id) }
                             })
-                            Text("版本 ${index + 1} · " + answer.model.ifEmpty { "模型未记录" })
+                            val model = answer.model
+                            Text(if (model.isBlank()) "版本 " + (index + 1) else "版本 " + (index + 1) + " · " + model)
                         }
                     }
                 }
@@ -1351,6 +1381,10 @@ internal fun ChatDetailScreen(
                 keyboard?.hide()
                 sessionError = null
                 showSessionList = true
+            }
+            if (!compactHeader) {
+                BotAvatar(size = 32.dp, avatar = bot.avatar)
+                Spacer(Modifier.width(6.dp))
             }
             Column(
                 Modifier.weight(1f)
@@ -1483,14 +1517,14 @@ internal fun ChatDetailScreen(
                     TextButton(
                         onClick = {
                             searchCursor = if (searchCursor <= 0) matchingIndices.lastIndex else searchCursor - 1
-                            scope.launch { listState.scrollToItem(matchingIndices[searchCursor] + headerOffset) }
+                            scope.launch { listState.scrollToItem(messageItemIndex(matchingIndices[searchCursor])) }
                         },
                         contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp),
                     ) { Text("上一条") }
                     TextButton(
                         onClick = {
                             searchCursor = if (searchCursor >= matchingIndices.lastIndex) 0 else searchCursor + 1
-                            scope.launch { listState.scrollToItem(matchingIndices[searchCursor] + headerOffset) }
+                            scope.launch { listState.scrollToItem(messageItemIndex(matchingIndices[searchCursor])) }
                         },
                         contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp),
                     ) { Text("下一条") }
@@ -1499,8 +1533,9 @@ internal fun ChatDetailScreen(
             HorizontalDivider(thickness = 0.5.dp, color = colors.outlineVariant.copy(alpha = 0.7f))
         }
 
+        Box(Modifier.weight(1f).fillMaxWidth()) {
         LazyColumn(
-            state = listState, modifier = Modifier.weight(1f).fillMaxWidth(),
+            state = listState, modifier = Modifier.fillMaxSize(),
             contentPadding = PaddingValues(horizontal = 16.dp, vertical = 18.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp),
         ) {
@@ -1570,7 +1605,7 @@ internal fun ChatDetailScreen(
                                         .background(colors.surfaceVariant.copy(alpha = 0.72f))
                                         .then(
                                             if (quotedIdx >= 0) Modifier.clickable(onClickLabel = "定位原消息") {
-                                                scope.launch { listState.scrollToItem(quotedIdx + headerOffset) }
+                                                scope.launch { listState.scrollToItem(messageItemIndex(quotedIdx)) }
                                             }.heightIn(min = 48.dp) else Modifier,
                                         )
                                         .padding(horizontal = 12.dp, vertical = 12.dp),
@@ -1626,7 +1661,7 @@ internal fun ChatDetailScreen(
                                 Text(
                                     msg.content,
                                     Modifier
-                                        .background(colors.primaryContainer, RoundedCornerShape(14.dp, 14.dp, 4.dp, 14.dp))
+                                        .background(colors.primaryContainer, RoundedCornerShape(18.dp, 18.dp, 6.dp, 18.dp))
                                         .padding(horizontal = 14.dp, vertical = 10.dp),
                                     color = colors.onPrimaryContainer,
                                     style = MaterialTheme.typography.bodyLarge.copy(lineBreak = LineBreak.Paragraph),
@@ -1806,7 +1841,7 @@ internal fun ChatDetailScreen(
                         }
 
                         msg.replyStatus == "completed" -> {
-                            ReplyHeading(bot, badge = msg.replyModel.ifEmpty { "模型未记录" })
+                            ReplyHeading(bot, badge = msg.replyModel.ifBlank { null })
                             if (msg.isDocumentTurn) Text(msg.reply) else MarkdownContent(
                                 text = msg.reply,
                                 onCopyCode = { copyText(it) },
@@ -1832,43 +1867,15 @@ internal fun ChatDetailScreen(
                                     modifier = Modifier.heightIn(min = 48.dp),
                                 ) { Text("收起原文", style = MaterialTheme.typography.labelSmall) }
                             }
-                            val replyCopyKey = "reply:${msg.id}"
+                            val replyCopyKey = "reply:" + msg.id
                             Row(
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(2.dp),
                             ) {
-                                IconButton(
+                                ReplyCopyButton(
+                                    copied = copiedKey == replyCopyKey,
                                     onClick = { copyText(msg.reply, replyCopyKey) },
-                                    modifier = Modifier.size(48.dp),
-                                ) {
-                                    Icon(
-                                        painterResource(R.drawable.ic_copy),
-                                        contentDescription = if (copiedKey == replyCopyKey) "已复制回复" else "复制回复",
-                                        modifier = Modifier.size(19.dp),
-                                        tint = if (copiedKey == replyCopyKey) colors.primary else colors.onSurfaceVariant,
-                                    )
-                                }
-                                if (copiedKey == replyCopyKey) {
-                                    Text(
-                                        "已复制",
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = colors.primary,
-                                    )
-                                }
-                                if (state.modelConfigured && index == state.messages.lastIndex) {
-                                    IconButton(
-                                        enabled = !state.busy,
-                                        onClick = { retryReply(msg, regenerate = true) },
-                                        modifier = Modifier.size(48.dp),
-                                    ) {
-                                        Icon(
-                                            painterResource(R.drawable.ic_refresh),
-                                            contentDescription = "重新生成回复",
-                                            modifier = Modifier.size(19.dp),
-                                            tint = colors.onSurfaceVariant,
-                                        )
-                                    }
-                                }
+                                )
                                 if (!msg.isDocumentTurn) TextButton(
                                     onClick = { state.setQuote(msg) },
                                     contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
@@ -1877,8 +1884,9 @@ internal fun ChatDetailScreen(
                                     Text("引用", style = MaterialTheme.typography.labelSmall)
                                 }
                                 Box {
+                                    val moreEnabled = token.isNotBlank() && !state.busy
                                     IconButton(
-                                        enabled = token.isNotBlank() && !state.busy,
+                                        enabled = moreEnabled,
                                         onClick = { replyMenuId = msg.id },
                                         modifier = Modifier.size(48.dp),
                                     ) {
@@ -1886,7 +1894,7 @@ internal fun ChatDetailScreen(
                                             painterResource(R.drawable.ic_more),
                                             "更多回复操作",
                                             modifier = Modifier.size(19.dp),
-                                            tint = colors.onSurfaceVariant,
+                                            tint = if (moreEnabled) colors.onSurfaceVariant else colors.onSurfaceVariant.copy(alpha = 0.38f),
                                         )
                                     }
                                     DropdownMenu(
@@ -1912,6 +1920,14 @@ internal fun ChatDetailScreen(
                                                 distillConfirmMessageId = msg.id
                                             },
                                         )
+                                        if (state.modelConfigured && index == state.messages.lastIndex) DropdownMenuItem(
+                                            text = { Text("重新生成回复") },
+                                            enabled = !state.busy,
+                                            onClick = {
+                                                replyMenuId = null
+                                                retryReply(msg, regenerate = true)
+                                            },
+                                        )
                                     }
                                 }
                             }
@@ -1924,32 +1940,19 @@ internal fun ChatDetailScreen(
                                 onCopyCode = { copyText(it) },
                                 modifier = Modifier.fillMaxWidth(),
                             )
-                            val replyCopyKey = "reply:${msg.id}"
+                            val replyCopyKey = "reply:" + msg.id
                             Row(
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(2.dp),
                             ) {
-                                IconButton(
+                                ReplyCopyButton(
+                                    copied = copiedKey == replyCopyKey,
                                     onClick = { copyText(msg.reply, replyCopyKey) },
-                                    modifier = Modifier.size(48.dp),
-                                ) {
-                                    Icon(
-                                        painterResource(R.drawable.ic_copy),
-                                        contentDescription = if (copiedKey == replyCopyKey) "已复制回复" else "复制回复",
-                                        modifier = Modifier.size(19.dp),
-                                        tint = if (copiedKey == replyCopyKey) colors.primary else colors.onSurfaceVariant,
-                                    )
-                                }
-                                if (copiedKey == replyCopyKey) {
-                                    Text(
-                                        "已复制",
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = colors.primary,
-                                    )
-                                }
+                                )
                                 if (state.modelConfigured && index == state.messages.lastIndex) {
+                                    val retryEnabled = !state.busy
                                     IconButton(
-                                        enabled = !state.busy,
+                                        enabled = retryEnabled,
                                         onClick = { retryReply(msg) },
                                         modifier = Modifier.size(48.dp),
                                     ) {
@@ -1957,7 +1960,7 @@ internal fun ChatDetailScreen(
                                             painterResource(R.drawable.ic_refresh),
                                             contentDescription = "重试回复",
                                             modifier = Modifier.size(19.dp),
-                                            tint = colors.onSurfaceVariant,
+                                            tint = if (retryEnabled) colors.onSurfaceVariant else colors.onSurfaceVariant.copy(alpha = 0.38f),
                                         )
                                     }
                                 }
@@ -2044,6 +2047,33 @@ internal fun ChatDetailScreen(
                 item { Text("后台未配置模型。可以保存文字，暂不生成回复。", color = colors.onSurfaceVariant) }
             }
         }
+            if (showJumpToLatest) {
+                FilledIconButton(
+                    onClick = {
+                        followTail = true
+                        scope.launch {
+                            scrollToLatestBottom()
+                            followTail = true
+                        }
+                    },
+                    modifier = Modifier
+                        .align(Alignment.BottomEnd)
+                        .padding(end = 12.dp, bottom = 12.dp)
+                        .size(48.dp),
+                    shape = CircleShape,
+                    colors = IconButtonDefaults.filledIconButtonColors(
+                        containerColor = colors.primary,
+                        contentColor = colors.onPrimary,
+                    ),
+                ) {
+                    Icon(
+                        painterResource(R.drawable.ic_arrow_up),
+                        contentDescription = "回到最新",
+                        modifier = Modifier.size(20.dp).rotate(180f),
+                    )
+                }
+            }
+        }
 
         val draftError = remember(state.draft) { newChatTextError(state.draft) }
         val compact = availableHeight < 520.dp
@@ -2065,6 +2095,59 @@ internal fun ChatDetailScreen(
                         onClick = { historyRetry++ },
                         enabled = !state.busy && !state.loadingOlder && state.replyActivity == null,
                     ) { Text("重试读取") }
+                }
+            }
+
+            sessionRow?.takeIf { archivedSession }?.let { archivedRow ->
+                Surface(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 12.dp, vertical = 4.dp),
+                    shape = RoundedCornerShape(16.dp),
+                    color = colors.secondaryContainer,
+                    border = BorderStroke(0.75.dp, colors.primary.copy(alpha = 0.45f)),
+                ) {
+                    Row(
+                        Modifier.fillMaxWidth().padding(start = 12.dp, end = 6.dp, top = 6.dp, bottom = 6.dp)
+                            .semantics { liveRegion = LiveRegionMode.Polite },
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(1.dp)) {
+                            Text(
+                                "此会话已归档",
+                                style = MaterialTheme.typography.labelLarge,
+                                fontWeight = FontWeight.SemiBold,
+                                color = colors.onSecondaryContainer,
+                            )
+                            Text(
+                                "恢复后才能继续发送消息。",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = colors.onSecondaryContainer,
+                            )
+                        }
+                        TextButton(
+                            onClick = { organize(archivedRow, "archived", false) },
+                            enabled = !sessionBusy && token.isNotBlank(),
+                            modifier = Modifier.heightIn(min = 48.dp),
+                        ) { Text(if (sessionBusy) "正在恢复…" else "恢复会话") }
+                    }
+                }
+            }
+            sessionError?.takeIf { it.isNotBlank() }?.let { message ->
+                Row(
+                    Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 2.dp)
+                        .semantics { liveRegion = LiveRegionMode.Polite },
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Text(
+                        message,
+                        Modifier.weight(1f),
+                        color = colors.error,
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                    if (!sessionBusy) TextButton(onClick = { sessionError = null }) { Text("关闭") }
                 }
             }
 
@@ -2220,7 +2303,13 @@ internal fun ChatDetailScreen(
         val canSend = token.isNotBlank() && !archivedSession && !sessionBusy && state.pending == null && !state.pendingStorageUnavailable &&
             !state.loadingOlder && !state.busy && !isStreaming && draftError == null
         var focused by remember { mutableStateOf(false) }
-        val composerShape = RoundedCornerShape(12.dp)
+        val composerShape = RoundedCornerShape(26.dp)
+        val dark = LocalAbuDark.current
+        val composerBackground = if (dark) colors.surface else Color.White
+        val composerOutline = if (dark) colors.outlineVariant else Color(0xFFE7E7E7)
+        val composerFocusOutline = if (dark) colors.primary else Color(0xFFB29AD7)
+        val composerSecondary = if (dark) Color(0xFFBDBDBD) else Color(0xFF666666)
+        val disabledSendBackground = if (dark) colors.surfaceVariant else Color(0xFFEDEDED)
         Row(
             Modifier
                 .padding(horizontal = 12.dp)
@@ -2228,8 +2317,12 @@ internal fun ChatDetailScreen(
                 .fillMaxWidth()
                 .heightIn(min = 52.dp)
                 .clip(composerShape)
-                .background(colors.surface)
-                .then(if (focused) Modifier.border(1.dp, colors.primary, composerShape) else Modifier.border(0.7.dp, colors.outlineVariant, composerShape))
+                .background(composerBackground)
+                .border(
+                    width = if (focused) 1.dp else 0.7.dp,
+                    color = if (focused) composerFocusOutline else composerOutline,
+                    shape = composerShape,
+                )
                 .padding(start = 2.dp, end = 2.dp, top = 2.dp, bottom = 2.dp),
             verticalAlignment = Alignment.Bottom,
         ) {
@@ -2243,35 +2336,13 @@ internal fun ChatDetailScreen(
                         painterResource(R.drawable.ic_add_bot),
                         contentDescription = "附件与更多操作",
                         modifier = Modifier.size(20.dp),
-                        tint = if (token.isNotBlank() && !state.busy) colors.onSurfaceVariant else colors.onSurfaceVariant.copy(alpha = 0.4f),
+                        tint = if (token.isNotBlank() && !state.busy) composerSecondary else composerSecondary.copy(alpha = 0.4f),
                     )
                 }
                 DropdownMenu(
                     expanded = composerMenuOpen,
                     onDismissRequest = { composerMenuOpen = false },
                 ) {
-                    DropdownMenuItem(
-                        text = { Text("文档与知识库") },
-                        enabled = token.isNotBlank(),
-                        onClick = ::openDocuments,
-                    )
-                    DropdownMenuItem(
-                        text = { Text(if (state.autoLookup) "关闭自动查询" else "开启自动查询") },
-                        enabled = !isStreaming && !state.busy && !state.isReminderSend && state.quotedMessage == null &&
-                            classifyMemoryCommand(state.draft) == MemoryCommandKind.NONE,
-                        onClick = {
-                            composerMenuOpen = false
-                            state.autoLookup = !state.autoLookup
-                        },
-                    )
-                    if (familyAccountEnabled) DropdownMenuItem(
-                        text = { Text("任务与网页监控") },
-                        onClick = {
-                            composerMenuOpen = false
-                            keyboard?.hide()
-                            onOpenTasksForBot(bot.id)
-                        },
-                    )
                     DropdownMenuItem(
                         text = { Text("发送图片 / 截图") },
                         onClick = {
@@ -2294,6 +2365,29 @@ internal fun ChatDetailScreen(
                             composerMenuOpen = false
                             pendingPickerMimeHint = "application/pdf"
                             materialPicker.launch(arrayOf("application/pdf"))
+                        },
+                    )
+                    DropdownMenuItem(
+                        text = { Text("文档与知识库") },
+                        enabled = token.isNotBlank(),
+                        onClick = ::openDocuments,
+                    )
+                    HorizontalDivider()
+                    DropdownMenuItem(
+                        text = { Text(if (state.autoLookup) "关闭自动查询" else "开启自动查询") },
+                        enabled = !isStreaming && !state.busy && !state.isReminderSend && state.quotedMessage == null &&
+                            classifyMemoryCommand(state.draft) == MemoryCommandKind.NONE,
+                        onClick = {
+                            composerMenuOpen = false
+                            state.autoLookup = !state.autoLookup
+                        },
+                    )
+                    if (familyAccountEnabled) DropdownMenuItem(
+                        text = { Text("任务与网页监控") },
+                        onClick = {
+                            composerMenuOpen = false
+                            keyboard?.hide()
+                            onOpenTasksForBot(bot.id)
                         },
                     )
                     DropdownMenuItem(
@@ -2346,7 +2440,7 @@ internal fun ChatDetailScreen(
                         if (state.draft.isEmpty()) {
                             Text(
                                 "和${bot.name}说点什么…",
-                                color = colors.onSurfaceVariant,
+                                color = composerSecondary,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
                             )
@@ -2391,7 +2485,7 @@ internal fun ChatDetailScreen(
                         Modifier
                             .size(34.dp)
                             .background(
-                                if (canSend) colors.primary else colors.outlineVariant,
+                                if (canSend) colors.primary else disabledSendBackground,
                                 CircleShape,
                             ),
                         contentAlignment = Alignment.Center,
@@ -2400,7 +2494,7 @@ internal fun ChatDetailScreen(
                             painterResource(R.drawable.ic_arrow_up),
                             contentDescription = "发送",
                             modifier = Modifier.size(19.dp),
-                            tint = if (canSend) colors.onPrimary else colors.onSurfaceVariant,
+                            tint = if (canSend) colors.onPrimary else composerSecondary,
                         )
                     }
                 }
@@ -2485,6 +2579,7 @@ internal fun ChatDetailScreen(
                 models = botsState.models,
                 busy = sessionBusy,
                 error = sessionError,
+                onClearError = { sessionError = null },
                 onBack = { showSessionList = false },
                 onSelect = { item ->
                     showSessionList = false
@@ -2735,6 +2830,22 @@ internal fun ChatDetailScreen(
     }
 }
 
+internal fun chatMessageStartIndex(hasMore: Boolean, temporary: Boolean): Int =
+    (if (temporary) 1 else 0) + (if (hasMore) 1 else 0)
+
+internal fun chatMessageItemIndex(messageIndex: Int, hasMore: Boolean, temporary: Boolean): Int =
+    chatMessageStartIndex(hasMore, temporary) + messageIndex
+
+internal fun chatLoadOlderScrollIndex(
+    added: Int,
+    hasMore: Boolean,
+    temporary: Boolean,
+    lastMessageIndex: Int,
+): Int {
+    val offset = chatMessageStartIndex(hasMore, temporary)
+    return (added + offset).coerceAtMost(lastMessageIndex + offset)
+}
+
 @Composable
 private fun ChatViewport(content: @Composable ColumnScope.(Dp) -> Unit) {
     BoxWithConstraints(
@@ -2753,7 +2864,9 @@ private fun ChatViewport(content: @Composable ColumnScope.(Dp) -> Unit) {
 
 @Composable
 private fun ReplyHeading(bot: Bot, badge: String? = null) {
+    val colors = MaterialTheme.colorScheme
     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+        BotAvatar(size = 20.dp, avatar = bot.avatar)
         Text(
             bot.name,
             Modifier.weight(1f, fill = false),
@@ -2761,16 +2874,47 @@ private fun ReplyHeading(bot: Bot, badge: String? = null) {
             overflow = TextOverflow.Ellipsis,
             style = MaterialTheme.typography.labelLarge,
             fontWeight = FontWeight.SemiBold,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            color = colors.onSurfaceVariant,
         )
         if (!badge.isNullOrBlank()) {
             Text(
                 badge,
                 Modifier
-                    .background(MaterialTheme.colorScheme.surfaceVariant, RoundedCornerShape(99.dp))
+                    .widthIn(max = 120.dp)
+                    .background(colors.surfaceVariant, RoundedCornerShape(99.dp))
                     .padding(horizontal = 7.dp, vertical = 1.dp),
                 style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                color = colors.onSurfaceVariant,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+    }
+}
+
+@Composable
+private fun ReplyCopyButton(copied: Boolean, onClick: () -> Unit) {
+    val colors = MaterialTheme.colorScheme
+    Box(Modifier.size(48.dp), contentAlignment = Alignment.Center) {
+        IconButton(onClick = onClick, modifier = Modifier.size(48.dp)) {
+            Icon(
+                painterResource(R.drawable.ic_copy),
+                contentDescription = if (copied) "已复制回复" else "复制回复",
+                modifier = Modifier.size(19.dp),
+                tint = if (copied) colors.primary else colors.onSurfaceVariant,
+            )
+        }
+        if (copied) {
+            Text(
+                "已复制",
+                Modifier
+                    .clip(RoundedCornerShape(99.dp))
+                    .background(colors.surfaceVariant)
+                    .padding(horizontal = 5.dp, vertical = 1.dp)
+                    .clearAndSetSemantics {},
+                style = MaterialTheme.typography.labelSmall,
+                color = colors.primary,
+                maxLines = 1,
             )
         }
     }

@@ -202,10 +202,11 @@ Chromium 通过 `ABU_BROWSER_CHROMIUM` 使用。不要执行 `--with-deps`，不
   vault 保存测试凭据，确认上游文件不含明文账号/密码、密钥在账号数据目录之外的 0600
   文件中，并确认删除后 vault 条目消失。
 - Android 真机可用 debug-only 的 `BrowserProbeActivity`：通过 Intent 传入临时服务器和
-  `ABU_DEV_TOKEN`，直接进入同一个 `BrowserScreen`，不写连接/账号/偏好；
+  `ABU_DEV_TOKEN`，直接进入同一个 `BrowserScreen`，不写连接/账号/偏好。
+  在模拟器上测试时，先按[安卓测试设备](../AGENTS.md#安卓测试设备)规则核验身份，再在独占会话内执行以下命令。
 
   ```bash
-  adb shell am start -n local.abu.debug/local.abu.BrowserProbeActivity \
+  avd shell am start -n local.abu.debug/local.abu.BrowserProbeActivity \
     --es server http://<测试主机>:<端口> --es token <临时开发令牌>
   ```
 

@@ -36,13 +36,13 @@ Go 内置 `backend/internal/httpapi/builtinapps/personal-todo/{v1,v2,v3}/index.h
 - 旧版固定待办（v1/v2）已在 Android 16（API 36）通过独立验收，覆盖在线增改勾删、离线快照和缓存版本切换。布灵界面与 v3 已在同一 API 36／WebView 133 环境通过独立设备和视觉验收，包含主题、在线操作、离线快照、旧缓存迁移及身份隔离。其他设备／WebView 版本和生产发布能力不在已验范围。
 
 ## Android WebView 工程验证（仅 Debug）
-使用已有 Android SDK/JDK，从 `android/` 执行 `./gradlew --offline :app:assembleDebug`。授权设备上执行：
+使用已有 Android SDK/JDK，从 `android/` 执行 `./gradlew --offline :app:assembleDebug`。按[安卓测试设备](../AGENTS.md#安卓测试设备)规则核验模拟器后，在独占会话的 `android/` 目录执行以下命令。
 
 ```sh
-adb -s <设备> install -r app/build/outputs/apk/debug/app-debug.apk
-adb -s <设备> shell am start -W -n local.abu.debug/local.abu.miniapps.probe.MiniAppProbeActivity
-adb -s <设备> shell dumpsys activity activities | grep topResumedActivity
-adb -s <设备> logcat -d -s AbuMiniProbe:I '*:S'
+avd install -r app/build/outputs/apk/debug/app-debug.apk
+avd shell am start -W -n local.abu.debug/local.abu.miniapps.probe.MiniAppProbeActivity
+avd shell dumpsys activity activities | grep topResumedActivity
+avd logcat -d -s AbuMiniProbe:I '*:S'
 ```
 
 确认实验 Activity 在前台。它不接收 URL、读取凭据或连接后端。依次点 **B → A v2 → A v1 → Close WebView → B**；每步等待页面输出。重启独立的 `local.abu.debug:miniapps_probe` 进程后，重新显式启动实验 Activity，分别查看 A 和 B 的 `prior`、`peer` 和 Worker 结果。点 **Test popup / Test navigation / Choose File**，应保留当前页面且日志记录拒绝。API 28 以下不启用探针（无法使用独立数据目录）。不要用真实站点或文件替换固定目标。
