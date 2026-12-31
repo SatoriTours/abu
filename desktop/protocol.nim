@@ -208,7 +208,7 @@ type
     sync*:ChatSnapshot
     documents*: DocumentDesk
     documentPost*: DocumentPost
-    syncDisabled*, syncSupported*, documentReceiptHold*:bool
+    syncDisabled*, syncSupported*, documentReceiptHold*, pageRequestOlder*, pageReadFailed*:bool
     alerts*:Alerts
     binding*:Binding
     desk*: Desk
@@ -251,6 +251,7 @@ type
     pdfPath*, pageNumber*, editText*: string
     revision*: uint32
     query*, filter*, title*, selected*, quote*, editId*, link*, locate*: string
+    filterReset*: uint64
     material*: Material
     searchRange*: SearchRange
     partial*, compact*: bool
@@ -327,7 +328,8 @@ proc revision*(snapshot:ChatSnapshot, session:string):ChatRevision =
     if item.session==session:return item
 
 proc wantsChatReceipt*(m:Model):bool =
-  not m.older and not m.documentReceiptHold and m.panel==home and m.page.rows.len>0 and m.sync.revision(m.scope.session).unread
+  m.ready and not m.older and not m.pageReadFailed and not m.documentReceiptHold and m.panel==home and
+    m.page.rows.len>0 and m.sync.revision(m.scope.session).unread
 
 proc anyUnread*(snapshot:ChatSnapshot):bool =
   for item in snapshot.sessions:
@@ -782,6 +784,7 @@ proc selectChat*(m: var Model, bot, session: string) =
   m.page = Page()
   m.ready = false
   m.older = false
+  m.pageReadFailed = false
   m.draft = ""
   m.quote = ""
   m.material = Material()

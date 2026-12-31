@@ -1,4 +1,4 @@
-/* Bridge only to the current Leaf top-level and its own menu button.
+/* Bridge only to the current Leaf top-level and its own event targets.
    Native callbacks notify the regular Leaf event pump; no idle polling. */
 #include <stdint.h>
 #include <stdlib.h>
@@ -47,7 +47,34 @@ static int take(const void *p,size_t n,int image){
 #include <gtk/gtk.h>
 static GtkWidget *root;
 static guint idle;
+static guint resizeIdle;
+static GtkWidget *resizeTarget;
 static GtkWidget *modalReturn;
+static GtkWidget *lockedEditor;
+int abuLockFocusedEditor(int locked){
+    /* Keep the editor focused through POST without accepting changes to the
+       submitted draft. Never move focus, including when the lock is released. */
+    if(!locked){
+        if(lockedEditor){
+            gtk_text_view_set_editable(GTK_TEXT_VIEW(lockedEditor),TRUE);
+            g_object_remove_weak_pointer(G_OBJECT(lockedEditor),(gpointer*)&lockedEditor);
+            lockedEditor=NULL;
+        }
+        return 0;
+    }
+    if(!lockedEditor && root && gtk_window_is_active(GTK_WINDOW(root)) &&
+       !g_object_get_data(G_OBJECT(root),"leaf-active-modal")){
+        GtkWidget *focus=gtk_window_get_focus(GTK_WINDOW(root));
+        if(GTK_IS_TEXT_VIEW(focus) && gtk_widget_has_css_class(focus,"abu-editor") &&
+           gtk_widget_is_sensitive(focus) && gtk_text_view_get_editable(GTK_TEXT_VIEW(focus)) &&
+           !g_object_get_data(G_OBJECT(focus),"abu-composing")){
+            lockedEditor=focus;
+            g_object_add_weak_pointer(G_OBJECT(focus),(gpointer*)&lockedEditor);
+            gtk_text_view_set_editable(GTK_TEXT_VIEW(focus),FALSE);
+        }
+    }
+    return lockedEditor!=NULL;
+}
 int abuChatForeground(void){
     if(!root || !gtk_widget_get_mapped(root))return 0;
     GdkSurface *surface=gtk_native_get_surface(GTK_NATIVE(root));
@@ -121,6 +148,15 @@ static void post(int c){
     command=c;
     if(!idle)idle=g_idle_add(sendEvent,NULL);
 }
+static gboolean sendResize(gpointer unused){
+    resizeIdle=0;
+    if(resizeTarget && gtk_widget_get_visible(resizeTarget))
+        gtk_widget_set_visible(resizeTarget,FALSE);
+    if(!root || width<=0 || height<=0)return G_SOURCE_REMOVE;
+    if(g_object_get_data(G_OBJECT(root),"leaf-active-modal"))post(RESIZE);
+    else if(resizeTarget)g_signal_emit_by_name(resizeTarget,"clicked");
+    return G_SOURCE_REMOVE;
+}
 static guint chatTimer;
 extern int abuChatDue(void);
 static gboolean chatTick(gpointer unused){
@@ -146,7 +182,8 @@ static void tap(GtkGestureClick *gesture,int count,double x,double y,gpointer un
 }
 static void layout(GdkSurface *s,int w,int h,gpointer unused){
     if(width==w && height==h)return;
-    width=w;height=h;post(RESIZE);
+    width=w;height=h;
+    if(!resizeIdle)resizeIdle=g_idle_add(sendResize,NULL);
 }
 static void preedit(GtkWidget *v,const char *text,gpointer unused){
     g_object_set_data(G_OBJECT(v),"abu-composing",GINT_TO_POINTER(text && *text));
@@ -394,6 +431,16 @@ static int leafButton(GtkWidget *button,GtkWidget *box,GtkWidget *label){
     return box && label && gtk_widget_get_first_child(box)!=label &&
         GTK_IS_DRAWING_AREA(gtk_widget_get_first_child(box));
 }
+static gboolean isResizeTarget(GtkWidget *button,GtkWidget *label){
+    if(resizeTarget || !GTK_IS_LABEL(label) ||
+       strcmp(gtk_label_get_text(GTK_LABEL(label)),"Abu · Resize"))return FALSE;
+    GtkRoot *owner=gtk_widget_get_root(button);
+    GtkWidget *host=owner?g_object_get_data(G_OBJECT(owner),"leaf-root"):NULL;
+    /* A direct child of the shell, outside all panels and user content. */
+    GtkWidget *ancestor=button;
+    for(int i=0;i<5 && ancestor;i++)ancestor=gtk_widget_get_parent(ancestor);
+    return host && ancestor==g_object_get_data(G_OBJECT(host),"leaf-content");
+}
 void abuMap(GtkWidget *w){
     if(root && GTK_IS_WINDOW(w) && gtk_window_get_transient_for(GTK_WINDOW(w))==GTK_WINDOW(root)
        && gtk_widget_has_css_class(w,"leaf-modal-window")){
@@ -408,6 +455,16 @@ void abuMap(GtkWidget *w){
     if(GTK_IS_BUTTON(w)){
         GtkWidget *box=gtk_button_get_child(GTK_BUTTON(w));
         GtkWidget *label=box?gtk_widget_get_last_child(box):NULL;
+        if(isResizeTarget(w,label)){
+            /* A Leaf event target independent of the user-facing menu. */
+            gtk_widget_set_focusable(w,FALSE);
+            gtk_widget_set_can_target(w,FALSE);
+            gtk_widget_set_opacity(w,0);
+            gtk_accessible_update_state(GTK_ACCESSIBLE(w),GTK_ACCESSIBLE_STATE_HIDDEN,TRUE,-1);
+            g_set_weak_pointer(&resizeTarget,w);
+            if(!resizeIdle)resizeIdle=g_idle_add(sendResize,NULL);
+            return;
+        }
         if(GTK_IS_LABEL(label) && gtk_widget_get_visible(gtk_widget_get_first_child(box)) &&
            !strcmp(gtk_label_get_text(GTK_LABEL(label)),"返回聊天")){
             for(GtkWidget *parent=w;parent;parent=gtk_widget_get_parent(parent))
@@ -463,7 +520,27 @@ void abuMap(GtkWidget *w){
 #include <shellapi.h>
 #include <objidl.h>
 #include <richedit.h>
-static HWND root, ime, pendingFind;
+static HWND root, ime, pendingFind, lockedEditor;
+static int multilineEdit(HWND w){
+    wchar_t cls[32];
+    return (GetWindowLongPtrW(w,GWL_STYLE)&ES_MULTILINE) &&
+        GetClassNameW(w,cls,32) && !_wcsicmp(cls,L"Edit");
+}
+int abuLockFocusedEditor(int locked){
+    if(!locked){
+        HWND edit=lockedEditor;
+        lockedEditor=NULL;
+        if(edit)SendMessageW(edit,EM_SETREADONLY,FALSE,0);
+        return 0;
+    }
+    if(!lockedEditor && root && GetForegroundWindow()==root && IsWindowEnabled(root)){
+        HWND edit=GetFocus();
+        if(edit && edit!=ime && IsChild(root,edit) && IsWindowEnabled(edit) &&
+           multilineEdit(edit) && !(GetWindowLongPtrW(edit,GWL_STYLE)&ES_READONLY) &&
+           SendMessageW(edit,EM_SETREADONLY,TRUE,0))lockedEditor=edit;
+    }
+    return lockedEditor!=NULL;
+}
 /* Measure the same 10 pt Segoe UI that Leaf installs in its plain RichEdit.
    Width/height passed across the UI boundary are logical, not device pixels. */
 int abuPlainTextHeight(const wchar_t *text,int width,int points){
@@ -708,10 +785,8 @@ static LRESULT CALLBACK key(int code,WPARAM wp,LPARAM lp){
     if(code==HC_ACTION && wp==PM_REMOVE && root && m->message==WM_KEYDOWN &&
        (m->hwnd==root || IsChild(root,m->hwnd)) && !(GetKeyState(VK_MENU)&0x8000) && !imeKey(m)){
         int ctrl=GetKeyState(VK_CONTROL)&0x8000;
-        wchar_t cls[32];
-        int multiline=(GetWindowLongPtrW(m->hwnd,GWL_STYLE)&ES_MULTILINE) &&
-            GetClassNameW(m->hwnd,cls,32) && !_wcsicmp(cls,L"Edit");
-        int write=composer && multiline;
+        int multiline=multilineEdit(m->hwnd);
+        int write=composer && multiline && !(GetWindowLongPtrW(m->hwnd,GWL_STYLE)&ES_READONLY);
         int c=0;
         if(ctrl){
             if(m->wParam=='N')c=(GetKeyState(VK_SHIFT)&0x8000)?NEW_WINDOW:NEW_CHAT;
@@ -799,6 +874,7 @@ void abuWindow(const CWPSTRUCT *msg){
     /* The thread hook also sees forwarded IME messages on hidden helper
        windows. Only our focused Edit can own the composition. */
     HWND w=msg->hwnd;
+    if(w==lockedEditor && msg->message==WM_NCDESTROY)lockedEditor=NULL;
     /* Leaf disables automatic links once, before loading a document. */
     if(root && msg->message==EM_AUTOURLDETECT && !msg->wParam && IsChild(root,w) &&
        (GetWindowLongW(w,GWL_STYLE)&ES_READONLY)){

@@ -61,7 +61,7 @@ def verify_leaf():
         if not path.is_dir():
             tree.update(path.relative_to(leaf).as_posix().encode() + b"\0")
             tree.update(hashlib.sha256(path.read_bytes()).digest())
-    if tree.hexdigest() != "4ac96afcc5e39ce955155ca474aa01cf328cf8d43335d3c2938498be01156f7e":
+    if tree.hexdigest() != "9ff941323cec9a419b28c30274a8796dfed928ba7042d8738261bb64f85fd649":
         raise SystemExit("Leaf src/LICENSE mismatch; use an unmodified archive of " + leaf_commit)
     print("Leaf", leaf_commit, tree.hexdigest(), flush=True)
 
@@ -225,7 +225,7 @@ def test():
         probe=local/"doc-viewport.so"
         run("gcc","-shared","-fPIC","tests/gtk_document_viewport.c",*gtk,"-o",probe)
         env=dict(os.environ,GSK_RENDERER="cairo",GTK_A11Y="none",ABU_GTK_PROBE=str(probe))
-        for case in ["gtk_regression","gtk_security","gtk_registration","gtk_model_config","gtk_bot_share","gtk_documents","gtk_workspace"]:
+        for case in ["gtk_regression","gtk_security","gtk_registration","gtk_model_config","gtk_bot_share","gtk_documents","gtk_workspace","gtk_chat_layout","gtk_chat_recovery"]:
             run("xvfb-run","-a",sys.executable,"-B","tests/"+case+".py",gui,env=env,timeout=55)
         run("xvfb-run","-a",sys.executable,"-B","tests/gtk_document_layout.py",gui,probe,"1120",env=env,timeout=55)
         run("xvfb-run","-a",sys.executable,"-B","tests/gtk_rows.py",gui,probe,env=env,timeout=65)

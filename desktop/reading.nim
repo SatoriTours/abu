@@ -1,11 +1,15 @@
 ## Markdown is data, never HTML, a URI handler or an executable document.
 import std/[strutils, unicode, sequtils]
 import leaf/gallery_document_protocol
+from ./protocol import Message, pageSize
 export gallery_document_protocol
 
 type Reading* = object
   view*:DocumentView
   codes*:seq[string]
+
+type ReplyCache* = object
+  rows: seq[tuple[raw: string, doc: ref Reading]]
 
 proc externalUrl*(target:string):bool =
   target.startsWith("https://") and safeDocumentLink(target)
@@ -116,6 +120,23 @@ proc parseReading*(raw:string):Reading =
     validateDocumentProps(result.view.text,DocumentProps(mode:DocumentMode.text,spans:result.view.spans))
   except ValueError:
     result = Reading(view:DocumentView(text:source))
+
+proc resize*(cache: var ReplyCache, count: int) =
+  cache.rows.setLen(min(count, pageSize))
+
+proc replyReading*(cache: var ReplyCache, index: int, msg: Message): ref Reading =
+  let retain = index in 0..<cache.rows.len and msg.reply.len <= 64*1024
+  if msg.documentId == "" and msg.status == "completed":
+    if retain and cache.rows[index].doc != nil and cache.rows[index].raw == msg.reply:
+      return cache.rows[index].doc
+    if msg.reply.find({'*','`','#','>','[','|','_'}) >= 0:
+      new result
+      result[] = parseReading(msg.reply)
+      if retain:
+        cache.rows[index] = (msg.reply, result)
+        return
+  if index in 0..<cache.rows.len:
+    reset cache.rows[index]
 
 proc previewText*(raw:string):string =
   ## The sidebar gets at most 64 runes from recent(). Display only the

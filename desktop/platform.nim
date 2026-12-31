@@ -69,7 +69,9 @@ proc abuCopy(text:cstring):cint {.importc,cdecl.}
 proc abuOpen(url:cstring):cint {.importc,cdecl.}
 
 proc toastCopy*(m:var Model,text:string) =
-  m.note = if abuCopy(text.cstring) != 0: "已复制" else: "当前无法访问剪贴板"
+  let copied=abuCopy(text.cstring)!=0
+  if m.panel!=home or m.draftNoticeReplaceable:
+    m.note = if copied: copiedNotice else: "当前无法访问剪贴板"
 
 proc openConfirmed*(m:var Model) =
   if m.panel != confirmLink or not externalUrl(m.link):return
@@ -259,13 +261,19 @@ proc syncWindow*(m:var Model):bool =
   let tail=active and m.wantsChatReceipt and abuChatTail()!=0
   follower.tickChat(m,active,tail)
 
+proc resizeWindow*(m:var Model):bool =
+  let width=abuWidth().int
+  let height=abuHeight().int
+  if width<=0 or height<=0 or (width,height)==(m.width,m.height):return false
+  m.width=width
+  m.height=height
+  m.compact=columns(width).narrow
+  if not m.compact and m.panel==navigation:m.panel=home
+  true
+
 proc menu*(m:var Model) =
   let cmd = abuCommand()
-  if abuWidth()>0 and abuHeight()>0:
-    m.width = abuWidth()
-    m.height = abuHeight()
-    m.compact = columns(m.width).narrow
-    if not m.compact and m.panel == navigation: m.panel = home
+  discard m.resizeWindow()
   if cmd == 1: return
   if cmd==15:
     discard m.syncWindow()
@@ -323,7 +331,8 @@ proc menu*(m:var Model) =
     m.sendInput("tap",x=abuTapX(),y=abuTapY())
     return
   if cmd==9:
-    if m.syncDisabled and m.panel==home and m.phase==idle and m.bound and m.ready and not m.older and not m.editingRole:
+    if m.syncDisabled and m.panel==home and m.phase==idle and m.bound and m.ready and
+        not m.pageReadFailed and not m.older and not m.editingRole:
       m.refresh()
     else:m.focusRefresh()
     return

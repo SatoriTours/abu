@@ -13,10 +13,16 @@ suite "Abu desktop protocol":
     doc["cursor"] = %"x&botId=leaf"
     expect ValueError: discard doc.chatSnapshot("abu")
 
-  test "older page and covered chat never request a native tail check":
-    var m=Model(scope:Scope(bot:"abu",session:"default"),page:Page(rows: @[Message(id:"m")]))
+  test "unavailable, failed, older or covered pages never request a native tail check":
+    var m=Model(ready:true,scope:Scope(bot:"abu",session:"default"),page:Page(rows: @[Message(id:"m")]))
     m.sync.sessions= @[ChatRevision(session:"default",unread:true,version:"v1")]
     check m.wantsChatReceipt
+    m.ready=false
+    check not m.wantsChatReceipt
+    m.ready=true
+    m.pageReadFailed=true
+    check not m.wantsChatReceipt
+    m.pageReadFailed=false
     m.older=true
     check not m.wantsChatReceipt
     m.older=false

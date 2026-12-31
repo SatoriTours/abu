@@ -10,6 +10,7 @@ proc request(m: var Model, phase: Phase, body = "", before = "", area=thisChat, 
     return
   inc m.epoch
   m.phase = phase
+  if phase == loadingPage: m.pageRequestOlder = before != ""
   submit Job(phase:phase, epoch:m.epoch, scope:m.scope, server:m.server,
     username:m.username, binding:m.binding, token:m.token, body:body, before:before, area:area, target:target, remoteSearch:remoteSearch,
     retryDocument:retryDocument, group:groupCall,
@@ -88,7 +89,6 @@ proc logout*(m: var Model) =
 proc loadPage*(m: var Model, before = "") =
   if m.navigationLocked:return
   if before!="":m.rememberChat()
-  m.older = before != ""
   m.documentReceiptHold = false
   m.ready = false
   m.note = ""
@@ -440,8 +440,8 @@ proc stopReply*(m:var Model) =
     m.request(stopping,$m.replyBody(false))
 
 proc showLatest*(m:var Model) =
-  if m.phase != idle or not m.bound or not m.ready or m.checkFrom != idle or m.panel != home: return
-  if m.older: m.loadPage()
+  if m.phase != idle or not m.bound or m.checkFrom != idle or m.panel != home: return
+  if m.older or not m.ready or m.pageReadFailed: m.loadPage()
   else:
     m.documentReceiptHold = false
     inc m.tail
@@ -586,14 +586,28 @@ proc editLatest*(m:var Model,text:string) =
 
 proc remind*(m:var Model)
 
+const copiedNotice* = "已复制"
+
+proc messageDraftIssue*(draft:string):string =
+  if unicode.strip(draft)=="": "请输入消息，不能只有空白"
+  elif draft.runeLen>4000: "消息最多 4000 字"
+  else: ""
+
+proc draftNoticeReplaceable*(m:Model):bool =
+  m.note in ["",copiedNotice] or m.note == m.draft.messageDraftIssue
+
+proc draftWriteLocked*(m:Model):bool =
+  m.phase==posting or m.checkFrom==posting
+
 proc sendMessage*(m:var Model,confirmed=false) =
   if m.panel == documentsPanel: return
   if m.reminderIntent:
     m.remind()
     return
   if not m.canSend: return
-  if m.draft.len == 0 or m.draft.isSpace or m.draft.runeLen > 4000:
-    m.note = "请输入 1–4000 字的消息"
+  let issue=m.draft.messageDraftIssue
+  if issue!="":
+    if m.draftNoticeReplaceable: m.note=issue
     return
   if m.material.name != "" and (m.material.destination == "" or m.material.routing != m.sessionChoice.routing):
     m.panel = attachment
@@ -623,7 +637,7 @@ proc sendMessage*(m:var Model,confirmed=false) =
 
 proc remind*(m:var Model) =
   if m.phase!=idle or m.panel == documentsPanel or not m.ready or m.older or m.checkFrom!=idle or m.running or
-     m.token=="" or m.material.name!="" or m.quote!="" or m.draft.isSpace or m.draft.runeLen notin 1..4000:
+     m.token=="" or m.material.name!="" or m.quote!="" or m.draft.messageDraftIssue!="":
     m.note="请输入纯文字提醒内容，不能附带材料或引用"
     return
   m.scope.message=newId()
@@ -797,6 +811,9 @@ proc apply(m: var Model, u: Update) =
         m.reconcile(phase,documentFeedback(u.status,u.code,docPreview) & "；未自动重试")
       else: m.reconcile(phase, "请求中断，请核对历史；未自动重发")
     of checking: m.note = "无法核对历史，请刷新后再发送"
+    of loadingPage:
+      m.pageReadFailed = true
+      m.note = if m.pageRequestOlder: "更早消息加载失败，可重试或回到最新" else: "最新消息加载失败，请刷新"
     of signingIn: m.note = "无法登录，请检查服务器地址、证书和账号"
     of rendering:
       m.note="无法转换：请检查本地文件、页码或大小。超时可重试或改用单页图片"
@@ -966,8 +983,10 @@ proc apply(m: var Model, u: Update) =
       m.roles=u.roles
       m.locate=u.target.id
       m.older=u.target.remote or u.target.before!=""
+    elif phase==loadingPage: m.older=m.pageRequestOlder
     m.page = u.page
     m.ready = true
+    m.pageReadFailed = false
     m.rememberChat()
     inc m.tail
     if phase == checking: m.checkedHistory()

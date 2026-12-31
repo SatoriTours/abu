@@ -102,6 +102,10 @@ static void walk(FILE *out, GtkWidget *widget, GtkWidget *root, char **needles) 
             fprintf(out,"editor\t%d\t%d\t%d\t%d\t%d\n",gtk_widget_has_focus(widget),
                     border.top,border.right,border.bottom,border.left);
         }
+        else if (gtk_widget_has_css_class(widget,"abu-editor")) {
+            fprintf(out,"locked-editor\t%d\n",gtk_widget_has_focus(widget));
+            bounds(out,"locked-edit",widget,root,NULL);
+        }
     }
     if (gtk_widget_has_css_class(widget,"abu-contact") && GTK_IS_OVERLAY(widget)) {
         const char *role=contact_name(widget);

@@ -87,8 +87,11 @@ def role_space(label, *, trailing):
     click(*probe.pixels(x, y))
 
 
-def quote(index):
-    row = probe.controls(app, "button", "引用")[index]
+def quote(question):
+    viewport = probe.ready(app, "scroll", "chat")
+    prompt, = [row for row in probe.controls(app, "label", question) if int(row[1]) >= int(viewport[1])]
+    bottom = int(prompt[2])+int(prompt[4])
+    row = next(row for row in probe.controls(app, "button", "引用") if 0 <= int(row[2])-bottom < 60)
     assert int(row[1]) > 900, ("reply-less quote is no longer right aligned", row)
     click(*probe.pixels(*probe.point(row)))
 
@@ -217,7 +220,7 @@ with tempfile.TemporaryDirectory(prefix="abu-gtk-chat-") as directory, fixture.s
         time.sleep(.5)
         before_posts = (fixture.calls.count(("POST", "/api/chat/messages")),
                         fixture.calls.count(("POST", "/api/chat/replies/stream")))
-        quote(1)  # u1 is the middle unanswered turn.
+        quote(quote_rows[1]["content"])
         click(*composer())
         enter("quote-u1")
         xd("key", "Return")
@@ -240,7 +243,7 @@ with tempfile.TemporaryDirectory(prefix="abu-gtk-chat-") as directory, fixture.s
         time.sleep(.5)
         before_posts = (fixture.calls.count(("POST", "/api/chat/messages")),
                         fixture.calls.count(("POST", "/api/chat/replies/stream")))
-        quote(-1)  # q5 is the latest unanswered turn.
+        quote(cancel_rows[-1]["content"])
         click(*composer())
         enter("r3-keep-draft")
         tap("取消引用")
@@ -267,7 +270,7 @@ with tempfile.TemporaryDirectory(prefix="abu-gtk-chat-") as directory, fixture.s
         time.sleep(.5)
         before_posts = (fixture.calls.count(("POST", "/api/chat/messages")),
                         fixture.calls.count(("POST", "/api/chat/replies/stream")))
-        quote(-1)
+        quote(quote_rows2[-1]["content"])
         click(*composer())
         enter("r3-single-quote")
         xd("key", "Return")
