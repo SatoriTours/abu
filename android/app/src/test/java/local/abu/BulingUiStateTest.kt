@@ -3,14 +3,19 @@ package local.abu
 import local.abu.data.Bot
 import local.abu.data.BotAvatar
 import local.abu.data.ChatMessage
+import local.abu.data.GroupItem
+import local.abu.data.GroupLine
+import local.abu.ui.ChatSession
+import local.abu.ui.model.ConversationItem
 import local.abu.ui.model.findMessageSnippet
 import local.abu.ui.model.formatChatDayHeader
+import local.abu.ui.model.formatChatTime
 import local.abu.ui.model.formatRelativeChatTime
 import local.abu.ui.model.formatShortClock
 import local.abu.ui.model.formatTimeGreeting
 import local.abu.ui.model.sendableChatText
 import local.abu.ui.model.shouldShowTimeHeader
-import local.abu.ui.model.sortBotsByActivity
+import local.abu.ui.model.sortConversations
 import local.abu.ui.theme.ThemeMode
 import local.abu.ui.theme.ThemePreference
 import java.time.Instant
@@ -100,27 +105,50 @@ class BulingUiStateTest {
     }
 
     @Test
-    fun sortBotsByActivityKeepsAbuPinnedAndOrdersOthersByLatestMessage() {
+    fun outOfCalendarInstantsAreSafeInListsAndHistory() {
+        val now = Instant.parse("2027-01-01T00:00:00Z")
+        val zone = ZoneOffset.UTC
+        for (stamp in listOf(Instant.MIN.toString(), Instant.MAX.toString())) {
+            assertEquals("", formatChatTime(stamp))
+            assertEquals("", formatRelativeChatTime(stamp, now, zone))
+            assertEquals("", formatShortClock(stamp, zone))
+            assertEquals("", formatChatDayHeader(stamp, now, zone))
+            assertFalse(shouldShowTimeHeader(null, stamp, zone))
+            assertTrue(shouldShowTimeHeader(stamp, now.toString(), zone))
+        }
+        assertEquals("刚刚", formatRelativeChatTime("2026-12-31T23:59:01Z", now, zone))
+        assertEquals("昨天", formatRelativeChatTime("2026-12-31T23:59:00Z", now, zone))
+        assertEquals("00:00", formatRelativeChatTime("2027-01-01T00:00:01Z", now, zone))
+    }
+
+    @Test
+    fun mixedConversationsKeepAbuPinnedAndBreakTiesByKindThenInputOrder() {
         val abu = Bot("abu", "阿布", "", BotAvatar.ABU, 1)
         val leaf = Bot("leaf", "小叶", "", BotAvatar.LEAF, 1)
         val flame = Bot("flame", "小火", "", BotAvatar.FLAME, 1)
         val wave = Bot("wave", "小浪", "", BotAvatar.WAVE, 1)
-        val sorted = sortBotsByActivity(
-            listOf(abu, leaf, flame, wave),
-            mapOf(
-                "abu" to "2026-11-20T08:00:00Z",
-                "leaf" to null,
-                "flame" to "2026-11-24T12:00:00Z",
-                "wave" to "2026-11-24T18:30:00Z",
-            ),
+        val chats = ChatSession("test")
+        fun row(bot: Bot, stamp: String? = null): ConversationItem.Private {
+            val chat = chats.forBot(bot.id)
+            if (stamp != null) chat.update(ChatMessage(bot.id, "预览", stamp, botId = bot.id))
+            return ConversationItem.Private(bot, chat)
+        }
+        fun group(id: String, at: String) = GroupItem(id, "读书群", "", "",
+            GroupLine(1, "message", "小叶", "分享书单", "", "", at))
+        val noon = "2026-11-24T12:00:00Z"
+        val sorted = sortConversations(
+            listOf(row(leaf), row(flame, noon), row(abu, "2026-11-20T08:00:00Z"),
+                row(wave, "2026-11-24T18:30:00Z"), row(leaf.copy(id = "tie"), noon)),
+            listOf(group("leaf", "invalid"), group("second", noon), group("leaf", noon), group("bad", "invalid"),
+                group("before", "1969-01-01T00:00:00Z"), group("new", "2026-12-01T00:00:00Z")),
         )
-        assertEquals(listOf("abu", "wave", "flame", "leaf"), sorted.map { it.id })
-
-        val withoutHistory = sortBotsByActivity(
-            listOf(abu, leaf, flame),
-            mapOf("leaf" to "bad-ts", "flame" to null),
-        )
-        assertEquals(listOf("abu", "leaf", "flame"), withoutHistory.map { it.id })
+        assertEquals(listOf("private:abu", "group:new", "private:wave", "private:flame", "private:tie",
+            "group:leaf", "group:second", "group:before", "private:leaf", "group:bad"), sorted.map { it.key })
+        assertEquals(5, sorted.count { it.match(chats, "读书") != null })
+        assertEquals(5, sorted.count { it.match(chats, "书单") != null })
+        val withoutHistory = sortConversations(listOf(row(abu), row(leaf, "bad-ts"),
+            row(flame, "")), emptyList())
+        assertEquals(listOf("private:abu", "private:leaf", "private:flame"), withoutHistory.map { it.key })
     }
 
     @Test

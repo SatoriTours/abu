@@ -12,10 +12,69 @@ suite "Abu desktop protocol":
     doc["sessions"] = %*[row]
     doc["cursor"] = %"x&botId=leaf"
     expect ValueError: discard doc.chatSnapshot("abu")
+    doc["cursor"] = %"c1"
+    row["version"] = %"v/2"
+    expect ValueError: discard doc.chatSnapshot("abu")
+
+  test "sync indexes unordered sessions, compares by content and clears on switch":
+    let home = %*{"botId":"abu","sessionId":"default","version":"v1","unread":false}
+    let other = %*{"botId":"abu","sessionId":"work","version":"v2","unread":true}
+    let doc = %*{"cursor":"c1","directory":"d1","sessions":[other,home]}
+    let snapshot = doc.chatSnapshot("abu")
+    check snapshot.anyUnread and snapshot.isUnread("work") and not snapshot.isUnread("default")
+    check snapshot.revision("work") == ChatRevision(version:"v2",unread:true)
+    check snapshot.revision("missing") == ChatRevision()
+    check not snapshot.isUnread("missing")
+    doc["sessions"] = %*[home,other]
+    check snapshot == doc.chatSnapshot("abu")
+    other["version"] = %"v3"
+    check snapshot != doc.chatSnapshot("abu")
+    doc["sessions"] = %*[other]
+    expect ValueError: discard doc.chatSnapshot("abu")
+    doc["sessions"] = %*[home]
+    check not doc.chatSnapshot("abu").anyUnread
+    var m = Model(sync:snapshot,scope:Scope(bot:"abu",session:"default"))
+    m.selectChat("abu","work")
+    check not m.sync.anyUnread and not m.sync.isUnread("work") and m.sync.revision("work") == ChatRevision()
+    check snapshot.revision("work").unread
+
+  test "history trims Unicode whitespace, groups stably and clears text separately":
+    var m = Model(scope:Scope(session:"b"),sessions: @[
+      Choice(id:"a",label:"Plan A"), Choice(id:"b",label:"PLAN B"),
+      Choice(id:"c",label:"plan C",pinned:true), Choice(id:"d",label:"Plan D",pinned:true),
+      Choice(id:"e",label:"Plan E",archived:true,favorite:true), Choice(id:"f",label:"Other",archived:true),
+      Choice(id:"g",label:"Other")])
+    m.historyFilter.text="　pLaN \t"
+    check m.historySections == (current: @[1],others: @[2,3,0])
+    m.historyFilter.text="　 "
+    check m.historySections.others == @[2,3,0,6]
+    m.historyFilter=HistoryFilter(text:"absent",archived:true,favorites:true)
+    check m.historySections.others.len==0 and m.historySections.current.len==0
+    m.historyFilter.clear()
+    check m.historyFilter == HistoryFilter(reset:1,archived:true,favorites:true)
+    check m.historySections.others == @[4]
+    m.historyFilter.clear(all=true)
+    check m.historyFilter == HistoryFilter(reset:2)
+    check m.historySections == (current: @[1],others: @[2,3,0,6])
+
+  test "history trims both Unicode edges and preserves literal internal spaces":
+    var m = Model(sessions: @[Choice(id:"a",label:"Plan\u3000Öffnen"),
+      Choice(id:"b",label:"Plan Öffnen"), Choice(id:"c",label:"Plan  Öffnen"),
+      Choice(id:"d",label:"其他")])
+    for query in ["Plan\u3000", "\u3000Plan", " \u00A0pLaN\u2009\t\u3000", "öffNEN\u3000"]:
+      m.historyFilter.text=query
+      check m.historySections.others == @[0,1,2]
+    for query in ["", "\u3000", "\t\u00A0\u2009 \u3000"]:
+      m.historyFilter.text=query
+      check m.historySections.others == @[0,1,2,3]
+    for i,space in ["\u3000"," ","  "]:
+      m.historyFilter.text="\u2002PLAN" & space & "öffnen\u3000"
+      check m.historySections.others == @[int(i)]
 
   test "unavailable, failed, older or covered pages never request a native tail check":
     var m=Model(ready:true,scope:Scope(bot:"abu",session:"default"),page:Page(rows: @[Message(id:"m")]))
-    m.sync.sessions= @[ChatRevision(session:"default",unread:true,version:"v1")]
+    m.sync=chatSnapshot(%*{"cursor":"c","directory":"d","sessions":[
+      {"botId":"abu","sessionId":"default","version":"v1","unread":true}]},"abu")
     check m.wantsChatReceipt
     m.ready=false
     check not m.wantsChatReceipt

@@ -411,56 +411,53 @@ proc newChatButton(m:Model,store:Store,key:string):Node =
     variant=UiVariant.outline,size=UiSize.sm,icon=ButtonIcon.edit,
     disabled=m.phase!=idle or m.navigationLocked or m.sessions.len==0)
 
-proc historyItem(item:Choice,m:Model,store:Store):Node =
-  let current=item.id==m.scope.session
+proc historyItem(item:Choice,current:bool,sync:ChatSnapshot,store:Store):Node =
+  let id=item.id
   let pick=action(store):
     if model.phase!=idle or model.navigationLocked:return
     if current:model.goBack()
-    else:model.choose(model.scope.bot,item.id)
+    else:model.choose(model.scope.bot,id)
   var label=item.label.short(17)
   if item.pinned: label = "置顶 · " & label
   if item.favorite: label = "★ " & label
   if item.archived: label = "归档 · " & label
-  if m.sync.revision(item.id).unread:label="● 未读 · " & label
-  if item.label=="新对话" and item.id!="default":label.add " · " & item.id.short(4)
-  leaf.button(label,key="session-" & item.id,variant=(if current:"secondary" else:"ghost"),
+  if sync.isUnread(id):label="● 未读 · " & label
+  if item.label=="新对话" and id!="default":label.add " · " & id.short(4)
+  leaf.button(label,key="session-" & id,variant=(if current:"secondary" else:"ghost"),
     leading=true,styles=wide,icon=(if current:ButtonIcon.check else:ButtonIcon.none),onClick=pick)
 
 proc history(m:Model,store:Store):Node =
-  let field=ui.input(m.filter,key="filter",placeholder="筛选历史记录",resetToken=m.filterReset,
-    onChange=action(store,(model.filter=e.value)))
+  let filters {.cursor.}=m.historyFilter
+  let field=ui.input(filters.text,key="filter",placeholder="筛选历史记录",resetToken=filters.reset,
+    onChange=action(store,(model.historyFilter.text=e.value)))
   var layout=field.styles
   layout["width"]="0"
   layout["flex_grow"]="1"
   let filter=core.ui(field.kind,key=field.key,text=field.text,placeholder=field.placeholder,
     styles=layout,attributes=field.attributes,onChange=field.handler(change))
   let clear=iconKey("清除筛选词","clear-filter",ButtonIcon.close,
-    action(store,(model.filter="";inc model.filterReset)),m.filter=="")
-  let archived=gallery.button((if m.showArchived: "查看活跃会话" else: "已归档"),
-    action(store,(model.showArchived=not model.showArchived)),"archived",
-    variant=(if m.showArchived:UiVariant.secondary else:UiVariant.ghost),size=UiSize.sm,icon=ButtonIcon.notebook)
-  let favorites=gallery.button((if m.showFavorites: "显示全部" else: "仅收藏"),
-    action(store,(model.showFavorites=not model.showFavorites)),"favorites",
-    variant=(if m.showFavorites:UiVariant.secondary else:UiVariant.ghost),size=UiSize.sm,icon=ButtonIcon.star)
+    action(store,model.historyFilter.clear()),filters.text=="")
+  let archived=gallery.button((if filters.archived: "查看活跃会话" else: "已归档"),
+    action(store,(model.historyFilter.archived=not model.historyFilter.archived)),"archived",
+    variant=(if filters.archived:UiVariant.secondary else:UiVariant.ghost),size=UiSize.sm,icon=ButtonIcon.notebook)
+  let favorites=gallery.button((if filters.favorites: "显示全部" else: "仅收藏"),
+    action(store,(model.historyFilter.favorites=not model.historyFilter.favorites)),"favorites",
+    variant=(if filters.favorites:UiVariant.secondary else:UiVariant.ghost),size=UiSize.sm,icon=ButtonIcon.star)
   var items= @[row(@[newChatButton(m,store,"new"),returnToChat(store)],key="actions",styles=line),
     row(@[filter,clear],key="filter-row",styles=line),
     row(@[archived,favorites],key="filters",styles=line),divider("history-filter-rule")]
-  let query=unicode.toLower(m.filter)
-  var sections:array[bool,array[bool,seq[Node]]]
-  for item in m.sessions:
-    if item.archived == m.showArchived and (not m.showFavorites or item.favorite) and
-        (query=="" or query in unicode.toLower(item.label)):
-      sections[item.id==m.scope.session][item.pinned].add historyItem(item,m,store)
-  for current in [true,false]:
-    if sections[current][true].len+sections[current][false].len>0:
-      items.add text(if current:"当前对话" else:"其他对话",key="group-" & $current,variant="secondary")
-      items.add sections[current][true]
-      items.add sections[current][false]
-  if items.len==4:
+  let sections=m.historySections()
+  if sections.current.len==0 and sections.others.len==0:
     items.add text("没有匹配的会话",key="empty",variant="secondary")
-    if m.filter!="" or m.showArchived or m.showFavorites:
-      items.add chip("重置筛选","reset-filters",ButtonIcon.restore,action(store,(
-        model.filter="";model.showArchived=false;model.showFavorites=false;inc model.filterReset)))
+    if filters.text!="" or filters.archived or filters.favorites:
+      items.add chip("重置筛选","reset-filters",ButtonIcon.restore,action(store,model.historyFilter.clear(all=true)))
+  template addSection(rows:untyped,current:bool) =
+    if rows.len>0:
+      items.add text(if current:"当前对话" else:"其他对话",key="group-" & $current,variant="secondary")
+      for i in rows:
+        items.add historyItem(m.sessions[i],current,m.sync,store)
+  addSection(sections.current,true)
+  addSection(sections.others,false)
   ui.sheet(m.roles.label(m.scope.bot).short(9) & " · 历史记录",true,items,
     key="history",width=336,onDismiss=action(store,model.goBack()))
 
@@ -887,7 +884,7 @@ proc conversation(m:Model,store:Store,keepEditor:bool):Node =
   headTools.add iconKey("查找消息","search",ButtonIcon.search,find,busy)
   let showHistory=action(store):
     if model.phase!=idle or model.navigationLocked:return
-    model.filter=""
+    model.historyFilter.clear()
     model.panel=historyPanel
   let historyLabel=if m.sync.anyUnread:"● 未读" elif small:"历史记录" else:"历史"
   headTools.add (if small and not m.sync.anyUnread:iconKey(historyLabel,"history-button",ButtonIcon.clock,showHistory,busy)

@@ -72,25 +72,52 @@ def exercise(app, win, probe):
     assert marker(TAIL)[2] == "1"
     print("GTK: composing Chinese and rejecting spaces leaves the reading anchor in place", flush=True)
 
+    calls = len(fixture.calls)
     tap("历史记录")
     field = "筛选历史记录"
     probe.click(app, win, "entry", field, modal=True)
-    type_text("pIN")
+    type_text("  pIN  ")
     results = [row[-1] for row in probe.controls(app, "button", modal=True) if "Pin" in row[-1]]
     assert results == ["置顶 · Pin Alpha", "置顶 · Pin Beta", "Pin Regular"], results
+    type_chinese("\u3000")
+    assert [row[-1] for row in probe.controls(app, "button", modal=True) if "Pin" in row[-1]] == results
+    assert not probe.controls(app, "button", "默认对话", modal=True)
+    shot(probe.window, "dark-420-history-filter")
     tap("清除筛选词", modal=True)
     probe.ready(app, "button", "默认对话", modal=True)
-    assert not probe.controls(app, "button", "Archive", modal=True)
+    assert not probe.controls(app, "button", "归档 · Archive", modal=True)
     tap("已归档", modal=True)
+    probe.ready(app, "button", "归档 · Archive", modal=True)
     tap("仅收藏", modal=True)
+    probe.click(app, win, "entry", field, modal=True)
+    type_text("absent")
+    tap("清除筛选词", modal=True)
+    probe.ready(app, "button", "清除筛选词", enabled=False, modal=True)
+    probe.ready(app, "button", "查看活跃会话", modal=True)
+    probe.ready(app, "button", "显示全部", modal=True)
     probe.ready(app, "label", "没有匹配的会话", modal=True)
+    probe.click(app, win, "entry", field, modal=True)
+    type_text("absent")
     shot(probe.window, "dark-420-history-empty")
     tap("重置筛选", modal=True)
+    probe.ready(app, "button", "清除筛选词", enabled=False, modal=True)
     probe.ready(app, "button", "默认对话", modal=True)
     tap("返回聊天", modal=True)
+    # Restoring focus can trigger the legacy server's foreground GET.
+    assert not [call for call in fixture.calls[calls:] if call[1].startswith("/api/chat/")]
     xd("windowfocus", win)
     assert marker(DRAFT)[2] == "1"
     shot(win, "dark-420-draft")
+
+    tap("历史记录")
+    tap("置顶 · Pin Alpha", modal=True)
+    xd("windowfocus", win)
+    probe.ready(app, "label", "Pin Alpha")
+    tap("历史记录")
+    tap("默认对话", modal=True)
+    xd("windowfocus", win)
+    probe.ready(app, "button", "发送")
+    assert marker(DRAFT)[2] == "1"
 
     probe.click(app, win, "edit")
     xd("key", "End", "shift+Return")

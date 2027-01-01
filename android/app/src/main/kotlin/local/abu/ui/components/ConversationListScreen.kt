@@ -6,7 +6,8 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
@@ -30,11 +31,8 @@ import local.abu.data.GroupItem
 import local.abu.ui.ChatSession
 import local.abu.ui.model.BotsState
 import local.abu.ui.model.ConversationItem
-import local.abu.ui.model.findMessageSnippet
-import local.abu.ui.model.formatPreview
-import local.abu.ui.model.formatRelativeChatTime
-import local.abu.ui.model.searchPreview
-import local.abu.ui.model.sortBotsByActivity
+import local.abu.ui.model.relativeChatTime
+import local.abu.ui.model.sortConversations
 import local.abu.ui.navigation.AppNavigationState
 import java.time.Instant
 import java.time.ZoneId
@@ -50,37 +48,27 @@ internal fun ConversationListScreen(
     val colors = MaterialTheme.colorScheme
     val focus = remember { FocusRequester() }
     val keyboard = LocalSoftwareKeyboardController.current
-    var rowMenuBotId by remember { mutableStateOf<String?>(null) }
+    var rowMenuBotId by remember(chats) { mutableStateOf<String?>(null) }
     var shareBotId by remember(chats) { mutableStateOf<String?>(null) }
     var headerMenuOpen by remember { mutableStateOf(false) }
     var now by remember { mutableStateOf(Instant.now()) }
     LaunchedEffect(Unit) {
         while (true) { delay(30_000); now = Instant.now() }
     }
-    val zone = ZoneId.systemDefault()
-    val sortedBots = sortBotsByActivity(
-        state.bots,
-        state.bots.associate { bot -> bot.id to chats.forBot(bot.id).messages.lastOrNull()?.createdAt },
-    )
     val query = nav.searchQuery.trim()
-    val rows = sortedBots.mapNotNull { bot ->
+    val privateRows = state.bots.map { bot ->
         val chat = chats.forBot(bot.id)
-        val snippet = if (query.isNotEmpty()) findMessageSnippet(chats.allLoadedMessagesForBot(bot.id), query) else null
-        val preview = snippet?.let { searchPreview(it, query) } ?: formatPreview(chat.messages)
-        val item = ConversationItem(bot.id, bot.name, bot.id == "abu", preview,
-            formatRelativeChatTime(chat.messages.lastOrNull()?.createdAt, now = now, zone = zone))
-        val matches = item.matchesQuery(query) || bot.instructions.contains(query, ignoreCase = true) ||
-            (bot.id == "abu" && query.equals("Abu", true))
-        if (query.isEmpty() || matches || snippet != null) Triple(bot, chat, item) else null
+        remember(bot, chat, chat.messages.lastOrNull()) { ConversationItem.Private(bot, chat) }
     }
-    val active = rows.filter { it.third.isPinned }
-    val groupMatches = groups.filter { query.isEmpty() || it.title.contains(query, ignoreCase = true) ||
-        groupPreview(it).contains(query, ignoreCase = true) }
-    val privateRows = rows.filterNot { it.third.isPinned }.associateBy { "private:${it.first.id}" }
-    val groupRows = groupMatches.associateBy { "group:${it.id}" }
-    val entries = (privateRows.keys + groupRows.keys).sortedByDescending { key ->
-        val stamp = privateRows[key]?.second?.messages?.lastOrNull()?.createdAt ?: groupRows[key]?.latest?.at
-        stamp?.let { runCatching { Instant.parse(it) }.getOrNull() } ?: Instant.MIN
+    val entries = remember(privateRows, groups) { sortConversations(privateRows, groups) }
+    val rows = if (query.isEmpty()) entries else entries.mapNotNull { entry ->
+        val match by remember(chats, entry, query) { derivedStateOf { entry.match(chats, query) } }
+        match
+    }
+    val listState = key(chats, nav.searchOpen) { rememberLazyListState() }
+    fun updateSearch(value: String) {
+        nav.updateSearch(value)
+        listState.requestScrollToItem(0)
     }
     val searchHint = if (onGroups != null || groups.isNotEmpty()) "搜索角色、消息或群聊" else "搜索角色或消息"
 
@@ -90,12 +78,13 @@ internal fun ConversationListScreen(
 
     LazyColumn(
         Modifier.fillMaxSize().imePadding().widthIn(max = 720.dp),
+        state = listState,
         contentPadding = PaddingValues(horizontal = 20.dp, vertical = 16.dp),
         verticalArrangement = Arrangement.spacedBy(0.dp),
     ) {
-        item {
+        val header: @Composable () -> Unit = {
             Row(
-                Modifier.fillMaxWidth().padding(bottom = 14.dp),
+                Modifier.fillMaxWidth().background(colors.background).padding(bottom = 14.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 if (nav.searchOpen) {
@@ -107,7 +96,7 @@ internal fun ConversationListScreen(
                     }
                     AbuSearchPill(
                         value = nav.searchQuery,
-                        onValueChange = nav::updateSearch,
+                        onValueChange = ::updateSearch,
                         placeholder = searchHint,
                         contentDescription = searchHint,
                         focusRequester = focus,
@@ -115,7 +104,7 @@ internal fun ConversationListScreen(
                         trailing = {
                             if (nav.searchQuery.isNotEmpty()) {
                                 IconButton(
-                                    onClick = { nav.updateSearch(""); focus.requestFocus() },
+                                    onClick = { updateSearch(""); focus.requestFocus() },
                                     modifier = Modifier.size(48.dp),
                                 ) {
                                     Icon(
@@ -186,9 +175,10 @@ internal fun ConversationListScreen(
                 }
             }
         }
+        if (nav.searchOpen) stickyHeader { header() } else item { header() }
         item {
             if (query.isNotEmpty()) {
-                Text("搜索结果 · ${rows.size + groupMatches.size}", style = MaterialTheme.typography.labelMedium,
+                Text("搜索结果 · ${rows.size}", style = MaterialTheme.typography.labelMedium,
                     color = colors.onSurfaceVariant, modifier = Modifier.padding(bottom = 4.dp))
             }
         }
@@ -196,8 +186,8 @@ internal fun ConversationListScreen(
             !state.hasToken -> "请先登录家庭账号。"
             state.error != null -> state.error
             state.busy -> "正在读取角色…"
-            rows.isEmpty() && groupMatches.isEmpty() && query.isNotEmpty() -> "没有匹配的对话，试试其他关键词。"
-            state.loaded && rows.isEmpty() && groupMatches.isEmpty() -> "还没有角色。点右上方的加号开始对话。"
+            rows.isEmpty() && query.isNotEmpty() -> "没有匹配的对话，试试其他关键词。"
+            state.loaded && rows.isEmpty() -> "还没有角色。点右上方的加号开始对话。"
             state.bots.size >= 32 -> "角色已达 32 个。"
             else -> null
         }
@@ -211,17 +201,16 @@ internal fun ConversationListScreen(
                 }
             }
         } }
-        items(active, key = { "private:${it.first.id}" }) { entry ->
-            ConversationRow(entry, chats, state, nav, keyboard, rowMenuBotId,
-                { rowMenuBotId = it }, { shareBotId = it }, onChat, colors)
-        }
-        if (query.isEmpty() && entries.isNotEmpty()) item { GroupLabel("最近对话", colors) }
-        items(entries, key = { it }) { key ->
-            val group = groupRows[key]
-            if (group != null) {
-                GroupConversationRow(group, now, zone, keyboard, onGroup, colors)
-            } else {
-                ConversationRow(privateRows.getValue(key), chats, state, nav, keyboard, rowMenuBotId,
+        val firstRecent = if (rows.firstOrNull()?.isPinned == true) 1 else 0
+        itemsIndexed(rows, key = { _, row -> row.key }) { index, row ->
+            if (query.isEmpty() && index == firstRecent) GroupLabel("最近对话", colors)
+            val time = row.activity.relativeChatTime(now, ZoneId.systemDefault())
+            when (row) {
+                is ConversationItem.Group -> GroupConversationRow(row, time, keyboard, {
+                    nav.closeSearch()
+                    onGroup(it)
+                }, colors)
+                is ConversationItem.Private -> ConversationRow(row, time, chats, state, nav, keyboard, rowMenuBotId,
                     { rowMenuBotId = it }, { shareBotId = it }, onChat, colors)
             }
         }
@@ -233,15 +222,6 @@ private fun GroupLabel(label: String, colors: ColorScheme) {
     Text(label, style = MaterialTheme.typography.labelMedium, color = colors.onSurfaceVariant,
         modifier = Modifier.padding(top = 16.dp, bottom = 2.dp))
 }
-
-private fun groupPreview(group: GroupItem): String = group.latest?.let { line ->
-    val content = if (line.kind == "decision") when (line.state) {
-        "busy" -> "模型繁忙，本条未生成"
-        "interrupted" -> "本条模型处理已中断"
-        else -> "本条模型处理失败"
-    } else line.text.lineSequence().firstOrNull().orEmpty().ifBlank { line.attachment?.name.orEmpty() }
-    "${line.author} · $content"
-} ?: "暂无消息"
 
 @Composable
 private fun UnreadBadge(text: String, colors: ColorScheme) {
@@ -259,13 +239,13 @@ private fun UnreadBadge(text: String, colors: ColorScheme) {
 
 @Composable
 private fun GroupConversationRow(
-    group: GroupItem,
-    now: Instant,
-    zone: ZoneId,
+    row: ConversationItem.Group,
+    time: String,
     keyboard: androidx.compose.ui.platform.SoftwareKeyboardController?,
     onGroup: (String) -> Unit,
     colors: ColorScheme,
 ) {
+    val group = row.group
     Row(
         Modifier
             .fillMaxWidth()
@@ -301,7 +281,6 @@ private fun GroupConversationRow(
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
-                val time = formatRelativeChatTime(group.latest?.at, now, zone)
                 if (time.isNotEmpty()) {
                     Text(
                         time,
@@ -320,7 +299,7 @@ private fun GroupConversationRow(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 Text(
-                    groupPreview(group),
+                    row.preview,
                     Modifier.weight(1f),
                     style = MaterialTheme.typography.bodyMedium,
                     color = colors.onSurfaceVariant,
@@ -336,12 +315,13 @@ private fun GroupConversationRow(
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun ConversationRow(
-    entry: Triple<local.abu.data.Bot, local.abu.ui.ChatState, ConversationItem>,
+    row: ConversationItem.Private, time: String,
     chats: ChatSession, state: BotsState, nav: AppNavigationState,
     keyboard: androidx.compose.ui.platform.SoftwareKeyboardController?, menuId: String?, setMenu: (String?) -> Unit,
     onShare: (String) -> Unit, onChat: (String) -> Unit, colors: ColorScheme,
 ) {
-    val (bot, chat, row) = entry
+    val bot = row.bot
+    val chat = row.chat
     val working = chat.replyActivity != null || chat.messages.lastOrNull()?.replyStatus == "running"
     val selected = row.isPinned
     val shape = RoundedCornerShape(if (selected) 16.dp else 12.dp)
@@ -377,7 +357,7 @@ private fun ConversationRow(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     Text(
-                        row.name,
+                        bot.name,
                         Modifier.weight(1f),
                         style = MaterialTheme.typography.titleMedium,
                         fontWeight = FontWeight.SemiBold,
@@ -385,9 +365,9 @@ private fun ConversationRow(
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
-                    if (row.timestamp.isNotEmpty()) {
+                    if (time.isNotEmpty()) {
                         Text(
-                            row.timestamp,
+                            time,
                             Modifier.widthIn(max = 64.dp),
                             style = MaterialTheme.typography.labelSmall,
                             color = if (selected) colors.onSecondaryContainer.copy(alpha = 0.65f) else colors.onSurfaceVariant,
@@ -405,7 +385,7 @@ private fun ConversationRow(
                     Text(
                         when {
                             working -> "正在生成回复…"
-                            row.lastMessagePreview.isNotEmpty() -> row.lastMessagePreview
+                            row.preview.isNotEmpty() -> row.preview
                             chat.busy -> "正在读取记录…"
                             chat.error != null -> "记录未读取，打开后可刷新"
                             chat.historyLoaded -> "还没有对话，来聊聊吧"

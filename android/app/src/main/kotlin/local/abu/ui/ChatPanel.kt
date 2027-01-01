@@ -29,6 +29,7 @@ import local.abu.ui.model.PendingSend
 import local.abu.ui.model.PendingSendStore
 import local.abu.data.ChatException
 import local.abu.ui.model.detectReminderIntent
+import local.abu.ui.model.findMessageSnippet
 import local.abu.ui.model.memoryCommandBody
 import local.abu.ui.model.newChatTextError
 import local.abu.ui.model.sendableChatText
@@ -43,7 +44,7 @@ internal class ChatSession(
     private val memoryStore: PendingMemoryStore? = null,
     private val collabStore: PendingCollaborationStore? = null,
 ) {
-    private val conversations = mutableMapOf<Pair<String, String>, ChatState>()
+    private val conversations = mutableStateMapOf<String, Map<String, ChatState>>()
     private val activeSessions = mutableStateMapOf<String, String>()
     private val botSessions = mutableStateMapOf<String, List<ChatSessionInfo>>()
 
@@ -137,10 +138,16 @@ internal class ChatSession(
     fun setSessions(botId: String, sessions: List<ChatSessionInfo>) {
         invalidateDirectory(botId)
         botSessions[botId] = sessions
-        val current = activeSessionId(botId)
-        if (sessions.none { it.id == current }) {
+        val ids = sessions.mapTo(HashSet()) { it.id }
+        if (activeSessionId(botId) !in ids) {
             activeSessions[botId] = DEFAULT_SESSION_ID
         }
+        // Only a complete directory can retire missing histories. Keep local drafts and pending sends.
+        val loaded = conversations[botId] ?: return
+        val missing = loaded.keys - ids
+        if (missing.isEmpty()) return
+        conversations[botId] = loaded - missing
+        missing.forEach { loaded.getValue(it).retire() }
     }
 
     // Legacy installs kept one unscoped draft per role/session. Only the restored incumbent
@@ -161,18 +168,18 @@ internal class ChatSession(
 
     fun forBot(botId: String): ChatState = forSession(botId, activeSessionId(botId))
 
-    fun forSession(botId: String, sessionId: String): ChatState =
-        conversations.getOrPut(botId to sessionId) {
-            ChatState(
-                botId = botId,
-                sessionId = sessionId,
-                readPending = pendingStore?.let { store -> { store.read(botId, sessionId) } },
-                writePending = { old, next -> pendingStore?.replace(botId, sessionId, old, next) },
-                initialDraft = loadDraft(botId, sessionId),
-                onDraftChanged = { draft -> drafts.save(draftBot(botId), sessionId, draft) },
-                onDraftConfirmed = { revision -> drafts.clearConfirmed(draftBot(botId), sessionId, revision) },
-            )
-        }
+    fun forSession(botId: String, sessionId: String): ChatState {
+        val loaded = conversations[botId].orEmpty()
+        return loaded[sessionId] ?: ChatState(
+            botId = botId,
+            sessionId = sessionId,
+            readPending = pendingStore?.let { store -> { store.read(botId, sessionId) } },
+            writePending = { old, next -> pendingStore?.replace(botId, sessionId, old, next) },
+            initialDraft = loadDraft(botId, sessionId),
+            onDraftChanged = { draft -> drafts.save(draftBot(botId), sessionId, draft) },
+            onDraftConfirmed = { revision -> drafts.clearConfirmed(draftBot(botId), sessionId, revision) },
+        ).also { conversations[botId] = loaded + (sessionId to it) }
+    }
 
     fun memory(bot: String) = ChatMemoryState(bot,
         readPending = memoryStore?.let { { it.read(bot) } },
@@ -184,21 +191,25 @@ internal class ChatSession(
         writePending = { old, next -> collabStore?.replace(bot, session, old, next) },
     )
 
-    fun allLoadedMessagesForBot(botId: String): List<ChatMessage> {
-        val currentId = activeSessionId(botId)
-        val merged = mutableListOf<ChatMessage>()
-        conversations.forEach { (key, state) ->
-            if (key.first == botId && key.second != currentId) {
-                merged += state.messages
-            }
+    fun findLoadedSnippet(botId: String, query: String): String? {
+        if (query.isBlank()) return null
+        val loaded = conversations[botId] ?: return null
+        val current = loaded[activeSessionId(botId)]
+        if (current != null) findMessageSnippet(current.messages, query)?.let { return it }
+        // Preserve reverse loading order, independently of the server directory order.
+        if (loaded.size == 1 && current != null) return null
+        for (other in loaded.values.reversed()) {
+            if (other !== current) findMessageSnippet(other.messages, query)?.let { return it }
         }
-        conversations[botId to currentId]?.let { merged += it.messages }
-        return merged
+        return null
     }
 
     fun removeSession(botId: String, sessionId: String) {
         invalidateDirectory(botId)
-        conversations.remove(botId to sessionId)?.retire()
+        conversations[botId]?.let { loaded ->
+            loaded[sessionId]?.retire()
+            conversations[botId] = loaded - sessionId
+        }
         collabStore?.removeSession(botId, sessionId)
         pendingStore?.removeSession(botId, sessionId)
         drafts.removeSession(draftBot(botId), sessionId)
@@ -212,8 +223,7 @@ internal class ChatSession(
     }
 
     fun removeBot(botId: String) {
-        val keys = conversations.keys.filter { it.first == botId }
-        keys.forEach { key -> conversations.remove(key)?.retire() }
+        conversations.remove(botId)?.values?.forEach { it.retire() }
         snapshots.remove(botId)
         invalidateDirectory(botId)
         activeSessions.remove(botId)
@@ -226,7 +236,7 @@ internal class ChatSession(
     }
 
     fun cancelAll() {
-        conversations.values.forEach { it.retire() }
+        conversations.values.forEach { loaded -> loaded.values.forEach { it.retire() } }
         conversations.clear()
         snapshots.clear()
         directoryGeneration.clear()

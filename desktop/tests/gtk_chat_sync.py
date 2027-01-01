@@ -76,10 +76,16 @@ try:
     wait_for(lambda: unread() == {"work"})
     print("GTK: role deletion returned to abu; own draft and composer focus survived sync", flush=True)
     probe.click(app, window, "button", "● 未读")
-    probe.ready(app, "entry", "筛选历史记录", modal=True)
+    probe.click(app, window, "entry", "筛选历史记录", modal=True)
+    xd("type", "--delay", 15, " other ")
+    probe.ready(app, "button", "● 未读 · Other chat", modal=True)
     api("chat/messages", {"id": "covered", "content": "Behind the history panel"})
     time.sleep(2)
     assert unread() == {"work", "default"}
+    assert not probe.controls(app, "label", "当前对话", modal=True)
+    probe.click(app, window, "button", "清除筛选词", modal=True)
+    probe.ready(app, "button", "● 未读 · 默认对话", modal=True)
+    probe.ready(app, "button", "● 未读 · Other chat", modal=True)
     probe.click(app, window, "button", "关闭", modal=True)
     xd("windowfocus", window)  # Xvfb has no window manager to restore focus.
     wait_for(lambda: unread() == {"work"})

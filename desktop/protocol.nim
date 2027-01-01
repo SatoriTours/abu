@@ -70,6 +70,10 @@ type
   HistorySearch* = object
     bot*, fromTime*, toTime*, body*, cursor*: string
     local*, filtersOpen*, bookmarks*: bool
+  HistoryFilter* = object
+    text*: string
+    archived*, favorites*: bool
+    reset*: uint64
   DocumentArea* = enum temporaryDocs, libraryDocs
   DocumentOp* = enum noDocumentOp, docList, docRead, docSearch, docLoadFile,
     docUpload, docCopy, docDelete, docPreview, docFolderWrite, docMove
@@ -150,11 +154,13 @@ type
     before*: string
     configured*: bool
   ChatRevision* = object
-    session*, version*:string
+    version*:string
     unread*:bool
   ChatSnapshot* = object
     cursor*, directory*:string
-    sessions*:seq[ChatRevision]
+    anyUnread*:bool
+    # Build once, then share the read-only index across Leaf model copies.
+    sessions:TableRef[string,ChatRevision]
   Phase* = enum idle, signingIn, registering, loadingRoles, creatingRole, loadingSessions, creating, loadingPage,
     posting, streaming, stopping, checking, signingOut, loadingModels, renaming, deleting,
     clearing, removing, changingModel, editing, searching, locating, rendering, restoring, recovering, business, observing, following, documentWork, exporting, loadingSummary, handoffWork,
@@ -223,7 +229,7 @@ type
     handoffTarget*: LookupTicket
     roles*, sessions*, catalogItems*: seq[Choice]
     newModel*: ModelPreference
-    showArchived*, showFavorites*: bool
+    historyFilter*: HistoryFilter
     switchChoice*: Choice
     branchPart*, branchId*, branchAnswer*: string
     forwarding*: seq[string]
@@ -250,8 +256,7 @@ type
     remember*, storageFailed*, clearFailed*: bool
     pdfPath*, pageNumber*, editText*: string
     revision*: uint32
-    query*, filter*, title*, selected*, quote*, editId*, link*, locate*: string
-    filterReset*: uint64
+    query*, title*, selected*, quote*, editId*, link*, locate*: string
     material*: Material
     searchRange*: SearchRange
     partial*, compact*: bool
@@ -315,25 +320,62 @@ proc chatSnapshot*(j:JsonNode, bot:string):ChatSnapshot =
   require(validId(result.cursor) and validId(result.directory))
   let rows=j{"sessions"}
   require(rows!=nil and rows.kind==JArray and rows.len in 1..50)
-  var ids:HashSet[string]
+  result.sessions=newTable[string,ChatRevision](rows.len)
   for row in rows:
     let id=row.field("sessionId")
     let version=row.field("version")
-    require(row.field("botId")==bot and validId(id) and validId(version) and not ids.containsOrIncl(id))
-    result.sessions.add ChatRevision(session:id,version:version,unread:row.flag("unread"))
-  require("default" in ids)
+    require(row.field("botId")==bot and validId(id) and validId(version))
+    let revision=ChatRevision(version:version,unread:row.flag("unread"))
+    require(not result.sessions.hasKeyOrPut(id,revision))
+    result.anyUnread=result.anyUnread or revision.unread
+  require("default" in result.sessions)
+
+proc `==`*(a,b:ChatSnapshot):bool =
+  # Resolve TableRef equality here even for callers that don't import tables.
+  a.cursor==b.cursor and a.directory==b.directory and a.anyUnread==b.anyUnread and a.sessions==b.sessions
 
 proc revision*(snapshot:ChatSnapshot, session:string):ChatRevision =
-  for item in snapshot.sessions:
-    if item.session==session:return item
+  if not snapshot.sessions.isNil:
+    result=snapshot.sessions.getOrDefault(session)
+
+proc isUnread*(snapshot:ChatSnapshot, session:string):bool =
+  # A row only needs the flag. Avoid copying its version string.
+  if not snapshot.sessions.isNil:
+    snapshot.sessions[].withValue(session, revision):
+      result=revision.unread
 
 proc wantsChatReceipt*(m:Model):bool =
   m.ready and not m.older and not m.pageReadFailed and not m.documentReceiptHold and m.panel==home and
-    m.page.rows.len>0 and m.sync.revision(m.scope.session).unread
+    m.page.rows.len>0 and m.sync.isUnread(m.scope.session)
 
-proc anyUnread*(snapshot:ChatSnapshot):bool =
-  for item in snapshot.sessions:
-    if item.unread:return true
+proc clear*(filter:var HistoryFilter, all=false) =
+  filter.text=""
+  inc filter.reset
+  if all:
+    filter.archived=false
+    filter.favorites=false
+
+proc historyQuery(text:string):string =
+  # Nim 2.2.6 unicode.strip misses trailing U+3000. Track the last non-space rune.
+  var contentEnd=0
+  for rune in text.runes:
+    if rune.isWhiteSpace:
+      if result.len>0:result.add rune
+    else:
+      result.add rune.toLower
+      contentEnd=result.len
+  result.setLen(contentEnd)
+
+proc historySections*(m:Model):tuple[current,others:seq[int]] =
+  let query=historyQuery(m.historyFilter.text)
+  var regular:seq[int]
+  for i,item in m.sessions:
+    if item.archived!=m.historyFilter.archived or (m.historyFilter.favorites and not item.favorite) or
+        (query!="" and query notin unicode.toLower(item.label)):continue
+    if item.id==m.scope.session:result.current.add i
+    elif item.pinned:result.others.add i
+    else:regular.add i
+  result.others.add regular
 
 proc identity*(j: JsonNode, expected: string): string =
   require(j.field("username") == expected)
@@ -778,7 +820,7 @@ proc selectChat*(m: var Model, bot, session: string) =
   if bot != m.scope.bot:
     m.alerts=Alerts(enabled:m.alerts.enabled)
     m.sessions = @[]
-    m.filter = ""
+    m.historyFilter.clear()
   m.sync = ChatSnapshot()
   m.scope = Scope(bot:bot, session:session)
   m.page = Page()

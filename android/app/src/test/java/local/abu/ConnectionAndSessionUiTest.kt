@@ -1,7 +1,14 @@
 package local.abu
 
+import androidx.compose.runtime.derivedStateOf
+import io.ktor.client.HttpClient
+import io.ktor.client.engine.mock.MockEngine
+import io.ktor.client.engine.mock.respond
+import io.ktor.http.HttpStatusCode
 import kotlinx.coroutines.test.runTest
 import local.abu.data.AppCatalogEntry
+import local.abu.data.ChatClient
+import local.abu.data.ChatException
 import local.abu.data.ChatHistory
 import local.abu.data.ChatMessage
 import local.abu.data.ChatSessionInfo
@@ -20,6 +27,8 @@ import local.abu.ui.model.ConnectionApplyResult
 import local.abu.ui.model.ConnectionPreference
 import local.abu.ui.model.InMemoryConnectionStorage
 import local.abu.ui.model.InMemoryDraftStorage
+import local.abu.ui.model.PendingSend
+import local.abu.ui.model.PendingSendStore
 import local.abu.ui.model.StoredConnection
 import local.abu.ui.model.serverScopedCacheDir
 import kotlin.io.path.createTempDirectory
@@ -116,12 +125,120 @@ class ConnectionAndSessionUiTest {
         session.forBot("abu").update(
             ChatMessage("m2", "工作会话消息", "2026-11-24T09:00:00Z", botId = "abu", sessionId = "s2"),
         )
-        assertEquals(listOf("m1", "m2"), session.allLoadedMessagesForBot("abu").map { it.id })
+        assertEquals("默认会话消息", session.findLoadedSnippet("abu", "默认"))
+        assertEquals("工作会话消息", session.findLoadedSnippet("abu", "会话"))
+        val result = derivedStateOf { session.findLoadedSnippet("abu", "会话") }
+        assertEquals("工作会话消息", result.value)
+        session.selectSession("abu", DEFAULT_SESSION_ID)
+        assertEquals("默认会话消息", result.value)
+        session.selectSession("abu", "s2")
+        assertEquals("工作会话消息", result.value)
 
         // Deleting the active session falls back to default.
         session.removeSession("abu", "s2")
+        assertEquals("默认会话消息", result.value)
+        assertNull(session.findLoadedSnippet("abu", "工作"))
         assertEquals(DEFAULT_SESSION_ID, session.activeSessionId("abu"))
         assertEquals(listOf(DEFAULT_SESSION_ID), session.sessionsForBot("abu").map { it.id })
+    }
+
+    @Test
+    fun liveSearchTracksLoadedHistoryAndStopsReadingAfterFirstMatch() {
+        val session = ChatSession(validToken)
+        val current = session.forBot("abu")
+        val earlier = session.forSession("abu", "s2")
+        val result = derivedStateOf { session.findLoadedSnippet("abu", "A B") }
+        assertNull(result.value)
+        val match = ChatMessage("m", "内容 a b", "", reply = "回复 A\n  B", materialName = "a b.pdf")
+        earlier.messages = listOf(match)
+        assertEquals("回复 A B", result.value)
+        val later = session.forSession("abu", "s3")
+        later.messages = listOf(match.copy(reply = ""))
+        assertEquals("内容 a b", result.value)
+        current.messages = listOf(match.copy(content = "", reply = ""))
+        assertEquals("a b.pdf", result.value)
+        var reads = 0
+        earlier.messages = object : AbstractList<ChatMessage>() {
+            override val size = 1000
+            override fun get(index: Int): ChatMessage {
+                reads++
+                return match
+            }
+        }
+        reads = 0 // Setting snapshot state may compare the old and new lists.
+        assertEquals("a b.pdf", session.findLoadedSnippet("abu", "a b"))
+        assertEquals(0, reads)
+        current.messages = emptyList()
+        assertEquals("内容 a b", result.value)
+        assertEquals(0, reads)
+        assertNull(session.findLoadedSnippet("abu", "不存在"))
+        assertEquals(1000, reads)
+        session.removeSession("abu", "s2")
+        session.removeSession("abu", "s3")
+        session.forBot("leaf").messages = listOf(match)
+        assertNull(result.value)
+        assertNull(ChatSession("another").findLoadedSnippet("leaf", "a b"))
+    }
+
+    @Test
+    fun onlyCompleteDirectoryRetiresMissingHistoriesAndKeepsLocalWork() = runTest {
+        val root = createTempDirectory("abu-session-directory").toFile()
+        try {
+            val store = PendingSendStore(root, "server", "member", validToken)
+            val pending = PendingSend("ticket", "待确认")
+            store.replace("abu", "gone", null, pending)
+            val owner = ChatSession(validToken, pendingStore = store)
+            val home = ChatSessionInfo(DEFAULT_SESSION_ID, "abu", "默认", "", "")
+            val gone = home.copy(id = "gone")
+            val old = owner.forSession("abu", gone.id)
+            old.draft = "留存草稿"
+            old.update(ChatMessage("old", "已删正文", "", sessionId = gone.id))
+            val other = owner.forSession("leaf", gone.id)
+            other.update(ChatMessage("other", "另一角色", "", botId = "leaf", sessionId = gone.id))
+            val hit = derivedStateOf { owner.findLoadedSnippet("abu", "已删") }
+            assertEquals("已删正文", hit.value)
+            owner.upsertSession("abu", home)
+            assertEquals("已删正文", hit.value)
+            HttpClient(MockEngine { respond("{}", HttpStatusCode.ServiceUnavailable) }).use { http ->
+                assertFailsWith<ChatException> { owner.refreshDirectory("abu", ChatClient(http)) }
+            }
+            assertEquals("已删正文", hit.value)
+            owner.setSessions("abu", listOf(home))
+            assertNull(hit.value)
+            assertFalse(old.syncIdle)
+            assertEquals("另一角色", owner.findLoadedSnippet("leaf", "角色"))
+            owner.setSessions("abu", listOf(home, gone))
+            val replacement = owner.forSession("abu", gone.id)
+            assertNotSame(old, replacement)
+            assertTrue(replacement.messages.isEmpty())
+            assertEquals("留存草稿", replacement.draft)
+            assertEquals(pending, replacement.pending)
+            assertNull(hit.value)
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun deletingActiveSessionRemotelyFallsBackAndRejectsLateHistory() = runTest {
+        val owner = ChatSession(validToken)
+        val home = ChatSessionInfo(DEFAULT_SESSION_ID, "abu", "默认", "", "")
+        owner.setSessions("abu", listOf(home, home.copy(id = "gone")))
+        val retained = owner.forBot("abu")
+        retained.update(ChatMessage("home", "默认正文", ""))
+        owner.selectSession("abu", "gone")
+        val old = owner.forBot("abu")
+        old.update(ChatMessage("old", "失效正文", "", sessionId = "gone"))
+        val result = derivedStateOf { owner.findLoadedSnippet("abu", "正文") }
+        assertEquals("失效正文", result.value)
+        assertFalse(old.refreshHistory {
+            owner.setSessions("abu", listOf(home))
+            ChatHistory(listOf(ChatMessage("late", "迟到正文", "", sessionId = "gone")), true, "gone")
+        })
+        assertSame(retained, owner.forBot("abu"))
+        assertEquals("默认正文", result.value)
+        assertNull(owner.findLoadedSnippet("abu", "失效"))
+        assertNull(owner.findLoadedSnippet("abu", "迟到"))
     }
 
     @Test

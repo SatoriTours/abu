@@ -1,6 +1,9 @@
 package local.abu
 
+import local.abu.data.Bot
+import local.abu.data.BotAvatar
 import local.abu.data.ChatMessage
+import local.abu.ui.ChatSession
 import local.abu.ui.navigation.AppNavigationState
 import local.abu.ui.navigation.ChatScreen
 import local.abu.ui.navigation.NavTab
@@ -9,6 +12,7 @@ import local.abu.ui.model.formatPreview
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 class AppNavigationTest {
@@ -28,6 +32,10 @@ class AppNavigationTest {
         nav.openSearch()
         nav.updateSearch("文字")
         assertEquals("文字", nav.searchQuery)
+        nav.updateSearch("")
+        assertTrue(nav.searchOpen)
+        assertEquals("", nav.searchQuery)
+        nav.updateSearch("新查询")
         nav.closeSearch()
         assertFalse(nav.searchOpen)
         assertEquals("", nav.searchQuery)
@@ -77,18 +85,14 @@ class AppNavigationTest {
 
     @Test
     fun searchFilterMatchesAbu() {
-        val item = ConversationItem(
-            id = "abu",
-            name = "Abu",
-            isPinned = true,
-            lastMessagePreview = "你好",
-            timestamp = "13:49"
-        )
-        assertTrue(item.matchesQuery(""))
-        assertTrue(item.matchesQuery("abu"))
-        assertTrue(item.matchesQuery("ABU"))
-        assertTrue(item.matchesQuery("你好"))
-        assertFalse(item.matchesQuery("未关联"))
+        val chats = ChatSession("test")
+        val chat = chats.forBot("abu")
+        chat.update(ChatMessage("m", "**你好**世界", ""))
+        val item = ConversationItem.Private(Bot("abu", "阿布", "资料整理", BotAvatar.ABU, 1), chat)
+        for (query in listOf("", "abu", "ABU", "阿布", "资料", "你好", "你好世界")) {
+            assertTrue(item.match(chats, query) != null, query)
+        }
+        assertNull(item.match(chats, "未关联"))
     }
 
     @Test

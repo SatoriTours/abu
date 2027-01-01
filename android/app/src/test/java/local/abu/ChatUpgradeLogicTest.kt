@@ -17,6 +17,20 @@ class ChatUpgradeLogicTest {
     }
 
     @Test
+    fun phraseSearchStillRequiresTheWholeNormalizedPhrase() {
+        val history = listOf(
+            ChatMessage("old", "🌿".repeat(20) + "旅行\n\t  Plan🌱" + "🌿".repeat(20), ""),
+            ChatMessage("new", "Plan🌱 旅行", "", reply = "旅行 明日 Plan🌱", materialName = "Plan🌱.pdf"),
+        )
+        assertEquals("…🌿旅行 Plan🌱🌿…", findMessageSnippet(history, "　旅行 pLAN🌱 ", maxLength = 10))
+        assertNull(findMessageSnippet(history, "旅行  Plan🌱"))
+        assertNull(findMessageSnippet(history, "旅行\tPlan🌱"))
+        assertNull(findMessageSnippet(history, "旅行 其他"))
+        assertNull(findMessageSnippet(history.takeLast(1), "旅行 Plan🌱"))
+        assertEquals("Plan🌱 旅行", findMessageSnippet(history, "Plan🌱 旅行"))
+    }
+
+    @Test
     fun listSnippetsDoNotSliceThroughEmojiOrReturnTheWholeDocument() {
         val msg = ChatMessage("note", "🌿".repeat(50) + "野餐" + "🌿".repeat(60), "")
         assertEquals("…" + "🌿".repeat(4) + "野餐" + "🌿".repeat(4) + "…",
